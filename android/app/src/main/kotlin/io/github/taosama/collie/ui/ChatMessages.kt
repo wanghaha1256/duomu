@@ -1,6 +1,12 @@
 package io.github.taosama.collie.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -68,20 +74,34 @@ internal fun MessageRow(
     val canQuote = line.canQuote && allowQuote
     val onQuote by rememberUpdatedState(quote)
     var drag by remember { mutableFloatStateOf(0f) }
-    val gesture = if (canQuote) Modifier.pointerInput(line.id) {
+    var dragging by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    // Compose's animation clock respects the system animator duration scale, including zero.
+    val position by animateFloatAsState(drag, if (dragging) snap() else tween(180), label = "quote return")
+    val gesture = if (canQuote) Modifier.pointerInput(line.id, canQuote) {
         val threshold = 56.dp.toPx()
         detectHorizontalDragGestures(
+            onDragStart = { dragging = true },
             onDragEnd = {
+                dragging = false
                 if (drag >= threshold) onQuote()
                 drag = 0f
             },
-            onDragCancel = { drag = 0f },
-        ) { _, dx -> drag = (drag + dx).coerceIn(0f, threshold * 1.25f) }
+            onDragCancel = { dragging = false; drag = 0f },
+        ) { _, dx ->
+            val before = drag
+            drag = (drag + dx).coerceIn(0f, threshold * 1.25f)
+            if (before < threshold && drag >= threshold) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
     } else Modifier
     Box(Modifier.fillMaxWidth()) {
-        if (drag > 0f) Text("引用", Modifier.align(Alignment.CenterStart), color = c.info)
+        if (position > 0f) Box(Modifier.align(Alignment.CenterStart)
+            .size(with(LocalDensity.current) { position.toDp().coerceAtMost(32.dp) })
+            .clip(CircleShape).background(c.bg3), contentAlignment = Alignment.Center) {
+            Text("↪", color = c.info)
+        }
         Column(
-            Modifier.fillMaxWidth().offset { IntOffset(drag.roundToInt(), 0) }.then(gesture)
+            Modifier.fillMaxWidth().offset { IntOffset(position.roundToInt(), 0) }.then(gesture)
                 .background(if (highlighted) c.attnSoft else androidx.compose.ui.graphics.Color.Transparent,
                     RoundedCornerShape(14.dp)),
             horizontalAlignment = if (mine) Alignment.End else Alignment.Start,

@@ -205,4 +205,25 @@ class NativeInteractionTest {
             workspace.close()
         }
     }
+
+    @Test fun attachmentUndoRestoresOrderWithoutUploadingFinishedFilesAgain() {
+        val draft = ChatDraft()
+        fun file(key: String) = DraftFile(android.net.Uri.parse("content://test/$key"), key)
+        val a = file("a").apply { path = "files/a" }
+        val b = file("b")
+        val c = file("c").apply { error = "上传失败" }
+        draft.machine = "mac"
+        draft.files.addAll(listOf(a, b, c))
+        val removed = listOf(b, a, c).map { requireNotNull(draft.removeFile(it)) }
+        assertEquals("", draft.machine)
+        assertEquals(listOf(b), draft.restore(removed))
+        assertEquals("mac", draft.machine)
+        assertEquals(listOf(a, b, c), draft.files.toList())
+        assertTrue(draft.restore(removed).isEmpty())
+        assertFalse(draft.ready)
+        val old = listOf(a, b, c).map { requireNotNull(draft.removeFile(it)) }
+        draft.files.add(file("local"))
+        assertTrue(draft.restore(old).isEmpty())
+        assertEquals("local", draft.files.single().name)
+    }
 }

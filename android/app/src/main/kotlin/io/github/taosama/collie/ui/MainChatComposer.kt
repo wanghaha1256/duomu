@@ -78,6 +78,13 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
     val draft = workspace.draft(topic)
     var editor by remember(draft) { mutableStateOf(false) }
     var chooseMachine by remember(draft) { mutableStateOf(false) }
+    var removals by remember(draft) { mutableStateOf(emptyList<RemovedFile>()) }
+    LaunchedEffect(removals, draft.sending) {
+        if (removals.isNotEmpty()) {
+            if (!draft.sending) delay(5000)
+            removals = emptyList()
+        }
+    }
     var undo by remember(draft) { mutableStateOf<ChatLine?>(null) }
     var lineCount by remember(draft) { mutableIntStateOf(1) }
     LaunchedEffect(undo, draft.quote) {
@@ -91,6 +98,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
         workspace.pickScope = null
         val target = workspace.draft(workspace.pickTarget)
         if (!target.sending && uris.isNotEmpty()) {
+            if (target === draft && target.machine != workspace.pickMachine) removals = emptyList()
             target.machine = workspace.pickMachine
             uris.distinct().filter { uri -> target.files.none { it.uri == uri } }.forEach { uri ->
                 val file = DraftFile(uri, "附件 ${target.files.size + 1}")
@@ -126,6 +134,18 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                     Text("撤销移除引用")
                 }
             }
+            val failed = draft.files.filter { it.error != null && it.path.isEmpty() }
+            if (removals.isNotEmpty() || failed.isNotEmpty()) {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    if (removals.isNotEmpty()) TextButton(enabled = !draft.sending, onClick = {
+                        draft.restore(removals).forEach { workspace.upload(resolver, draft, it) }
+                        removals = emptyList()
+                    }) { Text("撤销移除 ${removals.size} 个附件") }
+                    if (failed.isNotEmpty()) TextButton(enabled = !draft.sending, onClick = {
+                        failed.forEach { workspace.upload(resolver, draft, it) }
+                    }) { Text("重试 ${failed.size} 个失败项") }
+                }
+            }
             if (draft.files.isNotEmpty()) {
                 Text("附件发往 " + (targets[draft.machine] ?: draft.machine), Modifier.padding(start = 8.dp),
                     style = MaterialTheme.typography.labelSmall, color = c.fg3)
@@ -143,8 +163,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                                     CircularProgressIndicator(Modifier.padding(start = 6.dp).size(14.dp), strokeWidth = 2.dp)
                                 } else Text(" ✓", color = c.ok)
                                 TextButton(enabled = !draft.sending, onClick = {
-                                    file.job?.cancel()
-                                    draft.files.remove(file)
+                                    draft.removeFile(file)?.let { removals = removals + it }
                                 }) { Text("移除") }
                             }
                         }
@@ -211,7 +230,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                     if (expandable) TextButton(onClick = { editor = true }, enabled = !draft.sending,
                         modifier = Modifier.width(48.dp), contentPadding = PaddingValues(0.dp)) { Text("展开") }
                     val label = if (draft.sending) "发送中" else if (draft.error != null) "重试" else "发送"
-                    IconButton(enabled = draft.ready, onClick = { undo = null; workspace.send(topic) },
+                    IconButton(enabled = draft.ready, onClick = { undo = null; removals = emptyList(); workspace.send(topic) },
                         modifier = Modifier.testTag("send").semantics { contentDescription = label }) {
                         Box(Modifier.size(38.dp).background(if (draft.ready) c.accent else c.bg3, CircleShape),
                             contentAlignment = Alignment.Center) {

@@ -41,6 +41,8 @@ internal class DraftFile(val uri: Uri, initialName: String) {
     var job: Job? = null
 }
 
+internal data class RemovedFile(val index: Int, val file: DraftFile, val machine: String)
+
 internal class ChatDraft {
     var field by mutableStateOf(TextFieldValue())
     var quote by mutableStateOf<ChatLine?>(null)
@@ -52,6 +54,29 @@ internal class ChatDraft {
         private set
     private var submitted: Outgoing? = null
     val ready get() = !sending && (field.text.isNotBlank() || files.isNotEmpty()) && files.all { it.path.isNotEmpty() }
+
+    fun removeFile(file: DraftFile): RemovedFile? {
+        val index = files.indexOf(file)
+        if (sending || index < 0) return null
+        val removed = RemovedFile(index, file, machine)
+        file.job?.cancel()
+        files.removeAt(index)
+        if (files.isEmpty()) machine = ""
+        return removed
+    }
+
+    // Replay removals backwards so each index refers to its original list. Reuse completed uploads.
+    fun restore(removed: List<RemovedFile>): List<DraftFile> {
+        if (sending) return emptyList()
+        val restart = mutableListOf<DraftFile>()
+        for ((index, file, destination) in removed.asReversed()) {
+            if (files.isNotEmpty() && machine != destination || files.any { it.uri == file.uri }) continue
+            machine = destination
+            files.add(index.coerceAtMost(files.size), file)
+            if (file.path.isEmpty() && file.error == null) restart.add(file)
+        }
+        return restart
+    }
 
     fun prepare(topic: String?): Pair<Outgoing, String> {
         check(ready)
