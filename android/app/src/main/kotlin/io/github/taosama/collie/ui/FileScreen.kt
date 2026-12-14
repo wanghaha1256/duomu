@@ -48,17 +48,17 @@ internal fun MessageDetail(ws: ChatWorkspace, page: NativePage, version: Int) {
 }
 
 @Composable
-internal fun AttachmentLinks(ws: ChatWorkspace, line: ChatLine) {
+internal fun AttachmentLinks(ws: ChatWorkspace, line: ChatLine, includeLinks: Boolean = true) {
     line.files.forEach { file ->
         NavRow(file.name, "查看附件") { ws.open(NativePage(Section.FILE, file.path, file.name, file.machine)) }
     }
-    MessageLinks(ws, line.text)
+    if (includeLinks) MessageLinks(ws, line.text)
 }
 
-private val urlPattern = Regex("""https?://[^\s<>"\[\]（）。，、]+""")
+internal val urlPattern = Regex("""https?://[^\s<>"\[\]（）。，、]+""")
 
 @Composable
-internal fun MessageLinks(ws: ChatWorkspace, text: String) {
+internal fun MessageLinks(ws: ChatWorkspace, text: String, titles: Map<String, String> = emptyMap()) {
     val context = LocalContext.current
     val links = remember(text) {
         urlPattern.findAll(text).map { it.value.trimEnd('.', ',', ')', ';') }.distinct().toList()
@@ -68,7 +68,7 @@ internal fun MessageLinks(ws: ChatWorkspace, text: String) {
         val origin = ws.repo.session().origin
         val target = linkTarget(origin, raw)
         if (target == LinkTarget.BLOCKED) continue
-        TextButton(onClick = {
+        SuggestionChip(onClick = {
             if (target == LinkTarget.EXTERNAL) openThirdParty(context, origin, raw)
             else {
                 val native = nestedRoute(origin, raw)
@@ -78,7 +78,10 @@ internal fun MessageLinks(ws: ChatWorkspace, text: String) {
                         machine = parsed.queryParameter("machine").orEmpty()))
                 } else ws.full("#" + (parsed.encodedFragment ?: "/"), "Duomu")
             }
-        }) { Text(if (target == LinkTarget.HUB) "打开 Duomu 内容" else "打开外链 · ${parsed.host}") }
+        }, label = {
+            val title = titles[raw] ?: if (target == LinkTarget.HUB) "打开 Duomu 内容" else "打开外链"
+            Text("↗ $title · ${parsed.host}", maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        })
     }
 }
 
@@ -131,10 +134,10 @@ internal fun FileScreen(ws: ChatWorkspace, page: NativePage, version: Int) {
                     translationY = pan.y
                 }, contentScale = ContentScale.Fit)
             }
-            TextButton(onClick = { pan = Offset.Zero; scale = 1f }) { Text("双指缩放 · 重置") }
+            SuggestionChip(onClick = { pan = Offset.Zero; scale = 1f }) { Text("双指缩放 · 重置") }
         } else if (loading) CircularProgressIndicator(Modifier.padding(16.dp))
         else Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) { SelectionContainer { Text(text) } }
-        TextButton(onClick = {
+        SuggestionChip(onClick = {
             ws.full("#/file?path=" + Uri.encode(page.id) + "&machine=" + Uri.encode(machine), "文件阅读器")
         }) { Text("内置阅读器") }
     }

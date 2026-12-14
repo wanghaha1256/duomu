@@ -45,6 +45,7 @@ internal fun receiptLabel(state: String) = when (state) {
 
 @Composable
 internal fun MessageRow(
+    ws: ChatWorkspace,
     line: ChatLine,
     highlighted: Boolean,
     allowQuote: Boolean,
@@ -100,10 +101,8 @@ internal fun MessageRow(
                     Spacer(Modifier.height(6.dp))
                 }
                 val body = line.text.ifEmpty { "查看完整内容" }
-                if (expanded) {
-                    SelectionContainer { Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge) }
-                } else Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 18, overflow = TextOverflow.Ellipsis)
+                if (expanded) SelectionContainer { RichMessage(ws, body, true) }
+                else RichMessage(ws, body, false)
             }
             val receipt = receiptLabel(line.receipt)
             if (receipt.isNotEmpty()) Text(receipt, style = MaterialTheme.typography.labelMedium,

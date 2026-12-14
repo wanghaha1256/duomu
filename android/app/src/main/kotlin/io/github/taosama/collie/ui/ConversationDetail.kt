@@ -64,7 +64,7 @@ internal fun TopicMessage(
                     HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
                 }
             }
-            MessageRow(line, highlighted, !draft.sending,
+            MessageRow(ws, line, highlighted, !draft.sending,
                 quote = { draft.quote = line },
                 detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
                     else ws.open(NativePage(Section.MESSAGE, line.id)) })
@@ -79,7 +79,7 @@ internal fun TopicMessage(
             } else if (line.pane.isNotEmpty()) {
                 NavRow("打开 Agent 会话") { ws.open(NativePage(Section.PANE, line.pane)) }
             }
-            AttachmentLinks(ws, line)
+            AttachmentLinks(ws, line, includeLinks = false)
         }
     }
 }
