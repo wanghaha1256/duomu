@@ -8,6 +8,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,6 +54,8 @@ import io.github.taosama.collie.update.AppUpdateController
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val workspaces by viewModels<WorkspaceModel>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -52,6 +63,7 @@ class MainActivity : ComponentActivity() {
         setContent { CompanionTheme { CompanionScreen(app.runtime, app.updates) } }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun CompanionScreen(runtime: CompanionRuntime, updates: AppUpdateController) {
         val state by runtime.state.collectAsStateWithLifecycle()
@@ -68,6 +80,10 @@ class MainActivity : ComponentActivity() {
         }
         val readiness = rememberPhoneReadiness(permissions)
         val scopeKey = state.scopeKey
+        val workspace = remember(scopeKey, ready) {
+            if (ready) workspaces.bind(runtime, scopeKey) else null
+        }
+        val request by runtime.chatDestination.collectAsStateWithLifecycle()
         val snackbar = remember(scopeKey) { SnackbarHostState() }
         val screenScope = rememberCoroutineScope()
         var settingsOpen by rememberSaveable(scopeKey) { mutableStateOf(false) }
@@ -98,9 +114,30 @@ class MainActivity : ComponentActivity() {
             if (scopeKey != null) openIntent(Routes.intent(this, route, scopeKey))
         }
 
+        LaunchedEffect(request, workspace) {
+            val target = request ?: return@LaunchedEffect
+            if (workspace == null) return@LaunchedEffect
+            if (target.first == scopeKey) {
+                settingsOpen = false
+                workspace.chatOpen = true
+                workspace.topic = null
+                workspace.jump = target.second
+            }
+            runtime.chatDestination.compareAndSet(target, null)
+        }
+        BackHandler(enabled = !settingsOpen && workspace?.chatOpen == true) { workspace?.chatOpen = false }
         BackHandler(enabled = settingsOpen && state.origin != null, onBack = closeSettings)
         val colors = collieColors
         Scaffold(
+            bottomBar = {
+                if (workspace != null && state.origin != null && !WindowInsets.isImeVisible) {
+                    CompanionTabs(if (settingsOpen) 2 else if (workspace.chatOpen) 1 else 0) { index ->
+                        diagnosticsOpen = false
+                        settingsOpen = index == 2
+                        if (!settingsOpen) workspace.chatOpen = index == 1
+                    }
+                }
+            },
             snackbarHost = {
                 SnackbarHost(snackbar, Modifier.widthIn(max = 640.dp)) { data ->
                     Snackbar(
@@ -115,65 +152,79 @@ class MainActivity : ComponentActivity() {
             containerColor = colors.bg,
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-                val page = Modifier.widthIn(max = 640.dp).fillMaxWidth()
                 when {
                     !ready -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                    scopeKey != null && state.origin != null && permissions != null -> Box(page) {
-                        if (settingsOpen) {
-                            CompanionSettings(
-                                runtime = runtime,
-                                updates = updates,
-                                state = state,
-                                permissions = permissions,
-                                readiness = readiness,
-                                notificationSettings = notificationSettings,
-                                openIntent = openIntent,
-                                showMessage = showMessage,
-                                onPermissionChange = { permissionRevision++ },
-                                onBack = closeSettings,
-                                showDiagnostics = diagnosticsOpen,
-                            )
-                        } else {
-                            pages.SaveableStateProvider("home") {
-                                key(scopeKey) {
-                                    DashboardScreen(
-                                        state,
-                                        runtime::requestSync,
-                                        openRoute,
-                                        onSettings = { settingsOpen = true },
-                                        showDiagnostics = readiness?.hasIssues(
-                                            notificationSettings.remindersEnabled,
-                                            notificationSettings.keepAliveEnabled,
-                                            notificationSettings.liveEnabled,
-                                        ) == true,
-                                        onDiagnostics = {
-                                            diagnosticsOpen = true
-                                            settingsOpen = true
-                                        },
-                                        onAcknowledge = { id ->
-                                            screenScope.launch {
-                                                runtime.acknowledge(id, scopeKey).message?.let(showMessage)
-                                            }
-                                        },
-                                        onDecide = { id, choice ->
-                                            screenScope.launch {
-                                                runtime.decide(id, choice, scopeKey).message?.let(showMessage)
-                                            }
-                                        },
-                                        onReply = { id, text -> runtime.reply(id, text, scopeKey) },
-                                        onDelegate = { id ->
-                                            screenScope.launch {
-                                                runtime.reply(id, DELEGATE_REPLY_TEXT, scopeKey, delegated = true)
-                                                    .message?.let(showMessage)
-                                            }
-                                        },
-                                        onCancelAutoPick = { id -> runtime.cancelAutoPick(id, scopeKey) },
-                                        onMessage = showMessage,
+                    scopeKey != null && state.origin != null && permissions != null && workspace != null ->
+                        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                            val wide = maxWidth >= 840.dp && !settingsOpen
+                            val showChat = workspace.chatOpen
+                            val web: (String) -> Unit = { route -> openHubRoute(state, route, scopeKey) }
+                            Row(Modifier.fillMaxHeight().widthIn(max = if (wide) 1360.dp else 640.dp).fillMaxWidth()) {
+                                if (settingsOpen) {
+                                    CompanionSettings(
+                                        runtime = runtime,
+                                        updates = updates,
+                                        state = state,
+                                        permissions = permissions,
+                                        readiness = readiness,
+                                        notificationSettings = notificationSettings,
+                                        openIntent = openIntent,
+                                        showMessage = showMessage,
+                                        onPermissionChange = { permissionRevision++ },
+                                        onBack = closeSettings,
+                                        showDiagnostics = diagnosticsOpen,
                                     )
+                                } else {
+                                    if (showChat || wide) {
+                                        Box(Modifier.weight(1f)) {
+                                            MainChatScreen(workspace, state.dashboard, web) { workspace.chatOpen = false }
+                                        }
+                                    }
+                                    if (wide) VerticalDivider(color = colors.line)
+                                    if (!showChat || wide) Box(if (wide) Modifier.width(380.dp) else Modifier.fillMaxSize()) {
+                                        pages.SaveableStateProvider("home") {
+                                            key(scopeKey) {
+                                                DashboardScreen(
+                                                    state,
+                                                    workspace,
+                                                    runtime::requestSync,
+                                                    { route -> if (route == Routes.home()) web(route) else openRoute(route) },
+                                                    onSettings = { settingsOpen = true },
+                                                    showDiagnostics = readiness?.hasIssues(
+                                                        notificationSettings.remindersEnabled,
+                                                        notificationSettings.keepAliveEnabled,
+                                                        notificationSettings.liveEnabled,
+                                                    ) == true,
+                                                    onDiagnostics = {
+                                                        diagnosticsOpen = true
+                                                        settingsOpen = true
+                                                    },
+                                                    onAcknowledge = { id ->
+                                                        screenScope.launch {
+                                                            runtime.acknowledge(id, scopeKey).message?.let(showMessage)
+                                                        }
+                                                    },
+                                                    onDecide = { id, choice ->
+                                                        screenScope.launch {
+                                                            runtime.decide(id, choice, scopeKey).message?.let(showMessage)
+                                                        }
+                                                    },
+                                                    onReply = { id, text -> runtime.reply(id, text, scopeKey) },
+                                                    onDelegate = { id ->
+                                                        screenScope.launch {
+                                                            runtime.reply(id, DELEGATE_REPLY_TEXT, scopeKey, delegated = true)
+                                                            .message?.let(showMessage)
+                                                        }
+                                                    },
+                                                    onCancelAutoPick = { id -> runtime.cancelAutoPick(id, scopeKey) },
+                                                    onMessage = showMessage,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
                     else -> PairingScreen(
                         message = state.message,
                         defaultName = stringResource(R.string.app_name),

@@ -1,0 +1,180 @@
+package io.github.taosama.collie.ui
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.*
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.ViewModel
+import io.github.taosama.collie.data.*
+import io.github.taosama.collie.sync.CompanionRuntime
+import java.io.IOException
+import java.util.UUID
+import kotlinx.coroutines.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody
+import okio.BufferedSink
+
+/** Hold text in memory across rotation, never in a saved-state parcel or on disk. */
+internal class WorkspaceModel : ViewModel() {
+    private var current: ChatWorkspace? = null
+
+    fun bind(runtime: CompanionRuntime, scope: String?): ChatWorkspace? {
+        if (current?.scope != scope) {
+            current?.close()
+            current = scope?.let { key ->
+                ChatWorkspace(key, MainChatRepository(runtime.api) {
+                    runtime.paired.value?.takeIf { it.scope == key }?.credentials
+                })
+            }
+        }
+        return current
+    }
+
+    override fun onCleared() { current?.close() }
+}
+
+internal class DraftFile(val uri: Uri, initialName: String) {
+    var name by mutableStateOf(initialName)
+    var path by mutableStateOf("")
+    var error by mutableStateOf<String?>(null)
+    var job: Job? = null
+}
+
+internal class ChatDraft {
+    var field by mutableStateOf(TextFieldValue())
+    var quote by mutableStateOf<ChatLine?>(null)
+    val files = mutableStateListOf<DraftFile>()
+    var machine by mutableStateOf("")
+    var sending by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    var client by mutableStateOf<String?>(null)
+        private set
+    private var submitted: Outgoing? = null
+    val ready get() = !sending && (field.text.isNotBlank() || files.isNotEmpty()) && files.all { it.path.isNotEmpty() }
+
+    fun prepare(topic: String?): Pair<Outgoing, String> {
+        check(ready)
+        val message = Outgoing(field.text, quote, topic, files.map { it.path }, machine)
+        if (message != submitted) client = UUID.randomUUID().toString()
+        submitted = message
+        return message to requireNotNull(client)
+    }
+
+    fun reconcile(id: String) {
+        if (client != id) return
+        val pending = submitted ?: return
+        if (pending == Outgoing(field.text, quote, pending.topic, files.map { it.path }, machine)) {
+            field = TextFieldValue()
+            quote = null
+            files.clear()
+            machine = ""
+        }
+        submitted = null
+        client = null
+        error = null
+    }
+}
+
+internal data class ReadingPlace(val id: String, val offset: Int)
+
+internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
+    private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val replies = mutableStateMapOf<String, String>()
+    val replySummaries = mutableStateMapOf<String, String>()
+    val drafts = mutableMapOf<String?, ChatDraft>()
+    val places = mutableMapOf<String?, ReadingPlace>()
+    val lastSeen = mutableMapOf<String?, Long>()
+    var topic by mutableStateOf<String?>(null)
+    var jump by mutableStateOf<String?>(null)
+    var chatOpen by mutableStateOf(false)
+    var pickTarget: String? = null
+    var pickScope: String? = null
+    fun draft(key: String?) = drafts.getOrPut(key) { ChatDraft() }
+
+    fun updateReply(id: String, summary: String, text: String) {
+        if (text.isEmpty()) {
+            replies.remove(id)
+            replySummaries.remove(id)
+        } else {
+            replies[id] = text
+            replySummaries[id] = summary
+        }
+    }
+
+    fun send(key: String?) {
+        val draft = draft(key)
+        if (!draft.ready) return
+        val (message, client) = draft.prepare(key)
+        draft.sending = true
+        draft.error = null
+        jobs.launch {
+            try {
+                repo.send(message, client)
+                draft.reconcile(client)
+            } catch (e: IOException) {
+                if (draft.client == client) {
+                    draft.error = if (e is HubHttpException && e.status in 400..499) "发送失败，修改后重试"
+                        else "结果待核实，请核对消息后重试"
+                }
+            } finally {
+                draft.sending = false
+            }
+        }
+    }
+
+    fun upload(resolver: ContentResolver, draft: ChatDraft, file: DraftFile) {
+        if (file.job?.isActive == true) return
+        file.error = null
+        file.job = jobs.launch {
+            try {
+                val name = withContext(Dispatchers.IO) {
+                    resolver.query(file.uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                }
+                file.name = name?.takeIf { it.isNotBlank() } ?: file.name
+                file.path = repo.upload(file.name, draft.machine, DocumentBody(resolver, file.uri))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                file.error = if (e is TooLarge || (e is HubHttpException && e.status == 413)) "超过 25 MB" else "上传失败"
+            }
+        }
+    }
+
+    fun close() {
+        jobs.cancel()
+        replies.clear()
+        replySummaries.clear()
+        drafts.clear()
+        places.clear()
+        lastSeen.clear()
+    }
+}
+
+private class TooLarge : IOException()
+
+private class DocumentBody(private val resolver: ContentResolver, private val uri: Uri) : RequestBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) {
+        try {
+            require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+            val input = resolver.openInputStream(uri) ?: throw IOException("Document unavailable")
+            input.use {
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var total = 0L
+                while (true) {
+                    val n = it.read(buffer)
+                    if (n < 0) break
+                    total += n
+                    if (total > 25L * 1024 * 1024) throw TooLarge()
+                    sink.write(buffer, 0, n)
+                }
+            }
+        } catch (e: RuntimeException) {
+            throw IOException("Document unavailable", e)
+        }
+    }
+}

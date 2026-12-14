@@ -33,6 +33,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -121,6 +123,8 @@ internal fun ChoiceConfirmationDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WriteReplySheet(
+    eligible: Boolean,
+    onDiscard: () -> Unit,
     summary: String,
     draft: String,
     phase: DecisionPhase?,
@@ -132,7 +136,7 @@ internal fun WriteReplySheet(
 ) {
     val colors = collieColors
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val sendLabel = when {
         phase == DecisionPhase.SUBMITTING -> stringResource(R.string.home_submitting)
         phase == DecisionPhase.CHECKING || busy -> stringResource(R.string.home_checking)
@@ -194,6 +198,7 @@ internal fun WriteReplySheet(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    LaunchedEffect(eligible) { if (eligible) focusRequester.requestFocus() }
                     OutlinedTextField(
                         value = draft,
                         onValueChange = onDraftChange,
@@ -215,8 +220,10 @@ internal fun WriteReplySheet(
                             cursorColor = colors.fg,
                         ),
                         minLines = 3,
-                        maxLines = 6,
+                        maxLines = if (expanded) 20 else 6,
+                        readOnly = busy || !eligible,
                     )
+                    if (!eligible) Text("事项已变化，草稿可复制，不能再发送", color = colors.attn)
                     if (errorRes != null) {
                         Text(
                             stringResource(errorRes),
@@ -230,7 +237,12 @@ internal fun WriteReplySheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         CompanionButton(
-                            stringResource(R.string.companion_cancel),
+                            if (expanded) "收起" else "展开",
+                            { expanded = !expanded },
+                        )
+                        if (draft.isNotEmpty()) CompanionButton("丢弃", onDiscard, enabled = !busy)
+                        CompanionButton(
+                            if (draft.isEmpty()) "关闭" else "保留草稿",
                             onDismiss,
                             enabled = !busy,
                         )
@@ -239,7 +251,7 @@ internal fun WriteReplySheet(
                             onSend,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             primary = true,
-                            enabled = !busy && draft.isNotBlank(),
+                            enabled = eligible && !busy && draft.isNotBlank(),
                         )
                     }
                 }

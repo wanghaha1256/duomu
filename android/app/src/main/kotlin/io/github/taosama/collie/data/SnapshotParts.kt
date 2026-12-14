@@ -62,6 +62,7 @@ data class SnapshotParts(
         val workerByPane = workers.byMatchedPane()
         return Dashboard(
             pending = pendingWithTask,
+            recentSessions = projectSessions(panes),
             blocked = blockedPanes(
                 panes, workerByPane, stateFetchedAt, nodes, tasks, asks, asksFetchedAt,
                 activity.optJSONObject("dialogs"),

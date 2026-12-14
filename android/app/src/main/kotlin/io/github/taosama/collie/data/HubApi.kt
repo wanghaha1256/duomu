@@ -214,12 +214,28 @@ class HubApi internal constructor(
         }
     }
 
-    fun events(credentials: HubCredentials): Flow<HubEvent> = callbackFlow {
+    fun events(credentials: HubCredentials): Flow<HubEvent> = stream(credentials, compact = true)
+
+    internal fun chatEvents(credentials: HubCredentials) = stream(credentials, compact = false)
+
+    internal suspend fun upload(credentials: HubCredentials, name: String, machine: String, body: RequestBody): String {
+        val params = buildMap {
+            put("name", name)
+            if (machine.isNotEmpty()) put("machine", machine)
+        }
+        val upload = request(credentials.origin, "/api/uploads", credentials.token, params)
+            .newBuilder().post(body).build()
+        return execute(writes, upload).optString("path").takeIf {
+            it.startsWith("/") && it.none(Char::isISOControl)
+        } ?: throw IOException("Missing upload path")
+    }
+
+    private fun stream(credentials: HubCredentials, compact: Boolean): Flow<HubEvent> = callbackFlow {
         val request = request(
             credentials.origin,
             "/api/events",
             credentials.token,
-            mapOf("workers" to "summary", "entries" to "0"),
+            if (compact) mapOf("workers" to "summary", "entries" to "0") else mapOf("workers" to "summary"),
             accept = "text/event-stream",
         )
         val call = syncTransport.streaming.newCall(request)

@@ -27,6 +27,7 @@ data class Dashboard(
     val inboxFetchedAt: Instant? = null,
     val completedFetchedAt: Instant? = null,
     val timersFetchedAt: Instant? = null,
+    val recentSessions: List<ProjectSession> = emptyList(),
 )
 
 data class PendingDecision(

@@ -326,7 +326,7 @@ internal fun TaskDashboardRow(item: TaskItem, pendingDecision: String?, onRoute:
                 .padding(vertical = 7.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            RowTitle(item.title)
+            RowTitle(if (pendingDecision != null) "待确认 · " + item.title else item.title)
             val status = stringResource(
                 when (item.status) {
                     "wait" -> R.string.companion_task_wait
@@ -356,6 +356,11 @@ internal fun TaskDashboardRow(item: TaskItem, pendingDecision: String?, onRoute:
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (pendingDecision != null && Routes.task(item.path) != null) {
+            androidx.compose.material3.TextButton(onClick = { Routes.task(item.path)?.let(onRoute) }) {
+                Text("看任务")
+            }
         }
         if (delivery != null) {
             Row(

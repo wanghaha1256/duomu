@@ -1,0 +1,176 @@
+package io.github.taosama.collie.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import io.github.taosama.collie.data.ChatLine
+import io.github.taosama.collie.data.Dashboard
+import kotlinx.coroutines.delay
+
+@Composable
+internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard) {
+    val c = collieColors
+    val resolver = LocalContext.current.applicationContext.contentResolver
+    val topic = workspace.topic
+    val draft = workspace.draft(topic)
+    var editor by remember(draft) { mutableStateOf(false) }
+    var chooseMachine by remember(draft) { mutableStateOf(false) }
+    var undo by remember(draft) { mutableStateOf<ChatLine?>(null) }
+    var lineCount by remember(draft) { mutableIntStateOf(1) }
+    LaunchedEffect(undo, draft.quote) {
+        if (draft.quote != null) undo = null
+        delay(5000)
+        undo = null
+    }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (workspace.pickScope != workspace.scope) return@rememberLauncherForActivityResult
+        workspace.pickScope = null
+        val target = workspace.draft(workspace.pickTarget)
+        if (!target.sending) {
+            uris.distinct().filter { uri -> target.files.none { it.uri == uri } }.forEach { uri ->
+                val file = DraftFile(uri, "附件 ${target.files.size + 1}")
+                target.files.add(file)
+                workspace.upload(resolver, target, file)
+            }
+        }
+    }
+    fun select(machine: String) {
+        chooseMachine = false
+        draft.machine = machine
+        workspace.pickScope = workspace.scope
+        workspace.pickTarget = topic
+        pick.launch(arrayOf("*/*"))
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(22.dp), color = c.bg, border = BorderStroke(1.dp, c.line2),
+        shadowElevation = 2.dp,
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+            draft.quote?.let { quote ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("引用 · " + quote.topic.ifEmpty { "主会话" } + "　" + quote.text,
+                        Modifier.weight(1f).padding(start = 8.dp), color = c.info,
+                        style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { undo = quote; draft.quote = null }, enabled = !draft.sending) { Text("移除") }
+                }
+            }
+            undo?.let { previous ->
+                TextButton(onClick = { draft.quote = previous; undo = null }, enabled = !draft.sending) {
+                    Text("撤销移除引用")
+                }
+            }
+            if (draft.files.isNotEmpty()) {
+                Text("附件发往 " + draft.machine.ifBlank { "Hub" }, Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.labelSmall, color = c.fg3)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    draft.files.forEach { file ->
+                        Surface(shape = RoundedCornerShape(12.dp), color = c.bg2) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(file.name, Modifier.widthIn(max = 128.dp).padding(start = 10.dp),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                if (file.error != null) {
+                                    TextButton(onClick = { workspace.upload(resolver, draft, file) }) {
+                                        Text("${file.error} · 重试", color = c.danger)
+                                    }
+                                } else if (file.path.isEmpty()) {
+                                    CircularProgressIndicator(Modifier.padding(start = 6.dp).size(14.dp), strokeWidth = 2.dp)
+                                }
+                                TextButton(enabled = !draft.sending, onClick = {
+                                    file.job?.cancel()
+                                    draft.files.remove(file)
+                                }) { Text("移除") }
+                            }
+                        }
+                    }
+                }
+            }
+            draft.error?.let { Text(it, Modifier.padding(start = 8.dp), color = c.attn,
+                style = MaterialTheme.typography.bodySmall) }
+            Row(verticalAlignment = Alignment.Bottom) {
+                Box {
+                    TextButton(
+                        enabled = !draft.sending,
+                        onClick = {
+                            if (draft.files.isNotEmpty()) select(draft.machine)
+                            else chooseMachine = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.width(48.dp),
+                    ) { Text("附件") }
+                    DropdownMenu(expanded = chooseMachine, onDismissRequest = { chooseMachine = false }) {
+                        Text("选择附件和任务的目标设备 · 单件 25 MB", Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall)
+                        DropdownMenuItem(text = { Text("Hub 本机") }, onClick = { select("") })
+                        data.nodes.filter { it.online && !it.local }.forEach { node ->
+                            DropdownMenuItem(text = { Text(node.name) }, onClick = { select(node.id) })
+                        }
+                    }
+                }
+                if (!editor) {
+                    BasicTextField(
+                        value = draft.field,
+                        onValueChange = { draft.field = it; draft.error = null },
+                        enabled = !draft.sending,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).padding(horizontal = 6.dp, vertical = 12.dp),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = c.fg),
+                        cursorBrush = SolidColor(c.accent),
+                        maxLines = 5,
+                        onTextLayout = { lineCount = it.lineCount },
+                        decorationBox = { inner ->
+                            Box {
+                                if (draft.field.text.isEmpty()) Text(
+                                    if (topic.isNullOrEmpty()) "告诉 Collie…" else "发到 $topic",
+                                    color = c.fg3, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                                inner()
+                            }
+                        },
+                    )
+                } else Spacer(Modifier.weight(1f))
+                if (lineCount >= 4 || draft.field.text.length >= 160) {
+                    TextButton(onClick = { editor = true }, enabled = !draft.sending,
+                        modifier = Modifier.width(48.dp), contentPadding = PaddingValues(0.dp)) { Text("展开") }
+                }
+                Button(
+                    enabled = draft.ready,
+                    onClick = { undo = null; workspace.send(topic) },
+                    shape = CircleShape, contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 52.dp),
+                ) { Text(if (draft.sending) "发送中" else if (draft.error != null) "重试" else "发送") }
+            }
+        }
+    }
+
+    if (editor) {
+        Dialog(onDismissRequest = { editor = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.safeDrawingPadding().imePadding().padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("编辑长草稿 · ${draft.field.text.length} 字", Modifier.weight(1f))
+                        TextButton(onClick = { editor = false }) { Text("完成") }
+                    }
+                    OutlinedTextField(draft.field, { draft.field = it; draft.error = null },
+                        Modifier.weight(1f).fillMaxWidth())
+                }
+            }
+        }
+    }
+}

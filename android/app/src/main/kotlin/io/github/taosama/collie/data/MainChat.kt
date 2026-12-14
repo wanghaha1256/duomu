@@ -1,0 +1,94 @@
+package io.github.taosama.collie.data
+
+import java.io.IOException
+import java.time.Instant
+import org.json.JSONObject
+
+data class ProjectSession(
+    val pane: String,
+    val title: String,
+    val path: String,
+    val machine: String,
+    val pinned: Boolean,
+    val lastActive: Instant,
+)
+
+internal fun projectSessions(agents: List<JSONObject>) = agents.filter {
+    it.optBoolean("is_agent") && !it.optBoolean("is_router") && !it.optBoolean("archived") &&
+        it.string("pane_id").isNotBlank()
+}.map {
+    ProjectSession(
+        it.string("pane_id"),
+        it.string("topic").ifBlank { it.string("title") }.ifBlank { it.string("name") },
+        it.string("project_path").ifBlank { it.string("cwd") },
+        it.string("machine").ifBlank { "Hub" },
+        it.optBoolean("pinned"),
+        it.instant("human_at") ?: it.instant("started_at") ?: Instant.EPOCH,
+    )
+}.distinctBy { it.pane }.sortedByDescending { it.lastActive }
+
+internal data class ChatLine(
+    val id: String,
+    val role: String,
+    val text: String,
+    val topic: String = "",
+    val client: String = "",
+    val quote: String = "",
+    val receipt: String = "",
+    val decision: Boolean = false,
+    val removed: Boolean = false,
+) {
+    val number get() = id.drop(1).toLongOrNull() ?: 0L
+    val canQuote get() = !decision && role != "event" && !removed
+}
+
+internal fun chatLines(json: JSONObject): List<ChatLine> {
+    if (!json.has("entries") || (!json.isNull("entries") && json.optJSONArray("entries") == null)) {
+        throw IOException("Missing chat entries")
+    }
+    return json.objects("entries").mapNotNull { row ->
+        val id = row.string("id")
+        val role = row.string("role")
+        if (!id.matches(Regex("e[0-9]+")) || row.string("thread") !in setOf("", "chat:main") ||
+            row.string("stashed_with").isNotEmpty() || role !in setOf("user", "collie", "event")
+        ) return@mapNotNull null
+        ChatLine(
+            id, role, row.string("text"), row.string("topic"), row.string("client_id"),
+            row.optJSONObject("re").string("text"), row.optJSONObject("receipt").string("state"),
+            row.optBoolean("check") || row.optJSONArray("options")?.length()?.let { it > 0 } == true ||
+                row.string("tone") == "leader-decision",
+            row.optBoolean("removed"),
+        )
+    }
+}
+
+// A historical page may overlap a newer live snapshot. Never roll back a live edit.
+internal fun mergeLines(old: List<ChatLine>, incoming: List<ChatLine>, history: Boolean = false): List<ChatLine> {
+    val ordered = if (history) incoming + old else old + incoming
+    return ordered.associateBy { it.id }.values.filterNot { it.removed }
+        .distinctBy { it.client.ifBlank { it.id } }.sortedBy { it.number }
+}
+
+internal fun List<ChatLine>.unreadAfter(number: Long) = filter { it.role == "collie" && it.number > number }
+
+internal data class Outgoing(
+    val text: String,
+    val quote: ChatLine?,
+    val topic: String?,
+    val paths: List<String>,
+    val machine: String,
+) {
+    fun body(client: String): JSONObject {
+        require(quote == null || quote.canQuote)
+        val content = buildList {
+            if (text.isNotBlank()) add(text.trim())
+            if (paths.isNotEmpty()) add("附件：\n" + paths.joinToString("\n"))
+        }.joinToString("\n\n")
+        require(content.isNotBlank())
+        return JSONObject().put("client_id", client).put("text", content).apply {
+            if (quote != null) put("re", quote.id)
+            (quote?.topic?.ifBlank { null } ?: topic)?.takeIf { it.isNotBlank() }?.let { put("topic", it) }
+            if (paths.isNotEmpty()) put("machine", machine.ifEmpty { "local" })
+        }
+    }
+}

@@ -22,7 +22,14 @@ class RouteActivity : ComponentActivity() {
         val runtime = (application as CollieApplication).runtime
         lifecycleScope.launch {
             runtime.awaitReady()
-            if (!openHubRoute(runtime.state.value, route, scope)) {
+            val state = runtime.state.value
+            if (scope != null && scope == state.scopeKey && route != null &&
+                (route == Routes.home() || route.startsWith("#/collie?entry="))
+            ) {
+                runtime.chatDestination.value = scope to route.substringAfter("entry=", "").ifEmpty { null }
+                startActivity(Intent(this@RouteActivity, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            } else if (!openHubRoute(state, route, scope)) {
                 if (route != null && scope != null) {
                     Toast.makeText(this@RouteActivity, R.string.route_expired, Toast.LENGTH_SHORT).show()
                 }

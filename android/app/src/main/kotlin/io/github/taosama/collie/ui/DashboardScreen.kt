@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import io.github.taosama.collie.sync.canWriteReply
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,7 +21,6 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,6 +57,7 @@ private const val COMPLETED_PREVIEW = 2
 @Composable
 internal fun DashboardScreen(
     state: CompanionState,
+    workspace: ChatWorkspace,
     onSync: () -> Unit,
     onRoute: (String) -> Unit,
     onSettings: () -> Unit,
@@ -87,7 +90,9 @@ internal fun DashboardScreen(
     var tasksExpanded by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<ChoiceConfirmation?>(null) }
     var replyTarget by remember { mutableStateOf<ReplySheetTarget?>(null) }
-    var replyDraft by remember { mutableStateOf("") }
+    val replyDraft = workspace.replies[replyTarget?.id].orEmpty()
+    var filter by rememberSaveable { mutableStateOf(-1) }
+    val list = rememberLazyListState()
     var replySubmitting by remember { mutableStateOf(false) }
     var replyError by remember { mutableStateOf<Int?>(null) }
     var autoPickCancelId by remember { mutableStateOf<String?>(null) }
@@ -108,6 +113,10 @@ internal fun DashboardScreen(
     val requestAutoPickCancel = { id: String -> runAutoPickCancel(id) { cancelAutoPick(id) } }
     Column(Modifier.fillMaxSize()) {
         HomeHeader(state, now, syncing, onSync, { onRoute(Routes.home()) }, onSettings)
+        StatusFilters(data, filter) { next ->
+            filter = if (next == filter) -1 else next
+            list.requestScrollToItem(0)
+        }
         PullToRefreshBox(
             isRefreshing = syncing,
             onRefresh = onSync,
@@ -123,6 +132,7 @@ internal fun DashboardScreen(
             },
         ) {
             LazyColumn(
+                state = list,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(if (offline) 10.dp else 14.dp),
@@ -137,159 +147,122 @@ internal fun DashboardScreen(
                         )
                     }
                 }
-                item("pending") {
-                    val known = data.pendingFetchedAt != null
-                    CompanionCard {
-                        Column {
-                            HomeCardHeading(
-                                stringResource(R.string.home_pending_count, counts.pendingConfirm),
-                                if (counts.pendingConfirm > 0) colors.attn else colors.fg,
-                            )
-                            if (data.pending.isEmpty()) {
-                                HomeEmpty(
-                                    stringResource(
-                                        if (known) R.string.companion_pending_empty
-                                        else R.string.companion_sync_none,
-                                    ),
-                                )
-                            }
-                            data.pending.forEachIndexed { index, item ->
-                                if (index > 0) CompanionDivider()
-                                key("decision", item.id) {
-                                    val fallback = stringResource(R.string.home_decision_source)
-                                    val summaryFallback = stringResource(R.string.companion_attention_fallback)
-                                    val headline = decisionHeadline(item.summary, item.taskTitle, item.task)
-                                        .ifBlank { fallback }
-                                    DecisionRow(
-                                        item, state.decisionPhases[item.id], now, onRoute,
-                                        onAcknowledge = { onAcknowledge(item.id) },
-                                        onChoose = { option ->
-                                            confirmation = ChoiceConfirmation(item.id, headline, option)
-                                        },
-                                        onWrite = {
-                                            runAutoPickCancel(item.id) {
-                                                openDecisionReply(
-                                                    item = item,
-                                                    summaryFallback = summaryFallback,
-                                                    replySubmitting = replySubmitting,
-                                                    onCancelAutoPick = cancelAutoPick,
-                                                    onOpen = { target ->
-                                                        replyTarget = target
-                                                        replyDraft = ""
-                                                        replyError = null
-                                                    },
-                                                )
-                                            }
-                                        },
-                                        onDelegate = {
-                                            confirmation = ChoiceConfirmation(
-                                                item.id,
-                                                headline,
-                                                DELEGATE_REPLY_TEXT,
-                                                delegated = true,
-                                            )
-                                        },
-                                        autoPickCancelling = autoPickCancelId == item.id,
-                                        onCancelAutoPick = { requestAutoPickCancel(item.id) },
-                                    )
+                if (filter == -1) item("projects") { ProjectOverview(data, onRoute) }
+                val detached = workspace.replies.keys.filter { id -> data.pending.none { it.id == id && it.canWriteReply } }
+                if (filter == -1) items(detached, key = { "draft:$it" }) { id ->
+                    val summary = workspace.replySummaries[id].orEmpty()
+                    CompanionButton("查看已失效的回复草稿 · " + summary.take(24), {
+                        replyTarget = ReplySheetTarget(id, summary)
+                        replyError = null
+                    })
+                }
+                if (filter == -1 || filter == 0) {
+                    item("pending") {
+                        SectionHeading(data.pendingFetchedAt != null, R.string.home_pending_count,
+                            counts.pendingConfirm, R.string.companion_pending_empty, colors.attn)
+                    }
+                    items(data.pending, key = { "decision:" + it.id }) { item ->
+                        CompanionCard {
+                            val fallback = stringResource(R.string.home_decision_source)
+                            val summaryFallback = stringResource(R.string.companion_attention_fallback)
+                            val headline = decisionHeadline(item.summary, item.taskTitle, item.task)
+                                .ifBlank { fallback }
+                            Column {
+                                if (workspace.replies.containsKey(item.id)) {
+                                    Text("有未发送的草稿", Modifier.padding(start = 14.dp, top = 8.dp),
+                                        color = colors.info, style = MaterialTheme.typography.labelMedium)
                                 }
+                                DecisionRow(
+                                    item, state.decisionPhases[item.id], now, onRoute,
+                                    onAcknowledge = { onAcknowledge(item.id) },
+                                    onChoose = { option ->
+                                        confirmation = ChoiceConfirmation(item.id, headline, option)
+                                    },
+                                    onWrite = {
+                                        runAutoPickCancel(item.id) {
+                                            openDecisionReply(
+                                                item = item,
+                                                summaryFallback = summaryFallback,
+                                                replySubmitting = replySubmitting,
+                                                onCancelAutoPick = cancelAutoPick,
+                                                onOpen = { target ->
+                                                    replyTarget = target
+                                                    replyError = null
+                                                },
+                                            )
+                                        }
+                                    },
+                                    onDelegate = {
+                                        confirmation = ChoiceConfirmation(
+                                            item.id,
+                                            headline,
+                                            DELEGATE_REPLY_TEXT,
+                                            delegated = true,
+                                        )
+                                    },
+                                    autoPickCancelling = autoPickCancelId == item.id,
+                                    onCancelAutoPick = { requestAutoPickCancel(item.id) },
+                                )
                             }
                         }
                     }
                 }
-                item("reply") {
-                    val known = data.stateFetchedAt != null
-                    CompanionCard {
-                        Column {
-                            HomeCardHeading(
-                                stringResource(R.string.home_reply_count, counts.awaitingReply),
-                                if (counts.awaitingReply > 0) colors.info else colors.fg,
-                            )
-                            if (data.blocked.isEmpty()) {
-                                HomeEmpty(
-                                    stringResource(
-                                        if (known) R.string.home_reply_empty
-                                        else R.string.companion_sync_none,
-                                    ),
-                                )
-                            }
-                            data.blocked.forEachIndexed { index, item ->
-                                if (index > 0) CompanionDivider()
-                                key("session", item.id) {
-                                    SessionRow(item, now, onRoute)
-                                }
-                            }
-                        }
+                if (filter == -1 || filter == 1) {
+                    item("reply") {
+                        SectionHeading(data.stateFetchedAt != null, R.string.home_reply_count,
+                            counts.awaitingReply, R.string.home_reply_empty, colors.info)
+                    }
+                    items(data.blocked, key = { "pane:" + it.id }) { item ->
+                        CompanionCard { SessionRow(item, now, onRoute) }
                     }
                 }
                 if (diagnosticsVisible) {
-                    item("diagnostics") {
-                        HomeNotice(stringResource(R.string.home_diagnostics), onDiagnostics)
-                    }
+                    item("diagnostics") { HomeNotice(stringResource(R.string.home_diagnostics), onDiagnostics) }
                 }
-                item("running") {
-                    val count = runningLeaders.size + runningTasks.size
-                    CompanionCard {
+                if (filter == -1 || filter == 2) {
+                    item("running") {
                         Column {
                             HomeCardHeading(
-                                stringResource(R.string.home_running_count, counts.inProgress),
-                                actionLabel = if (otherTasks.isNotEmpty()) {
+                                if (data.tasksFetchedAt == null) "进行中 · 待同步" else stringResource(R.string.home_running_count, counts.inProgress),
+                                actionLabel = if (filter == -1 && otherTasks.isNotEmpty()) {
                                     stringResource(if (tasksExpanded) R.string.home_collapse else R.string.home_all_tasks)
                                 } else null,
                                 expand = tasksExpanded,
                                 onAction = { tasksExpanded = !tasksExpanded },
                             )
-                            // The heading number follows the web's root-task-file count; the
-                            // default rows only cover active leaders and status=work tasks, while
-                            // other root tasks sit behind "全部任务". Only show the empty hint when
-                            // the card has no rows at all, otherwise the heading would contradict it.
-                            if (count == 0 && otherTasks.isEmpty()) {
+                            if (data.tasksFetchedAt != null && runningLeaders.isEmpty() && data.tasks.isEmpty()) {
                                 HomeEmpty(stringResource(R.string.home_running_empty))
-                            }
-                            runningLeaders.forEachIndexed { index, item ->
-                                key("leader", item.id) {
-                                    if (index > 0) CompanionDivider()
-                                    LeaderRow(item, onRoute)
-                                }
-                            }
-                            runningTasks.forEachIndexed { index, item ->
-                                key("task", item.path) {
-                                    if (runningLeaders.isNotEmpty() || index > 0) CompanionDivider()
-                                    TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute)
-                                }
-                            }
-                            if (tasksExpanded) {
-                                otherTasks.forEachIndexed { index, item ->
-                                    key("task", item.path) {
-                                        if (count > 0 || index > 0) CompanionDivider()
-                                        TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute)
-                                    }
-                                }
                             }
                         }
                     }
+                    items(runningLeaders, key = { "leader:" + it.id }) { item ->
+                        CompanionCard { LeaderRow(item, onRoute) }
+                    }
+                    val rows = if (tasksExpanded || filter == 2) runningTasks + otherTasks else runningTasks
+                    items(rows, key = { "task:" + it.path }) { item ->
+                        CompanionCard { TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute) }
+                    }
                 }
-                item("completed") {
-                    val canExpand = data.completed.size > COMPLETED_PREVIEW
-                    CompanionCard {
+                if (filter == -1 || filter == 3) {
+                    item("completed") {
+                        val canExpand = filter == -1 && data.completed.size > COMPLETED_PREVIEW
                         Column {
                             HomeCardHeading(
-                                stringResource(R.string.home_completed_count, counts.completedToday),
+                                if (data.completedFetchedAt == null) "今日完成 · 待同步" else stringResource(R.string.home_completed_count, counts.completedToday),
                                 actionLabel = if (canExpand) {
                                     stringResource(if (completedExpanded) R.string.home_collapse else R.string.home_expand)
                                 } else null,
                                 expand = completedExpanded,
                                 onAction = { completedExpanded = !completedExpanded },
                             )
-                            if (data.completed.isEmpty()) HomeEmpty(stringResource(R.string.home_completed_empty))
-                            val rows = if (completedExpanded) data.completed else data.completed.take(COMPLETED_PREVIEW)
-                            rows.forEachIndexed { index, item ->
-                                key(item.path) {
-                                    if (index > 0) CompanionDivider()
-                                    CompletedTaskRow(item.title, Routes.task(item.path), onRoute)
-                                }
+                            if (data.completedFetchedAt != null && data.completed.isEmpty()) {
+                                HomeEmpty(stringResource(R.string.home_completed_empty))
                             }
                         }
+                    }
+                    val rows = if (completedExpanded || filter == 3) data.completed else data.completed.take(COMPLETED_PREVIEW)
+                    items(rows, key = { "done:" + it.path }) { item ->
+                        CompanionCard { CompletedTaskRow(item.title, Routes.task(item.path), onRoute) }
                     }
                 }
                 item("summary") { HomeSummary(data, onRoute) }
@@ -320,25 +293,30 @@ internal fun DashboardScreen(
     replyTarget?.let { target ->
         val phase = state.decisionPhases[target.id]
         val busy = replySubmitting || phase != null
+        val eligible = data.pending.any { it.id == target.id && it.canWriteReply }
         WriteReplySheet(
+            eligible = eligible,
+            onDiscard = {
+                workspace.updateReply(target.id, target.summary, "")
+                replyTarget = null
+            },
             summary = target.summary,
             draft = replyDraft,
             phase = phase,
             busy = busy,
             errorRes = replyError,
             onDraftChange = { next ->
-                replyDraft = next
+                workspace.updateReply(target.id, target.summary, next)
                 if (replyError != null) replyError = null
             },
             onDismiss = {
                 if (!busy) {
                     replyTarget = null
-                    replyDraft = ""
                     replyError = null
                 }
             },
             onSend = {
-                if (busy || replyDraft.isBlank()) return@WriteReplySheet
+                if (!eligible || busy || replyDraft.isBlank()) return@WriteReplySheet
                 val text = replyDraft.trim()
                 if (text.isEmpty()) return@WriteReplySheet
                 replySubmitting = true
@@ -347,9 +325,9 @@ internal fun DashboardScreen(
                     try {
                         val result = onReply(target.id, text)
                         when (result) {
-                            DecisionResult.REPLIED, DecisionResult.ALREADY_CLOSED, DecisionResult.SESSION_CHANGED -> {
+                            DecisionResult.REPLIED, DecisionResult.SESSION_CHANGED -> {
+                                workspace.updateReply(target.id, target.summary, "")
                                 replyTarget = null
-                                replyDraft = ""
                                 replyError = null
                                 result.message?.let(onMessage)
                             }
@@ -412,4 +390,15 @@ private fun HomeEmpty(text: String) {
         style = MaterialTheme.typography.bodySmall,
         color = collieColors.fg3,
     )
+}
+
+@Composable
+private fun SectionHeading(known: Boolean, label: Int, count: Int, empty: Int, tint: Color) {
+    Column {
+        val title = if (known) stringResource(label, count)
+            else if (label == R.string.home_pending_count) "待确认 · 待同步" else "待回复 · 待同步"
+        HomeCardHeading(title,
+            if (count > 0) tint else collieColors.fg)
+        if (known && count == 0) HomeEmpty(stringResource(empty))
+    }
 }
