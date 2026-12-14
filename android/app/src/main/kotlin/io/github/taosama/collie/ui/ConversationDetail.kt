@@ -58,7 +58,8 @@ internal fun TopicMessage(
             if (card != null && start) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { ws.topic = if (ws.topic == card.name) null else card.name },
-                        modifier = Modifier.testTag("message:${line.id}:${card.name}").weight(1f, false)) {
+                        contentPadding = PaddingValues(end = 10.dp),
+                        modifier = Modifier.testTag("message:${line.id}:${card.name}").widthIn(max = 240.dp)) {
                         Text(card.name, color = collieColors.fg2, style = MaterialTheme.typography.titleMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }

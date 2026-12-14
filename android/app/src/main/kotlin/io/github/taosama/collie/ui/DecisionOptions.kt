@@ -9,8 +9,8 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import io.github.taosama.collie.notification.shortChoiceLabel
 
-internal fun pairFits(widths: List<Int>, available: Int, padding: Int, gap: Int) =
-    widths.size == 2 && widths.all { it + padding <= (available - gap) / 2 }
+internal fun choicesFit(widths: List<Int>, available: Int, padding: Int, gap: Int) =
+    widths.size in 2..3 && widths.all { it + padding <= (available - gap * (widths.size - 1)) / widths.size }
 
 @Composable
 internal fun DecisionOptions(
@@ -21,8 +21,8 @@ internal fun DecisionOptions(
     val style = MaterialTheme.typography.labelLarge
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val labels = options.map { if (compactLabels) shortChoiceLabel(it) ?: it else it }
-        val pair = with(LocalDensity.current) {
-            options.size == 2 && options.none { '\n' in it } && pairFits(
+        val inline = with(LocalDensity.current) {
+            options.size in 2..3 && options.none { '\n' in it } && choicesFit(
                 options.map { measure.measure(it, style).size.width }, constraints.maxWidth, 32.dp.roundToPx(), 8.dp.roundToPx())
         }
         @Composable fun option(index: Int, modifier: Modifier) {
@@ -31,7 +31,7 @@ internal fun DecisionOptions(
                 Text(labels[index], style = style)
             }
         }
-        if (pair) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (inline) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.indices.forEach { option(it, Modifier.weight(1f)) }
         } else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             options.indices.forEach { option(it, Modifier.fillMaxWidth()) }

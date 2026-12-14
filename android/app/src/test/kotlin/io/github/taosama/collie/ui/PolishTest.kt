@@ -20,9 +20,10 @@ class PolishTest {
     }
 
     @Test fun pairRequiresRoomForBothLabelsAndSpacing() {
-        assertTrue(pairFits(listOf(120, 100), 312, 32, 8))
-        assertFalse(pairFits(listOf(121, 10), 312, 32, 8))
-        assertFalse(pairFits(listOf(10, 10, 10), 312, 32, 8))
+        assertTrue(choicesFit(listOf(120, 100), 312, 32, 8))
+        assertFalse(choicesFit(listOf(121, 10), 312, 32, 8))
+        assertTrue(choicesFit(listOf(10, 10, 10), 312, 32, 8))
+        assertFalse(choicesFit(listOf(10, 10, 120), 312, 32, 8))
     }
 
     @Test fun longRailsKeepEveryCandidateReachable() {

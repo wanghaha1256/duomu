@@ -14,7 +14,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import io.github.taosama.collie.data.TopicCard
 import kotlin.math.abs
 import androidx.compose.foundation.layout.*
@@ -78,6 +78,9 @@ internal fun MessageRow(
     val haptic = LocalHapticFeedback.current
     // Compose's animation clock respects the system animator duration scale, including zero.
     val position by animateFloatAsState(drag, if (dragging) snap() else tween(180), label = "quote return")
+    LaunchedEffect(canQuote) {
+        if (!canQuote) { dragging = false; drag = 0f }
+    }
     val gesture = if (canQuote) Modifier.pointerInput(line.id, canQuote) {
         val threshold = 56.dp.toPx()
         detectHorizontalDragGestures(
@@ -152,7 +155,8 @@ internal fun TopicRail(cards: List<TopicCard>, choose: (String) -> Unit, openMen
     var preview by remember { mutableIntStateOf(-1) }
     var vertical by remember { mutableIntStateOf(0) }
     val shown = held ?: cards
-    Box(Modifier.fillMaxHeight(.8f).width(16.dp)) {
+    val trackLimit = (shown.size.coerceIn(2, 24) * 24).dp
+    Box(Modifier.heightIn(max = trackLimit).fillMaxHeight(.8f).width(16.dp).testTag("topic-rail")) {
         Column(
             Modifier.fillMaxSize().pointerInput(Unit) {
                 awaitEachGesture {
@@ -199,10 +203,12 @@ internal fun TopicRail(cards: List<TopicCard>, choose: (String) -> Unit, openMen
         }
         shown.getOrNull(preview)?.let { card ->
             val gap = with(LocalDensity.current) { 24.dp.roundToPx() }
-            val max = (LocalConfiguration.current.screenWidthDp - 56).coerceIn(1, 260)
+            val max = with(LocalDensity.current) {
+                (LocalWindowInfo.current.containerSize.width.toDp() - 56.dp).coerceIn(1.dp, 260.dp)
+            }
             androidx.compose.ui.window.Popup(alignment = Alignment.CenterEnd, offset = IntOffset(-gap, vertical)) {
                 Surface(shape = RoundedCornerShape(14.dp), color = c.accent, contentColor = c.onAccent) {
-                    Column(Modifier.widthIn(max = max.dp).padding(12.dp)) {
+                    Column(Modifier.widthIn(max = max).padding(12.dp)) {
                         Text("${preview + 1}/${shown.size} · ${card.name} · ${card.unread} 未读",
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (card.preview.isNotBlank()) Text(card.preview, maxLines = 1,

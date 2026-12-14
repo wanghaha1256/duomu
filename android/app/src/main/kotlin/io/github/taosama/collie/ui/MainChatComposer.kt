@@ -15,7 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -45,7 +46,8 @@ internal fun shortFileName(name: String): String =
 @Composable
 internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTasks: () -> Unit) {
     val c = collieColors
-    val compact = LocalConfiguration.current.screenHeightDp < 500 || WindowInsets.isImeVisible
+    val screenHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val compact = screenHeight in 1.dp..499.dp || WindowInsets.isImeVisible
     val targets = remember(data.nodes) { uploadTargets(data.nodes) }
     val pins = workspace.repo.pinned
     val blocked = data.activeBlocked.size
@@ -63,14 +65,16 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
         }
     }
     if (!compact && count > 0) {
-        TextButton(onClick = { tray = true }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+        TextButton(onClick = { tray = true }, shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.textButtonColors(containerColor = if (blocked + data.pending.size > 0) c.attnSoft
+                else c.info.copy(alpha = .06f)), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(48.dp)) {
             Text(listOfNotNull(
                 "待确认 ${data.pending.size}".takeIf { data.pending.isNotEmpty() },
                 "待回复 $blocked".takeIf { blocked > 0 },
                 pins.firstOrNull()?.let { "钉住 ${pins.size} · $it" },
             ).joinToString("   "), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (blocked + data.pending.size > 0) c.attn else c.info)
-            Text("⌃")
+            Text("▴")
         }
     }
     val resolver = LocalContext.current.applicationContext.contentResolver
@@ -172,7 +176,8 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
             }
             draft.error?.let { Text(it, Modifier.padding(start = 8.dp), color = c.attn,
                 style = MaterialTheme.typography.bodySmall) }
-            val expandable = lineCount >= 4 || draft.field.text.length >= 160
+            val expandable = lineCount >= (if (compact && screenHeight < 500.dp) 2 else 4) ||
+                draft.field.text.length >= 160
             val reminder = compact && count > 0
             // Keep the editor in place when the keyboard opens, including the IME composing span.
             Box(Modifier.fillMaxWidth()) {
@@ -188,7 +193,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                         .padding(vertical = if (compact) 12.dp else 3.dp),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = c.fg),
                     cursorBrush = SolidColor(c.accent),
-                    maxLines = 5,
+                    maxLines = if (compact && screenHeight < 500.dp) 2 else 5,
                     onTextLayout = { lineCount = it.lineCount },
                     decorationBox = { inner ->
                         Box {
@@ -212,7 +217,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                                 targets.size == 1 -> select(targets.keys.single())
                                 else -> chooseMachine = true
                             }
-                        }, modifier = Modifier.semantics { contentDescription = "添加附件" }) {
+                        }, modifier = Modifier.semantics { contentDescription = targets.values.singleOrNull()?.let { "添加附件到 $it" } ?: "添加附件" }) {
                             Text("＋", fontSize = 22.sp)
                         }
                         DropdownMenu(expanded = chooseMachine, onDismissRequest = { chooseMachine = false }) {

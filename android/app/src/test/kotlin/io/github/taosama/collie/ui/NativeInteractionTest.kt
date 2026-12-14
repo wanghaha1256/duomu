@@ -206,6 +206,54 @@ class NativeInteractionTest {
         }
     }
 
+    @Test fun sendPositionIsStableWhenLongEditorBecomesAvailable() {
+        val ws = ChatWorkspace("test", MainChatRepository(HubApi()) { null })
+        controller.get().setContent { CompanionTheme { MainChatComposer(ws, Dashboard()) {} } }
+        fun right() = compose.onNodeWithTag("send").fetchSemanticsNode().boundsInRoot.right
+        val start = right()
+        compose.onNode(hasSetTextAction()).performTextInput("草稿".repeat(82))
+        compose.onNodeWithText("展开").assertIsDisplayed()
+        assertEquals(start, right(), 1f)
+        compose.onNodeWithText("展开").performClick()
+        compose.onNodeWithText("完成").performClick()
+        compose.runOnIdle {
+            assertEquals(164, ws.draft(null).field.text.length)
+            assertFalse(ws.draft(null).sending)
+            ws.close()
+        }
+    }
+
+    @Test fun railHoldsCandidatesUntilReleaseAndCancelsWithoutSelecting() {
+        fun card(name: String) = TopicCard(name, 1, "doing", 1, 0, emptyList(), "", "")
+        val initial = (1..8).map { card("话题$it") }
+        val cards = androidx.compose.runtime.mutableStateOf(initial)
+        val picked = mutableListOf<String>()
+        controller.get().setContent {
+            CompanionTheme { TopicRail(cards.value, { picked.add(it) }, { error("drag must not open menu") }) }
+        }
+        val rail = compose.onNodeWithTag("topic-rail")
+        rail.performTouchInput { down(topCenter); moveTo(center); cancel() }
+        compose.runOnIdle { assertTrue(picked.isEmpty()) }
+        rail.performTouchInput { down(topCenter); moveTo(center) }
+        compose.runOnIdle {
+            assertTrue(picked.isEmpty())
+            cards.value = initial.reversed()
+        }
+        rail.performTouchInput { moveTo(bottomCenter); up() }
+        compose.runOnIdle { assertEquals(listOf("话题8"), picked) }
+    }
+
+    @Test fun inboxSearchHidesSecondaryActionsAndKeepsUnreadCount() {
+        val ws = ChatWorkspace("test", MainChatRepository(HubApi()) { null })
+        val dashboard = Dashboard(inbox = listOf(InboxItem("a", name = "讨论组", unread = 3)))
+        controller.get().setContent { CompanionTheme { InboxList(ws, dashboard) } }
+        compose.onNodeWithText("高级功能").assertExists()
+        compose.onNode(hasSetTextAction()).performTextInput("讨论")
+        compose.onNodeWithText("高级功能").assertDoesNotExist()
+        compose.onNodeWithText("3 未读").assertExists()
+        compose.runOnIdle { ws.close() }
+    }
+
     @Test fun attachmentUndoRestoresOrderWithoutUploadingFinishedFilesAgain() {
         val draft = ChatDraft()
         fun file(key: String) = DraftFile(android.net.Uri.parse("content://test/$key"), key)

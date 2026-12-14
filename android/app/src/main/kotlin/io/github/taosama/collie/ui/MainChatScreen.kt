@@ -151,6 +151,12 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
         initialized = true
         if (target != null) workspace.jump = null
     }
+    // IME, attachment and draft height changes should only move readers already following the tail.
+    LaunchedEffect(initialized) {
+        if (initialized) snapshotFlow { list.layoutInfo.viewportSize.height }.collect { height ->
+            if (height > 0 && follow && !list.isScrollInProgress) bottom()
+        }
+    }
     LaunchedEffect(initialized, messages.lastOrNull()) {
         if (!initialized) return@LaunchedEffect
         if (follow && !list.isScrollInProgress) bottom()

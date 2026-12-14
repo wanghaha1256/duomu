@@ -8,6 +8,8 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
@@ -22,6 +24,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import io.github.taosama.collie.data.PendingDecision
+import io.github.taosama.collie.data.Dashboard
+import io.github.taosama.collie.data.MainChatRepository
+import io.github.taosama.collie.data.HubApi
+import org.json.JSONObject
 import io.github.taosama.collie.sync.CompanionState
 import io.github.taosama.collie.sync.SyncStatus
 import org.junit.Assert.assertNotNull
@@ -169,6 +175,36 @@ class OptReplyUiRenderTest {
         assertTrue("自己写 and 交给 Collie should sit on the same row 2: write=$writeBtn delegate=$delegateBtn", abs(writeBtn.top - delegateBtn.top) < 4f)
         assertTrue("交给 Collie should sit right of 自己写: write=$writeBtn delegate=$delegateBtn", delegateBtn.left > writeBtn.right)
         assertTrue("交给 Collie must stay inside 390dp width: delegate=$delegateBtn width=${threeOptWidthPx[0]}", delegateBtn.right <= threeOptWidthPx[0])
+    }
+
+    @Test fun chatReadingAreaAndBottomToolsFitPhoneWidths() {
+        for ((width, scale) in listOf(390 to 1f, 360 to 1.3f)) {
+            val repo = MainChatRepository(HubApi()) { null }
+            repo.snapshot(JSONObject("""{"entries":[
+                {"id":"e1","role":"user","topic":"移动端","text":"帮我对比这两版的阅读体验。"},
+                {"id":"e2","role":"collie","topic":"移动端","text":"## 主会话\n- **阅读区域** 更宽。\n- 工具移到底部，保留发送位置。"},
+                {"id":"e3","role":"user","topic":"发布计划","text":"列一下版本信息。"},
+                {"id":"e4","role":"collie","topic":"发布计划","text":"版本号是 `0.1.14-dev`，构建号 16。"}
+            ],"pinned":[{"summary":"先做真机回归"}]}"""))
+            val ws = ChatWorkspace("capture", repo)
+            val bounds = mutableMapOf<String, Rect>()
+            val density = floatArrayOf(1f)
+            renderAndMeasure("chat-$width.png", widthDp = width, fontScale = scale, densityOut = density,
+                onMeasured = { collectTextBounds(it, bounds) }) {
+                Column(Modifier.fillMaxWidth().height(780.dp).background(collieColors.bg)) {
+                    Box(Modifier.weight(1f)) { MainChatScreen(ws, Dashboard(), {}, {}) }
+                    CompanionTabs(1) {}
+                }
+            }
+            val title = requireNotNull(bounds["全部话题 ▾"])
+            val composer = requireNotNull(bounds["告诉 Collie…"])
+            val navigation = requireNotNull(bounds["主会话"])
+            assertTrue(title.bottom <= 56 * density[0])
+            assertTrue(composer.bottom < navigation.top)
+            assertTrue(bounds.containsKey("发布计划"))
+            assertTrue(bounds.keys.any { it.startsWith("• 阅读区域") })
+            ws.close()
+        }
     }
 
     private fun collectTextBounds(composeView: ComposeView, out: MutableMap<String, Rect>) {
