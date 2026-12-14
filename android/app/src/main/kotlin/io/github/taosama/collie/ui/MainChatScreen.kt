@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,7 +39,6 @@ internal fun MainChatScreen(
     val owner = LocalLifecycleOwner.current
     var retry by remember { mutableIntStateOf(0) }
     var menu by remember { mutableStateOf(false) }
-    var showPinned by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(owner, repo, retry) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { repo.observe() }
     }
@@ -81,22 +79,7 @@ internal fun MainChatScreen(
                 TopicRail(repo.cards, { workspace.topic = it }, { menu = true })
             }
         }
-        if (data.pending.isNotEmpty() || data.blocked.isNotEmpty() || repo.pinned.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (data.pending.isNotEmpty() || data.blocked.isNotEmpty()) {
-                    TextButton(onClick = showTasks) {
-                        Text("待确认 ${data.pending.size} · 待回复 ${data.blocked.size}", color = c.attn)
-                    }
-                }
-                if (repo.pinned.isNotEmpty()) {
-                    TextButton(onClick = { showPinned = !showPinned }) { Text("钉住 ${repo.pinned.size} ▾") }
-                }
-            }
-            if (showPinned) LazyColumn(Modifier.heightIn(max = 136.dp).padding(horizontal = 16.dp)) {
-                items(repo.pinned) { Text(it, Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall) }
-            }
-        }
-        MainChatComposer(workspace, data)
+        MainChatComposer(workspace, data, showTasks)
     }
 }
 

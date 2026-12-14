@@ -108,6 +108,7 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
         if (navigation.isNotEmpty()) navigation.removeAt(navigation.lastIndex)
     }
     var chatOpen by mutableStateOf(false)
+    var pickMachine = ""
     var pickTarget: String? = null
     var pickScope: String? = null
     fun draft(key: String?) = drafts.getOrPut(key) { ChatDraft() }

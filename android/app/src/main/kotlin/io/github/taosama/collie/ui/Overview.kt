@@ -24,7 +24,7 @@ internal fun CompanionTabs(selected: Int, onClick: (Int) -> Unit) {
     val colors = collieColors
     Column(Modifier.background(colors.bg).navigationBarsPadding()) {
         HorizontalDivider(color = colors.line)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp)) {
             val icons = listOf(R.drawable.ic_home_inbox, R.drawable.ic_collie_mark, R.drawable.ic_settings_gear, R.drawable.ic_home_computer)
             listOf("待办", "主会话", "设置", "更多").forEachIndexed { index, title ->
                 val active = selected == index
@@ -32,7 +32,7 @@ internal fun CompanionTabs(selected: Int, onClick: (Int) -> Unit) {
                 Column(
                     Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
                         .selectable(active, role = Role.Tab) { onClick(index) }
-                        .heightIn(min = 52.dp),
+                        .heightIn(min = 48.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
