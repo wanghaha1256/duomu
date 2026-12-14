@@ -1,6 +1,12 @@
 package io.github.taosama.collie.ui
 
-import androidx.compose.foundation.background
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -22,16 +28,41 @@ import org.json.JSONObject
 @Composable
 internal fun TopicMessage(
     ws: ChatWorkspace, line: ChatLine, card: TopicCard?, start: Boolean,
-    highlighted: Boolean, navigate: (String) -> Unit,
+    highlighted: Boolean, navigate: (String) -> Unit, end: Boolean = true,
 ) {
     val draft = ws.draft(ws.topic)
     val tint = card?.let { topicTint(it.color, isSystemInDarkTheme()) }
-    val paint = if (tint == null) Modifier else Modifier.background(tint.copy(alpha = .06f))
-    Row(Modifier.fillMaxWidth().then(paint).height(IntrinsicSize.Min)) {
-        if (tint != null) Spacer(Modifier.width(3.dp).fillMaxHeight().background(tint))
-        Column(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 3.dp)) {
-            if (card != null && start) TopicChip(card, ws.topic == card.name, "message:${line.id}") {
-                ws.topic = if (ws.topic == card.name) null else card.name
+    // Keep one lazy item per message so an existing reading anchor survives paging.
+    val paint = if (tint == null) Modifier else Modifier.drawBehind {
+        val r = minOf(14.dp.toPx(), size.height / 2)
+        val w = 2.dp.toPx()
+        val edge = Path().apply {
+            if (start) {
+                moveTo(r + w / 2, w / 2)
+                arcTo(Rect(w / 2, w / 2, w / 2 + 2*r, w / 2 + 2*r), 270f, -90f, false)
+            } else moveTo(w / 2, 0f)
+            lineTo(w / 2, if (end) size.height - r - w / 2 else size.height)
+            if (end) arcTo(Rect(w / 2, size.height - 2*r - w / 2, 2*r + w / 2, size.height - w / 2),
+                180f, -90f, false)
+        }
+        drawPath(edge, tint.copy(alpha = .45f), style = Stroke(w))
+        edge.lineTo(size.width, size.height)
+        edge.lineTo(size.width, 0f)
+        edge.close()
+        drawPath(edge, Brush.horizontalGradient(listOf(tint.copy(alpha = .06f), tint.copy(alpha = 0f)),
+            endX = size.width * .35f))
+    }
+    Box(Modifier.fillMaxWidth().padding(top = if (start) 8.dp else 0.dp).then(paint)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)) {
+            if (card != null && start) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { ws.topic = if (ws.topic == card.name) null else card.name },
+                        modifier = Modifier.testTag("message:${line.id}:${card.name}").weight(1f, false)) {
+                        Text(card.name, color = collieColors.fg2, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
+                }
             }
             MessageRow(line, highlighted, !draft.sending,
                 quote = { draft.quote = line },

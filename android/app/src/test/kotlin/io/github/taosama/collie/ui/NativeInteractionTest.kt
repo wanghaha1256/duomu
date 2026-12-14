@@ -70,6 +70,8 @@ class NativeInteractionTest {
                 }
             }
         }
+        compose.onNodeWithText("引用").assertDoesNotExist()
+        compose.onNodeWithTag("body:e1").assertWidthIsAtLeast(315.dp).performClick()
         compose.onNodeWithText("引用").performClick()
         compose.onNodeWithText("移除").performClick()
         compose.onNodeWithText("撤销移除引用").performClick()
@@ -121,16 +123,17 @@ class NativeInteractionTest {
         controller.get().setContent {
             CompanionTheme { MainChatScreen(workspace, Dashboard(), workspace::navigate, {}) }
         }
-        compose.onNodeWithTag("topic:设计").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("message:e2:设计").assertDoesNotExist()
+        compose.onNodeWithTag("message:e1:设计").assertIsDisplayed().performClick()
         compose.onNodeWithText("乙回复").assertDoesNotExist()
         compose.onNodeWithText("甲回复").assertExists()
         compose.onNodeWithTag("message:e1:设计").assertExists()
-        compose.onNodeWithText("清除筛选").performClick()
+        compose.onNodeWithTag("message:e1:设计").performClick()
         compose.onNodeWithText("乙回复").assertExists()
-        compose.onNodeWithTag("topic:构建").performClick()
+        compose.onNodeWithTag("message:e3:构建").performClick()
         compose.onNodeWithText("甲问题").assertDoesNotExist()
         compose.onNodeWithText("乙回复").assertIsDisplayed()
-        compose.onNodeWithText("搜索").performClick()
+        compose.onNodeWithContentDescription("搜索").performClick()
         compose.runOnIdle {
             assertEquals(Section.SEARCH, workspace.page?.kind)
             assertNull(org.robolectric.Shadows.shadowOf(controller.get()).nextStartedActivity)

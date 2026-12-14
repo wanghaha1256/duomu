@@ -14,6 +14,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,27 +75,18 @@ internal fun MessageRow(
         if (drag > 0f) Text("引用", Modifier.align(Alignment.CenterStart), color = c.info)
         Column(
             Modifier.fillMaxWidth().offset { IntOffset(drag.roundToInt(), 0) }.then(gesture)
-                .background(if (highlighted) c.attnSoft else c.bg, RoundedCornerShape(14.dp)),
+                .background(if (highlighted) c.attnSoft else androidx.compose.ui.graphics.Color.Transparent,
+                    RoundedCornerShape(14.dp)),
             horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    listOf(if (mine) "我" else "Collie", line.topic, receiptLabel(line.receipt))
-                        .filter { it.isNotEmpty() }.joinToString(" · "),
-                    Modifier.weight(1f, fill = false), color = if (line.receipt == "failed") c.danger else c.fg3,
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                if (line.canQuote) TextButton(onClick = quote, enabled = allowQuote,
-                    contentPadding = PaddingValues(horizontal = 8.dp)) { Text("引用", color = c.info) }
-                else TextButton(onClick = detail) { Text("查看决定") }
-            }
             val shape = RoundedCornerShape(16.dp)
             Column(
-                Modifier.clip(shape).background(if (mine) c.bg3 else c.bg2)
+                (if (mine) Modifier.fillMaxWidth(.8f).clip(shape).background(c.bg3)
+                    else Modifier.fillMaxWidth()).testTag("body:${line.id}")
                     .combinedClickable(onClick = { expanded = !expanded }, onClickLabel = "展开操作",
                         onLongClickLabel = if (canQuote) "引用消息" else null,
                         onLongClick = if (canQuote) quote else null)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(horizontal = if (mine) 14.dp else 0.dp, vertical = if (mine) 11.dp else 4.dp),
             ) {
                 if (line.quote.isNotBlank()) {
                     Text("↳ " + line.quote, maxLines = 2, color = c.fg3,
@@ -104,9 +96,15 @@ internal fun MessageRow(
                 val body = line.text.ifEmpty { "查看完整内容" }
                 if (expanded) {
                     SelectionContainer { Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge) }
-                    TextButton(onClick = detail) { Text("消息详情") }
                 } else Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge,
                     maxLines = 18, overflow = TextOverflow.Ellipsis)
+            }
+            val receipt = receiptLabel(line.receipt)
+            if (receipt.isNotEmpty()) Text(receipt, style = MaterialTheme.typography.labelMedium,
+                color = if (line.receipt == "failed") c.danger else c.fg3)
+            if (expanded || line.decision) Row {
+                if (line.canQuote) TextButton(onClick = quote, enabled = allowQuote) { Text("引用") }
+                TextButton(onClick = detail) { Text(if (line.decision) "查看决定" else "消息详情") }
             }
         }
     }
@@ -122,7 +120,7 @@ internal fun TopicRail(cards: List<io.github.taosama.collie.data.TopicCard>, cho
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     var preview by remember(names) { mutableIntStateOf(-1) }
     val pick by rememberUpdatedState(choose)
-    Box(Modifier.fillMaxHeight().width(44.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxHeight().width(16.dp), contentAlignment = Alignment.Center) {
         Column(
             Modifier.fillMaxHeight(.8f).fillMaxWidth().padding(end = 6.dp)
                 .clickable(role = Role.Button, onClickLabel = "选择话题", onClick = openMenu)

@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,23 +54,6 @@ internal fun TopicChip(card: TopicCard, selected: Boolean, tag: String, select: 
             }
             if (card.pending.isNotEmpty()) Badge(containerColor = collieColors.attn, contentColor = collieColors.bg) {
                 Text("待 ${card.pending.size}")
-            }
-        }
-    }
-}
-
-@Composable
-internal fun TopicStrip(ws: ChatWorkspace) {
-    if (!ws.repo.topicsEnabled) return
-    val selected = ws.topic
-    if (ws.repo.cards.isEmpty() && selected == null) return
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (selected != null) TextButton(onClick = { ws.topic = null }) { Text("清除筛选") }
-        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(ws.repo.cards.sortedByDescending { it.name == selected }, key = { it.name }) { card ->
-                TopicChip(card, selected == card.name, "topic") {
-                    ws.topic = if (selected == card.name) null else card.name
-                }
             }
         }
     }
