@@ -1,0 +1,46 @@
+/* APK-only, using the Hub's theme and the same mobile breakpoint as app-core.js. */
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  :is(#v-auto, #v-devices) > .d-head {
+    min-height: 46px;
+    padding-block: 0;
+    gap: 6px;
+  }
+  :is(#v-auto, #v-devices) > .d-head .d-meta.muted { display: none; }
+  :is(#v-auto, #v-devices) > .d-head .back { width: 44px; height: 44px; }
+  :is(#auto-tabs, #dev-tabs) {
+    padding: 2px 8px;
+    gap: 2px;
+    scroll-padding-inline: 8px;
+  }
+  :is(#auto-tabs, #dev-tabs) button {
+    padding-inline: 9px;
+    min-height: 44px;
+  }
+  #v-auto :is(.mem-search, .set-grid .pick, .set-actions .btn, .market-bar-acts .btn, .market-entry .btn,
+              .inbox-chs button, .inbox-chips button),
+  #v-devices :is(.seg button, .tu-info-btn, .tu-more-btn) { min-height: 44px; }
+  #v-auto .set-grid .pick {
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    font-size: var(--fs-body);
+  }
+  #v-auto .set-sec { padding: 14px; gap: 12px; }
+  #v-auto .set-grid { gap: 8px; }
+  #v-auto .set-grid > label:not(.check) {
+    font-size: var(--fs-meta);
+    overflow-wrap: anywhere;
+  }
+  #v-auto .market-bar { gap: 8px; margin-bottom: 8px; }
+  #v-devices .st-page { gap: 12px; }
+  /* Relative container units let enlarged text and narrow panels fall back to stacked fields. */
+  @container settings (min-width: 22em) {
+    #v-auto .set-grid > label:has(> .pick) {
+      grid-template-columns: minmax(6em, 36%) minmax(0, 1fr);
+      align-items: center;
+      gap: 4px 10px;
+    }
+    #v-auto .set-grid > label > .pick { grid-column: 2; grid-row: 1; }
+    #v-auto .set-grid > label > small { grid-column: 1 / -1; }
+  }
+}

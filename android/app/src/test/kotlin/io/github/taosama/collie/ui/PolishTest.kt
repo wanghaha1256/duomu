@@ -43,4 +43,14 @@ class PolishTest {
         assertEquals(labels["b"], labels["d"])
         assertEquals("Mac · app", labels["c"])
     }
+
+    @Test fun embeddedStylesAreOnlyForThePairedHttpsShell() {
+        val origin = "https://hub.example"
+        val code = requireNotNull(embeddedStyle(origin, "$origin/#/auto/settings", "a { color: red }"))
+        assertTrue(code.contains("location.origin"))
+        assertFalse(code.contains("cookie"))
+        for (url in listOf("http://hub.example/", "$origin:444/", "$origin/file", "$origin/?q=1", "https://other.example/")) {
+            assertNull(embeddedStyle(origin, url, ""))
+        }
+    }
 }

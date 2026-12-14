@@ -72,7 +72,7 @@ android {
         minSdk = 36
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = providers.environmentVariable("ANDROID_VERSION_CODE").orNull?.toInt() ?: 15
+        versionCode = providers.environmentVariable("ANDROID_VERSION_CODE").orNull?.toInt() ?: 16
         versionName = providers.environmentVariable("ANDROID_VERSION_NAME").getOrElse("0.1.14")
         resValue("string", "app_name", "Duomu")
         // Build-injected SuperX selfuse package list (comma-separated); empty for stock builds.

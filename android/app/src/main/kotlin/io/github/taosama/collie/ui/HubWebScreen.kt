@@ -14,6 +14,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import io.github.taosama.collie.R
+import org.json.JSONObject
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.taosama.collie.data.HubCredentials
@@ -82,6 +87,10 @@ internal fun HubWebScreen(workspace: ChatWorkspace, page: NativePage) {
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
         file.finish(uris?.filter { it.scheme == "content" }?.toTypedArray())
     }
+    val style = remember(context) {
+        context.assets.open("hub-mobile.css").bufferedReader().use { it.readText() }
+    }
+    var menu by remember { mutableStateOf(false) }
     var browser by remember { mutableStateOf<WebView?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableIntStateOf(0) }
@@ -93,11 +102,22 @@ internal fun HubWebScreen(workspace: ChatWorkspace, page: NativePage) {
     }
     BackHandler { back() }
     Column(Modifier.fillMaxSize().imePadding()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = { back() }) { Text(if (canBack) "上页" else "返回") }
-            Text(page.detail.ifBlank { "Duomu" }, Modifier.weight(1f), maxLines = 1)
-            TextButton(onClick = { browser?.reload() }) { Text("刷新") }
-            TextButton(onClick = { workspace.back() }) { Text("关闭") }
+            Text(page.detail.ifBlank { "Duomu" }, Modifier.weight(1f), maxLines = 1,
+                style = MaterialTheme.typography.titleMedium, overflow = TextOverflow.Ellipsis)
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(painterResource(R.drawable.ic_chat_more), "网页操作")
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("刷新") }, onClick = {
+                        menu = false
+                        if (browser == null) { error = null; attempt++ } else browser?.reload()
+                    })
+                    DropdownMenuItem(text = { Text("关闭") }, onClick = { menu = false; workspace.back() })
+                }
+            }
         }
         if (error != null || url == null) {
             TextButton(onClick = { error = null; attempt++ }) { Text(error ?: "地址无效") }
@@ -140,6 +160,11 @@ internal fun HubWebScreen(workspace: ChatWorkspace, page: NativePage) {
                                 if (linkTarget(origin, req.url.toString()) == LinkTarget.HUB) return null
                                 return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(),
                                     ByteArrayInputStream(ByteArray(0)))
+                            }
+
+                            override fun onPageFinished(v: WebView, finished: String?) {
+                                if (browser !== v || finished == null || v.url != finished) return
+                                embeddedStyle(origin, finished, style)?.let { v.evaluateJavascript(it, null) }
                             }
 
                             override fun doUpdateVisitedHistory(v: WebView, next: String?, reload: Boolean) {
@@ -185,4 +210,25 @@ internal fun HubWebScreen(workspace: ChatWorkspace, page: NativePage) {
             )
         }
     }
+}
+
+// The app shell stays mounted across hash navigation. Scope the stylesheet to its two page roots.
+// Recheck in JS as navigation can race the posted evaluation. No bridge or user data is exposed.
+internal fun embeddedStyle(origin: String, url: String, css: String): String? {
+    if (linkTarget(origin, url) != LinkTarget.HUB) return null
+    val parsed = url.toHttpUrlOrNull() ?: return null
+    if (parsed.encodedPath != "/" || parsed.query != null) return null
+    val expected = parsed.newBuilder().fragment(null).build().toString()
+    return """
+        (() => {
+          if (location.origin + "/" !== ${JSONObject.quote(expected)} || location.pathname !== "/" ||
+              location.search || window !== window.top || document.getElementById("duomu-embedded")) return;
+          if (!document.querySelector("#app #v-auto > #auto-tabs") ||
+              !document.querySelector("#app #v-devices > #dev-tabs")) return;
+          const node = document.createElement("style");
+          node.id = "duomu-embedded";
+          node.textContent = ${JSONObject.quote(css)};
+          document.head.append(node);
+        })()
+    """.trimIndent()
 }
