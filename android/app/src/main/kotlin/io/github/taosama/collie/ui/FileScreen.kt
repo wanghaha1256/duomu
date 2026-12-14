@@ -134,10 +134,10 @@ internal fun FileScreen(ws: ChatWorkspace, page: NativePage, version: Int) {
                     translationY = pan.y
                 }, contentScale = ContentScale.Fit)
             }
-            SuggestionChip(onClick = { pan = Offset.Zero; scale = 1f }) { Text("双指缩放 · 重置") }
+            TextButton(onClick = { pan = Offset.Zero; scale = 1f }) { Text("双指缩放 · 重置") }
         } else if (loading) CircularProgressIndicator(Modifier.padding(16.dp))
         else Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) { SelectionContainer { Text(text) } }
-        SuggestionChip(onClick = {
+        TextButton(onClick = {
             ws.full("#/file?path=" + Uri.encode(page.id) + "&machine=" + Uri.encode(machine), "文件阅读器")
         }) { Text("内置阅读器") }
     }
