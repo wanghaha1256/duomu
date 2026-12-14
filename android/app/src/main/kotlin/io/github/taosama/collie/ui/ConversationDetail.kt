@@ -148,12 +148,9 @@ private fun DecisionActions(
         }
     }
     if (!resolved) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (check) Button(onClick = { submit() }, enabled = !busy) { Text("已看") }
-            options.forEach { choice ->
-                OutlinedButton(onClick = { submit(choice) }, enabled = !busy) { Text(choice) }
-            }
-        }
+        if (check) Button(onClick = { submit() }, enabled = !busy,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("已看") }
+        DecisionOptions(options, !busy) { submit(it) }
         if (allowReply) {
             OutlinedTextField(typed, { ws.updateReply(page.id, page.id, it) }, Modifier.fillMaxWidth(),
                 label = { Text("自己写") }, enabled = !busy, maxLines = 5)

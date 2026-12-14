@@ -4,7 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import io.github.taosama.collie.data.TopicCard
+import kotlin.math.abs
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -113,42 +119,76 @@ internal fun MessageRow(
 internal fun railIndex(y: Float, height: Int, count: Int) =
     if (height <= 0 || count <= 0) -1 else (y / height * count).toInt().coerceIn(0, count - 1)
 
+internal fun railSegment(index: Int, count: Int): Int =
+    if (index !in 0 until count) -1 else index * minOf(count, 24) / count
+
 @Composable
-internal fun TopicRail(cards: List<io.github.taosama.collie.data.TopicCard>, choose: (String) -> Unit, openMenu: () -> Unit) {
+internal fun TopicRail(cards: List<TopicCard>, choose: (String) -> Unit, openMenu: () -> Unit) {
     val c = collieColors
-    val names = cards.map { it.name }
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    var preview by remember(names) { mutableIntStateOf(-1) }
+    val current by rememberUpdatedState(cards)
     val pick by rememberUpdatedState(choose)
-    Box(Modifier.fillMaxHeight().width(16.dp), contentAlignment = Alignment.Center) {
+    val open by rememberUpdatedState(openMenu)
+    var held by remember { mutableStateOf<List<TopicCard>?>(null) }
+    var preview by remember { mutableIntStateOf(-1) }
+    var vertical by remember { mutableIntStateOf(0) }
+    val shown = held ?: cards
+    Box(Modifier.fillMaxHeight(.8f).width(16.dp)) {
         Column(
-            Modifier.fillMaxHeight(.8f).fillMaxWidth().padding(end = 6.dp)
-                .clickable(role = Role.Button, onClickLabel = "选择话题", onClick = openMenu)
-                .pointerInput(names) {
-                    detectVerticalDragGestures(
-                        onDragStart = { preview = railIndex(it.y, size.height, names.size) },
-                        onDragCancel = { preview = -1 },
-                        onDragEnd = {
-                            names.getOrNull(preview)?.let(pick)
-                            preview = -1
-                        },
-                    ) { change, _ -> preview = railIndex(change.position.y, size.height, names.size) }
-                },
+            Modifier.fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    if (down.position.x !in 0f..size.width.toFloat()) return@awaitEachGesture
+                    val frozen = current.toList()
+                    held = frozen
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                            if (change.id != down.id || change.isConsumed) break
+                            val delta = change.position - down.position
+                            if (abs(delta.x) > maxOf(viewConfiguration.touchSlop, abs(delta.y)) ||
+                                abs(delta.x) > 48.dp.toPx()) break
+                            if (change.changedToUp()) {
+                                val target = frozen.getOrNull(preview)
+                                if (target == null) open()
+                                else if (current.any { it.name == target.name }) pick(target.name)
+                                break
+                            }
+                            if (preview < 0 && abs(delta.y) < viewConfiguration.touchSlop) continue
+                            change.consume()
+                            preview = railIndex(change.position.y, size.height, frozen.size)
+                            val limit = (size.height / 2 - 42.dp.roundToPx()).coerceAtLeast(0)
+                            vertical = (change.position.y.roundToInt() - size.height / 2 - 36.dp.roundToPx())
+                                .coerceIn(-limit, limit)
+                        }
+                    } finally {
+                        held = null
+                        preview = -1
+                    }
+                }
+            },
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val segments = names.size.coerceAtMost(24)
-            repeat(segments) { index ->
-                val active = preview >= 0 && preview * segments / names.size == index
-                Spacer(Modifier.weight(1f).padding(vertical = 2.dp).width(if (active) 10.dp else 5.dp)
+            val segments = minOf(24, shown.size)
+            repeat(segments) { i ->
+                val active = railSegment(preview, shown.size) == i
+                val card = shown[if (active) preview else (i * shown.size + segments - 1) / segments]
+                Spacer(Modifier.weight(1f).padding(vertical = 1.dp).width(5.dp)
                     .clip(RoundedCornerShape(4.dp)).background(
-                        topicTint(cards[index * names.size / segments].color, dark).copy(alpha = if (active) 1f else .65f),
-                    ))
+                        topicTint(card.color, dark).copy(alpha = if (active) 1f else .55f)))
             }
         }
-        names.getOrNull(preview)?.let {
-            androidx.compose.ui.window.Popup(alignment = Alignment.CenterEnd, offset = IntOffset(-80, 0)) {
-                Surface(shape = RoundedCornerShape(16.dp), color = c.accent, contentColor = c.onAccent) {
-                    Text(it, Modifier.widthIn(max = 220.dp).padding(14.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        shown.getOrNull(preview)?.let { card ->
+            val gap = with(LocalDensity.current) { 24.dp.roundToPx() }
+            val max = (LocalConfiguration.current.screenWidthDp - 56).coerceIn(1, 260)
+            androidx.compose.ui.window.Popup(alignment = Alignment.CenterEnd, offset = IntOffset(-gap, vertical)) {
+                Surface(shape = RoundedCornerShape(14.dp), color = c.accent, contentColor = c.onAccent) {
+                    Column(Modifier.widthIn(max = max.dp).padding(12.dp)) {
+                        Text("${preview + 1}/${shown.size} · ${card.name} · ${card.unread} 未读",
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (card.preview.isNotBlank()) Text(card.preview, maxLines = 1,
+                            style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

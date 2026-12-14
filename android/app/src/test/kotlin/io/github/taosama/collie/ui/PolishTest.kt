@@ -16,4 +16,17 @@ class PolishTest {
         assertEquals("报告.md", shortFileName("报告.md"))
         assertTrue(shortFileName("a".repeat(30) + ".json").endsWith(".json"))
     }
+
+    @Test fun pairRequiresRoomForBothLabelsAndSpacing() {
+        assertTrue(pairFits(listOf(120, 100), 312, 32, 8))
+        assertFalse(pairFits(listOf(121, 10), 312, 32, 8))
+        assertFalse(pairFits(listOf(10, 10, 10), 312, 32, 8))
+    }
+
+    @Test fun longRailsKeepEveryCandidateReachable() {
+        for (count in listOf(1, 8, 30)) {
+            assertEquals((0 until count).toList(), (0 until count).map { railIndex(it + .5f, count, count) })
+            assertEquals(minOf(count, 24), (0 until count).map { railSegment(it, count) }.distinct().size)
+        }
+    }
 }

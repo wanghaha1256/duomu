@@ -110,13 +110,7 @@ internal fun DecisionRow(
                         enabled = false,
                     )
                 } else {
-                    options.forEachIndexed { index, option ->
-                        CompanionButton(
-                            shortChoiceLabel(option) ?: option,
-                            { onChoose(option) },
-                            primary = index == 0,
-                        )
-                    }
+                    DecisionOptions(options, true, compactLabels = true, onChoose = onChoose)
                     if (options.size == MAX_NATIVE_CHOICES && item.canWriteReply && item.canDelegateToCollie) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),

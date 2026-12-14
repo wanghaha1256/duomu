@@ -185,8 +185,8 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
     DisposableEffect(Unit) {
         onDispose { if (initialized) place()?.let { workspace.places[topic] = it } }
     }
-    Box(Modifier.fillMaxSize()) {
-        LazyColumn(state = list, modifier = Modifier.fillMaxSize(),
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = 8.dp, end = 16.dp, bottom = 20.dp)) {
             item("history") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -216,20 +216,27 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
         }
         unavailable?.let { id ->
             FilledTonalButton(onClick = { unavailable = null; workspace.open(NativePage(Section.MESSAGE, id)) },
-                modifier = Modifier.align(Alignment.TopCenter)) { Text("未找到消息 · 查看详情") }
+                modifier = Modifier.fillMaxWidth()) { Text("未找到消息 · 查看详情") }
         }
-        Row(Modifier.align(Alignment.BottomCenter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            previous?.let { saved ->
-                FilledTonalButton(onClick = { scope.launch { locate(saved); previous = null } }) { Text("回原处") }
-            }
-            if (initialized && list.canScrollForward) {
-                FilledTonalButton(onClick = {
-                    previous = place()
-                    scope.launch {
+        val saved = previous
+        if (initialized && (saved != null || list.canScrollForward)) {
+            FilledTonalButton(onClick = {
+                scope.launch {
+                    if (saved != null) {
+                        locate(saved)
+                        previous = null
+                    } else {
+                        previous = place()
                         val first = unread.firstOrNull()
                         if (first == null) bottom() else locate(ReadingPlace(first.id, 0))
                     }
-                }) { Text(if (unread.isEmpty()) "↓ 最新" else "↓ ${unread.size} 条新回复") }
+                }
+            }) {
+                Text(when {
+                    saved != null -> "回原处"
+                    unread.isEmpty() -> "↓ 最新"
+                    else -> "↓ ${unread.size} 条新回复"
+                })
             }
         }
     }
