@@ -18,23 +18,49 @@ internal class MainChatRepository(
     private val current: () -> HubCredentials?,
 ) {
     private fun device() = current() ?: throw CancellationException("Pairing changed")
-    var lines by mutableStateOf(emptyList<ChatLine>())
+    internal fun session() = device()
+    internal suspend fun read(path: String, params: Map<String, String> = emptyMap()) =
+        api.get(device(), path, params)
+    internal suspend fun write(path: String, body: JSONObject) = api.post(device(), path, body)
+    internal suspend fun worker(name: String) = api.entity(device(), listOf("super", "worker", name))
+    internal suspend fun paneCommand(id: String, command: String, body: JSONObject) =
+        api.entity(device(), listOf("panes", id, command), body)
+    internal suspend fun tail(id: String) = api.entity(device(), listOf("history", id, "tail"))
+    internal fun terminal(id: String) = api.terminal(device(), id)
+    internal suspend fun preview(path: String, machine: String) = api.preview(device(), path, machine)
+    private var wire by mutableStateOf(emptyList<ChatLine>())
+    val lines by androidx.compose.runtime.derivedStateOf {
+        if (topicsEnabled) effectiveTopics(wire) else wire
+    }
+    private var views by mutableStateOf(emptyList<JSONObject>())
+    private val colors = mutableStateMapOf<String, Int>()
+    var topicsEnabled by mutableStateOf(true)
         private set
-    var topics by mutableStateOf(emptyList<String>())
+    var pending by mutableStateOf(emptySet<String>())
         private set
+    var workers by mutableStateOf(emptyList<JSONObject>())
+        private set
+    val cards by androidx.compose.runtime.derivedStateOf {
+        if (!topicsEnabled) emptyList() else topicCards(views, colors, lines, pending, readThrough)
+    }
+    val topics get() = cards.map { it.name }
+    private fun rememberColors(data: JSONObject) {
+        val saved = data.optJSONObject("topic_colors") ?: return
+        saved.keys().forEach { key -> saved.optInt(key).takeIf { it in 1..12 }?.let { colors[key] = it } }
+    }
     var pinned by mutableStateOf(emptyList<String>())
         private set
     var loaded by mutableStateOf(false)
         private set
     var reconnecting by mutableStateOf(false)
         private set
-    var revision by mutableStateOf(0)
+    var revision by androidx.compose.runtime.mutableIntStateOf(0)
         private set
     var before by mutableStateOf("")
         private set
     var firstUnread = ""
         private set
-    var readThrough = 0L
+    var readThrough by androidx.compose.runtime.mutableLongStateOf(0L)
         private set
     private var oldest = ""
     private var initialized = false
@@ -45,7 +71,8 @@ internal class MainChatRepository(
         val nextRevision = data.optInt("chat_revision")
         if (!initialized || revision != nextRevision) {
             revision = nextRevision
-            lines = emptyList()
+            wire = emptyList()
+            colors.clear()
             topicCursors.clear()
             oldest = ""
             initialized = true
@@ -61,12 +88,16 @@ internal class MainChatRepository(
         readThrough = maxOf(readThrough, read.string("id").drop(1).toLongOrNull() ?: 0)
         firstUnread = read.string("first_unread")
         val late = data.optJSONObject("late_receipts")
-        lines = mergeLines(lines, fresh).map { line ->
+        wire = mergeLines(wire, fresh).map { line ->
             val receipt = late?.optJSONObject(line.id).string("state")
             if (receipt.isEmpty()) line else line.copy(receipt = receipt)
         }
-        topics = (data.objects("topics").map { it.string("name") } + lines.asReversed().map { it.topic })
-            .filter { it.isNotBlank() }.distinct()
+        topicsEnabled = data.optBoolean("topics_goals", true)
+        rememberColors(data)
+        views = data.objects("topics")
+        views.forEach { view -> view.optInt("color").takeIf { it in 1..12 }?.let { colors[view.string("name")] = it } }
+        pending = data.objects("pending").map { it.string("id") }.toSet()
+        workers = data.objects("workers") + data.objects("ended_worker_index")
         pinned = data.objects("pinned").map { it.string("summary") }.filter { it.isNotBlank() }
         loaded = true
         reconnecting = false
@@ -107,8 +138,10 @@ internal class MainChatRepository(
             if (cursor != null) put("before", cursor)
         })
         if (version != revision) return
+        rememberColors(response)
+        if (!topic.isNullOrEmpty()) response.optInt("color").takeIf { it in 1..12 }?.let { colors[topic] = it }
         val older = chatLines(response)
-        lines = mergeLines(lines, older, history = true)
+        wire = mergeLines(wire, older, history = true)
         val next = response.string("before")
         if (named) {
             topicCursors[topic.orEmpty()] = next
@@ -122,7 +155,10 @@ internal class MainChatRepository(
         if (lines.any { it.id == id }) return
         val version = revision
         val result = api.get(device(), "/api/super/earlier", mapOf("around" to id))
-        if (version == revision) lines = mergeLines(lines, chatLines(result), history = true)
+        if (version == revision) {
+            rememberColors(result)
+            wire = mergeLines(wire, chatLines(result), history = true)
+        }
     }
 
     suspend fun seen(line: ChatLine) {
@@ -141,7 +177,7 @@ internal class MainChatRepository(
                 reply.string("topic").ifEmpty { message.topic.orEmpty() }, client,
                 message.quote?.text.orEmpty(), receipt = "queued",
             )
-            lines = mergeLines(lines, listOf(line))
+            wire = mergeLines(wire, listOf(line))
         }
     }
 

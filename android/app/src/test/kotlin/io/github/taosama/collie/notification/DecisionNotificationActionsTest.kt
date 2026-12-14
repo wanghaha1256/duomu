@@ -112,13 +112,13 @@ class DecisionNotificationActionsTest {
     }
 
     @Test fun failuresOpenTheWebAndConfirmedOrInFlightWritesDoNot() {
-        assertFalse(DecisionResult.ACKNOWLEDGED.shouldOpenWeb)
-        assertFalse(DecisionResult.CHOSEN.shouldOpenWeb)
-        assertFalse(DecisionResult.IN_FLIGHT.shouldOpenWeb)
-        assertTrue(DecisionResult.CHANGED.shouldOpenWeb)
-        assertTrue(DecisionResult.ALREADY_CLOSED.shouldOpenWeb)
-        assertTrue(DecisionResult.UNVERIFIED.shouldOpenWeb)
-        assertFalse(DecisionResult.SESSION_CHANGED.shouldOpenWeb)
+        assertFalse(DecisionResult.ACKNOWLEDGED.shouldShowDecision)
+        assertFalse(DecisionResult.CHOSEN.shouldShowDecision)
+        assertFalse(DecisionResult.IN_FLIGHT.shouldShowDecision)
+        assertTrue(DecisionResult.CHANGED.shouldShowDecision)
+        assertTrue(DecisionResult.ALREADY_CLOSED.shouldShowDecision)
+        assertTrue(DecisionResult.UNVERIFIED.shouldShowDecision)
+        assertFalse(DecisionResult.SESSION_CHANGED.shouldShowDecision)
     }
 
     @Test fun consecutiveTapsKeepTheirDecisionAndScopeWhileOnlyTheLatestResultMayNavigate() = runTest {

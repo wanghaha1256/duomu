@@ -95,7 +95,7 @@ internal fun HomeHeader(
     now: Instant,
     syncing: Boolean,
     onSync: () -> Unit,
-    onOpenWeb: () -> Unit,
+    onOpenChat: () -> Unit,
     onSettings: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -121,7 +121,7 @@ internal fun HomeHeader(
                 )
             }
             SyncPill(state, now, syncing, onSync)
-            HomeOpenCollieButton(onClick = onOpenWeb, iconOnly = compactOpenButton)
+            HomeOpenCollieButton(onClick = onOpenChat, iconOnly = compactOpenButton)
             IconButton(onClick = onSettings) {
                 HomeIcon(R.drawable.ic_settings_gear, stringResource(R.string.companion_settings), 19)
             }
@@ -162,7 +162,7 @@ internal fun syncPillTone(
 @Composable
 internal fun HomeOpenCollieButton(onClick: () -> Unit, iconOnly: Boolean = false) {
     val colors = collieColors
-    val accessibilityLabel = stringResource(R.string.companion_open_web)
+    val accessibilityLabel = stringResource(R.string.companion_open_chat)
     Box(
         Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clip(CompanionControlShape)
@@ -179,10 +179,10 @@ internal fun HomeOpenCollieButton(onClick: () -> Unit, iconOnly: Boolean = false
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            HomeIcon(R.drawable.ic_open_web, null, if (iconOnly) 14 else 12, color = colors.info)
+            HomeIcon(R.drawable.ic_collie_mark, null, if (iconOnly) 14 else 12, color = colors.info)
             if (!iconOnly) {
                 Text(
-                    stringResource(R.string.ka_action_open_collie),
+                    "主会话",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.info,
                     maxLines = 1,

@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
 internal fun MainChatScreen(
     workspace: ChatWorkspace,
     data: Dashboard,
-    web: (String) -> Unit,
+    navigate: (String) -> Unit,
     showTasks: () -> Unit,
 ) {
     val c = collieColors
@@ -55,19 +55,14 @@ internal fun MainChatScreen(
                     Text((topic?.ifEmpty { "其他提问" } ?: "全部话题") + " ▾",
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
                 }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    (listOf<String?>(null, "") + repo.topics).forEach { name ->
-                        DropdownMenuItem(
-                            text = { Text(name?.ifEmpty { "其他提问" } ?: "全部话题", maxLines = 2) },
-                            onClick = { workspace.topic = name; menu = false },
-                        )
-                    }
-                }
             }
-            TextButton(onClick = { web(Routes.home()) }) { Text("网页版") }
+            TextButton(onClick = { workspace.open(NativePage(Section.SEARCH)) }) { Text("搜索") }
+            TextButton(onClick = { workspace.open(NativePage(Section.MORE)) }) { Text("更多") }
         }
+        if (menu) TopicDrawer(workspace) { menu = false }
+        TopicStrip(workspace)
         if (repo.reconnecting) {
-            TextButton(onClick = { retry++ }) { Text("同步中断 · 点此重连，或打开网页版", color = c.attn) }
+            TextButton(onClick = { retry++ }) { Text("同步中断 · 点此重连", color = c.attn) }
         }
         if (guide && repo.topics.isNotEmpty()) {
             Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -79,9 +74,9 @@ internal fun MainChatScreen(
         HorizontalDivider(color = c.line)
         Row(Modifier.weight(1f)) {
             Box(Modifier.weight(1f)) {
-                key(topic, repo.revision) { ChatTimeline(workspace, web) }
+                key(topic, repo.revision) { ChatTimeline(workspace, navigate) }
             }
-            if (repo.topics.isNotEmpty()) TopicRail(repo.topics, { workspace.topic = it }, { menu = true })
+            if (repo.topics.isNotEmpty()) TopicRail(repo.cards, { workspace.topic = it }, { menu = true })
         }
         if (data.pending.isNotEmpty() || data.blocked.isNotEmpty() || repo.pinned.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -103,10 +98,9 @@ internal fun MainChatScreen(
 }
 
 @Composable
-private fun ChatTimeline(workspace: ChatWorkspace, web: (String) -> Unit) {
+private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
     val repo = workspace.repo
     val topic = workspace.topic
-    val draft = workspace.draft(topic)
     val scope = rememberCoroutineScope()
     val list = remember { LazyListState() }
     val messages = remember(repo.lines, topic) {
@@ -226,15 +220,16 @@ private fun ChatTimeline(workspace: ChatWorkspace, web: (String) -> Unit) {
                     }
                 }
             }
-            items(messages, key = { it.id }) { line ->
-                MessageRow(line, highlight == line.id, !draft.sending,
-                    quote = { draft.quote = line },
-                    detail = { web((if (line.decision) Routes.decision(line.id) else Routes.entry(line.id)) ?: Routes.home()) })
+            items(messages.size, key = { messages[it].id }) { index ->
+                val line = messages[index]
+                val card = repo.cards.firstOrNull { it.name == line.topic }
+                val start = messages.getOrNull(index - 1)?.topic != line.topic
+                TopicMessage(workspace, line, card, start, highlight == line.id, navigate)
             }
         }
         unavailable?.let { id ->
-            FilledTonalButton(onClick = { unavailable = null; web(Routes.entry(id) ?: Routes.home()) },
-                modifier = Modifier.align(Alignment.TopCenter)) { Text("未找到消息 · 网页查看") }
+            FilledTonalButton(onClick = { unavailable = null; workspace.open(NativePage(Section.MESSAGE, id)) },
+                modifier = Modifier.align(Alignment.TopCenter)) { Text("未找到消息 · 查看详情") }
         }
         Row(Modifier.align(Alignment.BottomCenter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             previous?.let { saved ->

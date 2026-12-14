@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
         val workspace = remember(scopeKey, ready) {
             if (ready) workspaces.bind(runtime, scopeKey) else null
         }
-        val request by runtime.chatDestination.collectAsStateWithLifecycle()
+        val request by runtime.nativeDestination.collectAsStateWithLifecycle()
         val snackbar = remember(scopeKey) { SnackbarHostState() }
         val screenScope = rememberCoroutineScope()
         var settingsOpen by rememberSaveable(scopeKey) { mutableStateOf(false) }
@@ -111,7 +111,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val openRoute: (String) -> Unit = { route ->
-            if (scopeKey != null) openIntent(Routes.intent(this, route, scopeKey))
+            workspace?.navigate(route)
         }
 
         LaunchedEffect(request, workspace) {
@@ -119,22 +119,24 @@ class MainActivity : ComponentActivity() {
             if (workspace == null) return@LaunchedEffect
             if (target.first == scopeKey) {
                 settingsOpen = false
-                workspace.chatOpen = true
-                workspace.topic = null
-                workspace.jump = target.second
+                workspace.navigation.clear()
+                workspace.navigate(target.second)
             }
-            runtime.chatDestination.compareAndSet(target, null)
+            runtime.nativeDestination.compareAndSet(target, null)
         }
         BackHandler(enabled = !settingsOpen && workspace?.chatOpen == true) { workspace?.chatOpen = false }
         BackHandler(enabled = settingsOpen && state.origin != null, onBack = closeSettings)
+        BackHandler(enabled = workspace?.page != null) { workspace?.back() }
         val colors = collieColors
         Scaffold(
             bottomBar = {
                 if (workspace != null && state.origin != null && !WindowInsets.isImeVisible) {
-                    CompanionTabs(if (settingsOpen) 2 else if (workspace.chatOpen) 1 else 0) { index ->
+                    CompanionTabs(if (workspace.page != null) 3 else if (settingsOpen) 2 else if (workspace.chatOpen) 1 else 0) { index ->
+                        workspace.navigation.clear()
                         diagnosticsOpen = false
                         settingsOpen = index == 2
-                        if (!settingsOpen) workspace.chatOpen = index == 1
+                        if (index == 3) workspace.open(NativePage(Section.MORE))
+                        else if (!settingsOpen) workspace.chatOpen = index == 1
                     }
                 }
             },
@@ -158,9 +160,13 @@ class MainActivity : ComponentActivity() {
                         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                             val wide = maxWidth >= 840.dp && !settingsOpen
                             val showChat = workspace.chatOpen
-                            val web: (String) -> Unit = { route -> openHubRoute(state, route, scopeKey) }
+                            val destination = workspace.page
                             Row(Modifier.fillMaxHeight().widthIn(max = if (wide) 1360.dp else 640.dp).fillMaxWidth()) {
-                                if (settingsOpen) {
+                                if (destination != null) {
+                                    key(destination) {
+                                        NativeDetail(workspace, destination, state.dashboard, runtime::requestSync)
+                                    }
+                                } else if (settingsOpen) {
                                     CompanionSettings(
                                         runtime = runtime,
                                         updates = updates,
@@ -177,7 +183,7 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     if (showChat || wide) {
                                         Box(Modifier.weight(1f)) {
-                                            MainChatScreen(workspace, state.dashboard, web) { workspace.chatOpen = false }
+                                            MainChatScreen(workspace, state.dashboard, openRoute) { workspace.chatOpen = false }
                                         }
                                     }
                                     if (wide) VerticalDivider(color = colors.line)
@@ -188,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                                     state,
                                                     workspace,
                                                     runtime::requestSync,
-                                                    { route -> if (route == Routes.home()) web(route) else openRoute(route) },
+                                                    openRoute,
                                                     onSettings = { settingsOpen = true },
                                                     showDiagnostics = readiness?.hasIssues(
                                                         notificationSettings.remindersEnabled,

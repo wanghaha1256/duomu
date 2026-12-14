@@ -46,7 +46,7 @@ internal fun MessageRow(
 ) {
     val c = collieColors
     var expanded by rememberSaveable(line.id) { mutableStateOf(false) }
-    if (line.role == "event") {
+    if (line.role == "event" && !line.decision) {
         Text(
             (if (expanded) "▾ " else "▸ ") + line.text,
             Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = !expanded }
@@ -104,7 +104,7 @@ internal fun MessageRow(
                 val body = line.text.ifEmpty { "查看完整内容" }
                 if (expanded) {
                     SelectionContainer { Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge) }
-                    TextButton(onClick = detail) { Text("在网页查看原文") }
+                    TextButton(onClick = detail) { Text("消息详情") }
                 } else Text(body, color = c.fg, style = MaterialTheme.typography.bodyLarge,
                     maxLines = 18, overflow = TextOverflow.Ellipsis)
             }
@@ -116,8 +116,10 @@ internal fun railIndex(y: Float, height: Int, count: Int) =
     if (height <= 0 || count <= 0) -1 else (y / height * count).toInt().coerceIn(0, count - 1)
 
 @Composable
-internal fun TopicRail(names: List<String>, choose: (String) -> Unit, openMenu: () -> Unit) {
+internal fun TopicRail(cards: List<io.github.taosama.collie.data.TopicCard>, choose: (String) -> Unit, openMenu: () -> Unit) {
     val c = collieColors
+    val names = cards.map { it.name }
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
     var preview by remember(names) { mutableIntStateOf(-1) }
     val pick by rememberUpdatedState(choose)
     Box(Modifier.fillMaxHeight().width(44.dp), contentAlignment = Alignment.Center) {
@@ -141,7 +143,7 @@ internal fun TopicRail(names: List<String>, choose: (String) -> Unit, openMenu: 
                 val active = preview >= 0 && preview * segments / names.size == index
                 Spacer(Modifier.weight(1f).padding(vertical = 2.dp).width(if (active) 10.dp else 5.dp)
                     .clip(RoundedCornerShape(4.dp)).background(
-                        if (active) c.accent else listOf(c.info, c.ok, c.attn)[index % 3].copy(alpha = .6f),
+                        topicTint(cards[index * names.size / segments].color, dark).copy(alpha = if (active) 1f else .65f),
                     ))
             }
         }

@@ -109,4 +109,97 @@ class NativeInteractionTest {
         compose.onNodeWithText("↓ 最新").assertExists()
         compose.runOnIdle { workspace.close() }
     }
+
+    @Test fun topicChipsFilterMessagesAndKeepAllInternalClicksInTheApp() {
+        val repo = MainChatRepository(HubApi()) { null }
+        repo.snapshot(JSONObject("""{"entries":[
+            {"id":"e1","role":"user","topic":"设计","text":"甲问题"},
+            {"id":"e2","role":"collie","text":"甲回复","re":{"entry":"e1"}},
+            {"id":"e3","role":"collie","topic":"构建","text":"乙回复"}],
+            "topics_goals":true,"topics":[{"name":"设计","color":4},{"name":"构建","color":7}]}"""))
+        val workspace = ChatWorkspace("test", repo)
+        controller.get().setContent {
+            CompanionTheme { MainChatScreen(workspace, Dashboard(), workspace::navigate, {}) }
+        }
+        compose.onNodeWithTag("topic:设计").assertIsDisplayed().performClick()
+        compose.onNodeWithText("乙回复").assertDoesNotExist()
+        compose.onNodeWithText("甲回复").assertExists()
+        compose.onNodeWithTag("message:e1:设计").assertExists()
+        compose.onNodeWithText("清除筛选").performClick()
+        compose.onNodeWithText("乙回复").assertExists()
+        compose.onNodeWithTag("topic:构建").performClick()
+        compose.onNodeWithText("甲问题").assertDoesNotExist()
+        compose.onNodeWithText("乙回复").assertIsDisplayed()
+        compose.onNodeWithText("搜索").performClick()
+        compose.runOnIdle {
+            assertEquals(Section.SEARCH, workspace.page?.kind)
+            assertNull(org.robolectric.Shadows.shadowOf(controller.get()).nextStartedActivity)
+            workspace.close()
+        }
+    }
+
+    @Test fun taskAgentWorkerDecisionAndInboxOpenWithoutExternalIntents() {
+        val repo = MainChatRepository(HubApi()) { null }
+        repo.snapshot(JSONObject("""{"entries":[{"id":"e10","role":"collie","ref":"worker-1","text":"处理完成"}],
+            "workers":[{"name":"worker-1","status":"working"}]}"""))
+        val ws = ChatWorkspace("test", repo)
+        val data = Dashboard(inbox = listOf(InboxItem("larkx:xyz","larkx","xyz","测试收件箱")))
+        controller.get().setContent {
+            CompanionTheme {
+                Column {
+                    TaskDashboardRow(TaskItem("tasks/a.md", title = "任务详情"), null, ws::navigate)
+                    SessionRow(BlockedPane("p1", title = "Agent 测试"), Instant.now(), ws::navigate)
+                    DecisionRow(PendingDecision("e1", summary = "决策测试", taskTitle = "确认任务"),
+                        null, Instant.now(), ws::navigate, {}, {})
+                    TopicMessage(ws, repo.lines.single(), null, true, false, ws::navigate)
+                    InboxList(ws, data)
+                }
+            }
+        }
+        fun check(title: String, expected: Section) {
+            compose.onNodeWithText(title).performClick()
+            compose.runOnIdle {
+                assertEquals(expected, ws.page?.kind)
+                assertNull(org.robolectric.Shadows.shadowOf(controller.get()).nextStartedActivity)
+                ws.back()
+            }
+        }
+        check("任务详情", Section.TASK)
+        check("Agent 测试", Section.ASK)
+        check("决策测试", Section.DECISION)
+        check("worker-1", Section.WORKER)
+        check("测试收件箱", Section.CONVERSATION)
+        compose.runOnIdle { ws.close() }
+    }
+
+    @Test fun embeddedHubUsesPairedCookieBeforeFirstNavigation() {
+        val origin = "https://hub.example"
+        val device = HubCredentials(origin, "unit", "fixture-only")
+        val workspace = ChatWorkspace("scope", MainChatRepository(HubApi()) { device })
+        val page = NativePage(Section.WEB, "#/auto/hooks/markets", "扩展市场")
+        val host = controller.get()
+        host.setContent { CompanionTheme { HubWebScreen(workspace, page) } }
+        compose.onNodeWithText("扩展市场").assertIsDisplayed()
+        fun find(view: android.view.View): android.webkit.WebView? {
+            if (view is android.webkit.WebView) return view
+            if (view is android.view.ViewGroup) for (i in 0 until view.childCount) {
+                find(view.getChildAt(i))?.let { return it }
+            }
+            return null
+        }
+        compose.runOnIdle {
+            val embedded = requireNotNull(find(host.window.decorView))
+            val shadow = org.robolectric.Shadows.shadowOf(embedded)
+            assertEquals("$origin/#/auto/hooks/markets", shadow.lastLoadedUrl)
+            assertNull(shadow.lastEvaluatedJavascript)
+            assertTrue(embedded.settings.javaScriptEnabled)
+            assertTrue(embedded.settings.domStorageEnabled)
+            assertFalse(embedded.settings.allowFileAccess)
+            val cookies = android.webkit.CookieManager.getInstance()
+            assertTrue(cookies.getCookie(origin).orEmpty().contains("collie_token=fixture-only"))
+            assertFalse(cookies.getCookie("https://external.example").orEmpty().contains("fixture-only"))
+            assertNull(org.robolectric.Shadows.shadowOf(host).nextStartedActivity)
+            workspace.close()
+        }
+    }
 }

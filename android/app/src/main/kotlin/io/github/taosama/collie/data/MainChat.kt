@@ -37,6 +37,12 @@ internal data class ChatLine(
     val receipt: String = "",
     val decision: Boolean = false,
     val removed: Boolean = false,
+    val parent: String = "",
+    val worker: String = "",
+    val files: List<ChatFile> = emptyList(),
+    val options: List<String> = emptyList(),
+    val check: Boolean = false,
+    val pane: String = "",
 ) {
     val number get() = id.drop(1).toLongOrNull() ?: 0L
     val canQuote get() = !decision && role != "event" && !removed
@@ -57,7 +63,9 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
             row.optJSONObject("re").string("text"), row.optJSONObject("receipt").string("state"),
             row.optBoolean("check") || row.optJSONArray("options")?.length()?.let { it > 0 } == true ||
                 row.string("tone") == "leader-decision",
-            row.optBoolean("removed"),
+            row.optBoolean("removed"), row.optJSONObject("re").string("entry"),
+            row.optJSONObject("re").string("worker").ifBlank { row.string("ref") },
+            attachedFiles(row), row.strings("options"), row.optBoolean("check"), row.string("pane_id"),
         )
     }
 }
@@ -91,4 +99,20 @@ internal data class Outgoing(
             if (paths.isNotEmpty()) put("machine", machine.ifEmpty { "local" })
         }
     }
+}
+
+internal data class ChatFile(val path: String, val machine: String = "", val name: String = path.substringAfterLast('/'))
+
+internal fun attachedFiles(row: JSONObject): List<ChatFile> {
+    val staged = row.objects("files").mapNotNull {
+        val path = it.string("path")
+        if (path.isBlank()) null else ChatFile(path, it.string("machine"), it.string("name").ifBlank { path.substringAfterLast('/') })
+    }
+    val text = row.string("text")
+    val attachments = if (text.startsWith("附件：\n") || text.contains("\n附件：\n")) {
+        text.substringAfterLast("附件：\n").lines().filter { it.startsWith("/") || it.startsWith("~/") }
+    } else emptyList()
+    val inline = Regex("""!?\[[^\]]*]\(((?:/|~/)[^\n)]+)\)""").findAll(text).map { it.groupValues[1] }
+    return (staged + (attachments + inline).map { ChatFile(it, row.string("machine")) })
+        .distinctBy { it.path to it.machine }
 }

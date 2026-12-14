@@ -76,7 +76,7 @@ class UpdateUiRenderTest {
                     now = now,
                     syncing = false,
                     onSync = {},
-                    onOpenWeb = {},
+                    onOpenChat = {},
                     onSettings = {},
                 )
             }
@@ -88,7 +88,7 @@ class UpdateUiRenderTest {
                     now = now,
                     syncing = false,
                     onSync = {},
-                    onOpenWeb = {},
+                    onOpenChat = {},
                     onSettings = {},
                 )
             }
@@ -100,7 +100,7 @@ class UpdateUiRenderTest {
                     now = now,
                     syncing = false,
                     onSync = {},
-                    onOpenWeb = {},
+                    onOpenChat = {},
                     onSettings = {},
                 )
             }
@@ -112,7 +112,7 @@ class UpdateUiRenderTest {
                     now = now,
                     syncing = false,
                     onSync = {},
-                    onOpenWeb = {},
+                    onOpenChat = {},
                     onSettings = {},
                 )
             }

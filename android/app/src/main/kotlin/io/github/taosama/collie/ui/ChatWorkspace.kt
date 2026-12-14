@@ -87,6 +87,26 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
     val lastSeen = mutableMapOf<String?, Long>()
     var topic by mutableStateOf<String?>(null)
     var jump by mutableStateOf<String?>(null)
+    val navigation = mutableStateListOf<NativePage>()
+    val page get() = navigation.lastOrNull()
+    val notes = mutableStateMapOf<NativePage, String>()
+
+    fun navigate(route: String) { parseRoute(route)?.let(::open) }
+
+    fun open(destination: NativePage) {
+        if (destination.kind == Section.CHAT) {
+            navigation.clear()
+            chatOpen = true
+            topic = destination.detail.ifEmpty { null }
+            jump = destination.id.ifEmpty { null }
+        } else if (destination != page) {
+            navigation.add(destination)
+        }
+    }
+
+    fun back() {
+        if (navigation.isNotEmpty()) navigation.removeAt(navigation.lastIndex)
+    }
     var chatOpen by mutableStateOf(false)
     var pickTarget: String? = null
     var pickScope: String? = null
@@ -145,6 +165,8 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
 
     fun close() {
         jobs.cancel()
+        navigation.clear()
+        notes.clear()
         replies.clear()
         replySummaries.clear()
         drafts.clear()

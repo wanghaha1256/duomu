@@ -22,7 +22,6 @@ import io.github.taosama.collie.sync.DecisionResult
 import io.github.taosama.collie.sync.MAX_NATIVE_CHOICES
 import io.github.taosama.collie.sync.nativeChoices
 import io.github.taosama.collie.ui.Routes
-import io.github.taosama.collie.ui.openHubRoute
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -175,7 +174,7 @@ internal fun decisionActionUri(scope: String, action: DecisionAction): Uri =
 
 internal fun DecisionAction.actionKey(): String = if (choice == null) "ack" else noticeDigest(choice)
 
-internal val DecisionResult.shouldOpenWeb: Boolean
+internal val DecisionResult.shouldShowDecision: Boolean
     get() = when (this) {
         DecisionResult.ACKNOWLEDGED, DecisionResult.CHOSEN,
         DecisionResult.IN_FLIGHT, DecisionResult.SESSION_CHANGED -> false
@@ -274,7 +273,7 @@ class DecisionNotificationActivity : ComponentActivity() {
                     val outcome = submission.result.await()
                     if (isFinishing || !dispatch.consume(submission)) return@collectLatest
                     val request = submission.request
-                    if (outcome.shouldOpenWeb) openHubRoute(runtime.state.value, request.route, request.scope)
+                    if (outcome.shouldShowDecision) startActivity(Routes.intent(this@DecisionNotificationActivity, request.route, request.scope))
                     finish()
                 }
             }

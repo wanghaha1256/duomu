@@ -65,7 +65,7 @@ class OptReplyUiRenderTest {
                     now = now,
                     syncing = false,
                     onSync = {},
-                    onOpenWeb = {},
+                    onOpenChat = {},
                     onSettings = {},
                 )
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {

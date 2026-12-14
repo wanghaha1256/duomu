@@ -1,0 +1,129 @@
+package io.github.taosama.collie.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.taosama.collie.data.TopicCard
+
+// Keep in sync with web/app-topics.css, including the dark palette and selected border.
+private val day = listOf(0x1e60d5, 0x5344cc, 0x962eb8, 0xc72472, 0xcc313d, 0xc24c15,
+    0x9c6704, 0x5d7a0d, 0x17823a, 0x0a8072, 0x0973ab, 0x805236)
+private val night = listOf(0x6ba6ff, 0x9a8cff, 0xd97ef5, 0xfa75b5, 0xfc7984, 0xf7925e,
+    0xebb849, 0xa9cf4c, 0x52d17c, 0x45cfc2, 0x54bee8, 0xd1a07e)
+
+internal fun topicTint(index: Int, dark: Boolean) =
+    Color(0xff000000L + (if (dark) night else day)[index.coerceIn(1, 12) - 1])
+
+@Composable
+internal fun TopicChip(card: TopicCard, selected: Boolean, tag: String, select: () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val tint = topicTint(card.color, dark)
+    val fill = if (dark) (if (selected) .22f else .16f) else (if (selected) .18f else .15f)
+    val stroke = if (dark) (if (selected) .70f else .30f) else (if (selected) .66f else .26f)
+    val ink = if (dark) (if (selected) .80f else .82f) else (if (selected) .68f else .76f)
+    Surface(
+        onClick = select,
+        modifier = Modifier.testTag("$tag:${card.name}").widthIn(max = 245.dp),
+        color = tint.copy(alpha = fill).compositeOver(collieColors.bg),
+        contentColor = tint.copy(alpha = ink).compositeOver(collieColors.fg),
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, tint.copy(alpha = stroke)),
+        shape = CircleShape,
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(8.dp).background(tint, CircleShape))
+            Text(card.name, Modifier.weight(1f, fill = false), maxLines = 1,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+            if (selected) Text("×")
+            if (card.unread > 0) Badge(containerColor = collieColors.info, contentColor = collieColors.bg) {
+                Text(card.unread.toString())
+            }
+            if (card.pending.isNotEmpty()) Badge(containerColor = collieColors.attn, contentColor = collieColors.bg) {
+                Text("待 ${card.pending.size}")
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TopicStrip(ws: ChatWorkspace) {
+    if (!ws.repo.topicsEnabled) return
+    val selected = ws.topic
+    if (ws.repo.cards.isEmpty() && selected == null) return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (selected != null) TextButton(onClick = { ws.topic = null }) { Text("清除筛选") }
+        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(ws.repo.cards.sortedByDescending { it.name == selected }, key = { it.name }) { card ->
+                TopicChip(card, selected == card.name, "topic") {
+                    ws.topic = if (selected == card.name) null else card.name
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    fun choose(name: String?) { ws.topic = name; close() }
+    ModalBottomSheet(onDismissRequest = close, containerColor = collieColors.bg) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp).imePadding()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("话题", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
+                TextButton(onClick = { choose(null) }) { Text("全部话题") }
+                TextButton(onClick = { choose("") }) { Text("其他提问") }
+            }
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                placeholder = { Text("搜索话题或输入新话题") })
+            val cards = ws.repo.cards.filter { it.name.contains(query.trim(), true) }
+            if (query.isNotBlank() && cards.none { it.name == query.trim() }) {
+                TextButton(onClick = { choose(query.trim()) }) { Text("带新话题发送 · " + query.trim()) }
+            }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
+                items(cards, key = { it.name }) { card ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                TopicChip(card, ws.topic == card.name, "drawer") { choose(card.name) }
+                            }
+                            val state = when (card.state) {
+                                "pending" -> "待拍板"
+                                "doing" -> "进行中"
+                                else -> "已完成"
+                            }
+                            Text("$state · ${card.count}", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Text(card.preview, maxLines = 2, overflow = TextOverflow.Ellipsis, color = collieColors.fg2)
+                        Row {
+                            TextButton(onClick = { choose(card.name) }) { Text("只看此话题") }
+                            if (card.latest.isNotEmpty()) TextButton(onClick = {
+                                choose(null)
+                                ws.jump = card.latest
+                            }) { Text("定位原文") }
+                            card.pending.lastOrNull()?.let { id ->
+                                TextButton(onClick = { close(); ws.open(NativePage(Section.DECISION, id)) }) { Text("去确认") }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = collieColors.line)
+                }
+            }
+        }
+    }
+}

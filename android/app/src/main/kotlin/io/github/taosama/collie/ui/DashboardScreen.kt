@@ -91,7 +91,7 @@ internal fun DashboardScreen(
     var confirmation by remember { mutableStateOf<ChoiceConfirmation?>(null) }
     var replyTarget by remember { mutableStateOf<ReplySheetTarget?>(null) }
     val replyDraft = workspace.replies[replyTarget?.id].orEmpty()
-    var filter by rememberSaveable { mutableStateOf(-1) }
+    var filter by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(-1) }
     val list = rememberLazyListState()
     var replySubmitting by remember { mutableStateOf(false) }
     var replyError by remember { mutableStateOf<Int?>(null) }

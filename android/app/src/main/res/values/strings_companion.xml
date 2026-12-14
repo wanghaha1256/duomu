@@ -16,7 +16,7 @@
     <string name="companion_sync_time">上次同步 %1$s</string>
     <string name="companion_sync_none">等待首次同步</string>
     <string name="companion_refresh">刷新</string>
-    <string name="companion_open_web">打开 Duomu 网页</string>
+    <string name="companion_open_chat">打开主会话</string>
     <string name="companion_no_activity">当前系统无法打开此入口。</string>
     <string name="companion_pending_empty">暂无待确认事项</string>
     <string name="companion_task_wait">等你</string>

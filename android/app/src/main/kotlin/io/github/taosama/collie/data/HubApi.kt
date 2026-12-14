@@ -230,7 +230,46 @@ class HubApi internal constructor(
         } ?: throw IOException("Missing upload path")
     }
 
-    private fun stream(credentials: HubCredentials, compact: Boolean): Flow<HubEvent> = callbackFlow {
+    internal suspend fun entity(credentials: HubCredentials, parts: List<String>, body: JSONObject? = null): JSONObject {
+        if (parts.any { it.isBlank() || it == "." || it == ".." }) throw IOException("Invalid identifier")
+        return execute(if (body == null) syncTransport.rest else writes,
+            request(credentials.origin, listOf("api") + parts, credentials.token, body = body))
+    }
+
+    internal suspend fun preview(credentials: HubCredentials, path: String, machine: String): ByteArray {
+        val query = buildMap {
+            put("path", path)
+            put("download", "1")
+            if (machine.isNotBlank()) put("machine", machine)
+        }
+        val call = syncTransport.rest.newCall(request(credentials.origin, "/api/file", credentials.token, query))
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { cont.resumeWithException(e) }
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val bytes = response.use {
+                            val source = successfulBody(it).source()
+                            if (source.request(25L * 1024 * 1024 + 1)) throw IOException("Preview too large")
+                            source.readByteArray()
+                        }
+                        cont.resume(bytes)
+                    } catch (e: IOException) {
+                        cont.resumeWithException(e)
+                    }
+                }
+            })
+        }
+    }
+
+    internal fun terminal(credentials: HubCredentials, pane: String): Flow<HubEvent> {
+        require(pane.isNotBlank() && pane != "." && pane != "..")
+        return eventsRequest(request(credentials.origin, listOf("api", "panes", pane, "stream"),
+            credentials.token, mapOf("mode" to "log"), accept = "text/event-stream"))
+    }
+
+    private fun stream(credentials: HubCredentials, compact: Boolean): Flow<HubEvent> {
         val request = request(
             credentials.origin,
             "/api/events",
@@ -238,6 +277,10 @@ class HubApi internal constructor(
             if (compact) mapOf("workers" to "summary", "entries" to "0") else mapOf("workers" to "summary"),
             accept = "text/event-stream",
         )
+        return eventsRequest(request)
+    }
+
+    private fun eventsRequest(request: Request): Flow<HubEvent> = callbackFlow {
         val call = syncTransport.streaming.newCall(request)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -407,7 +450,7 @@ internal fun readHubEvents(source: BufferedSource, emit: (HubEvent) -> Boolean) 
             line.isEmpty() -> {
                 val event = when {
                     data.isEmpty() -> null
-                    type == "super" || type == "state" -> HubEvent(type, parseObject(data.toString()))
+                    type in setOf("super", "state", "frame", "gone") -> HubEvent(type, parseObject(data.toString()))
                     type == "session-lifecycle" -> {
                         val version = data.toString().trim().toLongOrNull()
                             ?: throw IOException("The Hub returned an invalid session version")
