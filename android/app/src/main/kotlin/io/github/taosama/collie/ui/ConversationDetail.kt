@@ -5,6 +5,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.horizontalScroll
@@ -167,17 +168,18 @@ private fun DecisionActions(
 @Composable
 internal fun InboxList(ws: ChatWorkspace, data: Dashboard) {
     var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
     val visible = data.inbox.filter { it.name.contains(query, true) || it.preview.contains(query, true) }
     Column {
-        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("搜索收件箱") }, singleLine = true)
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
+        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().onFocusChanged { searching = it.hasFocus }, label = { Text("搜索收件箱") }, singleLine = true)
+        if (!searching) Row(Modifier.horizontalScroll(rememberScrollState())) {
             TextButton(onClick = { ws.full(Routes.inbox(), "收件箱高级功能") }) { Text("高级功能") }
             TextButton(onClick = { ws.full("#/auto/hooks", "接入与规则") }) { Text("接入与规则") }
         }
         LazyColumn {
             if (visible.isEmpty()) item { Text(if (data.inboxFetchedAt == null) "等待同步" else "暂无消息") }
             items(visible, key = { it.id }) { item ->
-                NavRow(item.name + if (item.unread > 0) " · ${item.unread} 未读" else "", item.preview) {
+                GroupRow(item.name, item.preview, unread = item.unread) {
                     ws.open(NativePage(Section.CONVERSATION, item.chat, machine = item.channel))
                 }
             }

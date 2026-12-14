@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import io.github.taosama.collie.sync.canWriteReply
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -135,10 +136,10 @@ internal fun DashboardScreen(
                 state = list,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(if (offline) 10.dp else 14.dp),
+
             ) {
                 if (offline) {
-                    item("offline") {
+                    section("offline") {
                         HomeNotice(
                             stringResource(
                                 if (state.lastSyncAt == null) R.string.home_offline_initial
@@ -147,9 +148,9 @@ internal fun DashboardScreen(
                         )
                     }
                 }
-                if (filter == -1) item("projects") { ProjectOverview(data, onRoute) }
+                if (filter == -1) section("projects") { ProjectOverview(data, onRoute) }
                 val detached = workspace.replies.keys.filter { id -> data.pending.none { it.id == id && it.canWriteReply } }
-                if (filter == -1) items(detached, key = { "draft:$it" }) { id ->
+                if (filter == -1) sectionRows(detached, key = { "draft:$it" }) { id ->
                     val summary = workspace.replySummaries[id].orEmpty()
                     CompanionButton("查看已失效的回复草稿 · " + summary.take(24), {
                         replyTarget = ReplySheetTarget(id, summary)
@@ -157,11 +158,11 @@ internal fun DashboardScreen(
                     })
                 }
                 if (filter == -1 || filter == 0) {
-                    item("pending") {
+                    section("pending") {
                         SectionHeading(data.pendingFetchedAt != null, R.string.home_pending_count,
                             counts.pendingConfirm, R.string.companion_pending_empty, colors.attn)
                     }
-                    items(data.pending, key = { "decision:" + it.id }) { item ->
+                    sectionRows(data.pending, key = { "decision:" + it.id }) { item ->
                         CompanionCard {
                             val fallback = stringResource(R.string.home_decision_source)
                             val summaryFallback = stringResource(R.string.companion_attention_fallback)
@@ -208,19 +209,19 @@ internal fun DashboardScreen(
                     }
                 }
                 if (filter == -1 || filter == 1) {
-                    item("reply") {
+                    section("reply") {
                         SectionHeading(data.stateFetchedAt != null, R.string.home_reply_count,
                             counts.awaitingReply, R.string.home_reply_empty, colors.info)
                     }
-                    items(data.blocked, key = { "pane:" + it.id }) { item ->
+                    sectionRows(data.blocked, key = { "pane:" + it.id }) { item ->
                         CompanionCard { SessionRow(item, now, onRoute) }
                     }
                 }
                 if (diagnosticsVisible) {
-                    item("diagnostics") { HomeNotice(stringResource(R.string.home_diagnostics), onDiagnostics) }
+                    section("diagnostics") { HomeNotice(stringResource(R.string.home_diagnostics), onDiagnostics) }
                 }
                 if (filter == -1 || filter == 2) {
-                    item("running") {
+                    section("running") {
                         Column {
                             HomeCardHeading(
                                 if (data.tasksFetchedAt == null) "进行中 · 待同步" else stringResource(R.string.home_running_count, counts.inProgress),
@@ -235,16 +236,19 @@ internal fun DashboardScreen(
                             }
                         }
                     }
-                    items(runningLeaders, key = { "leader:" + it.id }) { item ->
+                    sectionRows(runningLeaders, key = { "leader:" + it.id }) { item ->
                         CompanionCard { LeaderRow(item, onRoute) }
                     }
                     val rows = if (tasksExpanded || filter == 2) runningTasks + otherTasks else runningTasks
                     items(rows, key = { "task:" + it.path }) { item ->
-                        CompanionCard { TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute) }
+                        Column {
+                            TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute)
+                            GroupDivider()
+                        }
                     }
                 }
                 if (filter == -1 || filter == 3) {
-                    item("completed") {
+                    section("completed") {
                         val canExpand = filter == -1 && data.completed.size > COMPLETED_PREVIEW
                         Column {
                             HomeCardHeading(
@@ -261,7 +265,7 @@ internal fun DashboardScreen(
                         }
                     }
                     val rows = if (completedExpanded || filter == 3) data.completed else data.completed.take(COMPLETED_PREVIEW)
-                    items(rows, key = { "done:" + it.path }) { item ->
+                    sectionRows(rows, key = { "done:" + it.path }) { item ->
                         CompanionCard { CompletedTaskRow(item.title, Routes.task(item.path), onRoute) }
                     }
                 }
@@ -401,4 +405,13 @@ private fun SectionHeading(known: Boolean, label: Int, count: Int, empty: Int, t
             if (count > 0) tint else collieColors.fg)
         if (known && count == 0) HomeEmpty(stringResource(empty))
     }
+}
+
+
+private fun LazyListScope.section(name: String, content: @Composable () -> Unit) {
+    item(name) { Column(Modifier.padding(bottom = 12.dp)) { content() } }
+}
+
+private fun <T> LazyListScope.sectionRows(rows: List<T>, key: (T) -> String, content: @Composable (T) -> Unit) {
+    items(rows, key = key) { row -> Column(Modifier.padding(bottom = 12.dp)) { content(row) } }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
@@ -314,13 +315,15 @@ internal fun TaskDashboardRow(item: TaskItem, pendingDecision: String?, onRoute:
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        StatusDot(item.status)
         Column(
-            Modifier.weight(1f).heightIn(min = 54.dp)
+            Modifier.weight(1f).heightIn(min = 60.dp)
                 .clickableRoute(route.takeIf { delivery != null }, onRoute)
                 .padding(vertical = 7.dp),
             verticalArrangement = Arrangement.Center,
         ) {
-            RowTitle(if (pendingDecision != null) "待确认 · " + item.title else item.title)
+            Text(if (pendingDecision != null) "待确认 · " + item.title else item.title,
+                style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val status = stringResource(
                 when (item.status) {
                     "wait" -> R.string.companion_task_wait
@@ -347,7 +350,7 @@ internal fun TaskDashboardRow(item: TaskItem, pendingDecision: String?, onRoute:
                 },
                 color = colors.fg3,
                 style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }

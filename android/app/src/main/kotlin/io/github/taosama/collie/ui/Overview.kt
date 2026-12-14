@@ -75,7 +75,7 @@ internal fun StatusFilters(data: Dashboard, selected: Int, select: (Int) -> Unit
 
 @Composable
 internal fun ProjectOverview(data: Dashboard, open: (String) -> Unit) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(true) }
     var all by rememberSaveable { mutableStateOf(false) }
     val colors = collieColors
     CompanionCard {
@@ -96,19 +96,14 @@ internal fun ProjectOverview(data: Dashboard, open: (String) -> Unit) {
             if (expanded) {
                 val sessions = data.recentSessions
                 if (!data.stateAvailable) Text("等待同步，以下可能为缓存", Modifier.padding(12.dp), color = colors.attn)
-                val visible = if (all) sessions else sessions.filter { it.pinned } + sessions.filterNot { it.pinned }.take(4)
-                visible.groupBy { it.pinned }.toSortedMap(reverseOrder()).forEach { (pinned, group) ->
-                    Text(if (pinned) "置顶项目" else "最近会话", Modifier.padding(12.dp, 4.dp),
-                        style = MaterialTheme.typography.labelMedium, color = colors.fg3)
-                    group.forEach { session ->
-                        val route = Routes.pane(session.pane)
-                        val folder = session.path.trimEnd('/').split('/').takeLast(2).joinToString("/")
-                        Column(Modifier.fillMaxWidth().clickable(enabled = route != null) { route?.let(open) }
-                            .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 6.dp)) {
-                            Text(session.title.ifBlank { session.pane }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(listOf(session.machine, folder).filter { it.isNotBlank() }.joinToString(" · "),
-                                color = colors.fg3, style = MaterialTheme.typography.bodySmall)
-                        }
+                val labels = remember(sessions) { projectLabels(sessions) }
+                val visible = if (all) sessions else sessions.take(4)
+                if (visible.isNotEmpty()) Text("最近会话", Modifier.padding(12.dp, 4.dp),
+                    style = MaterialTheme.typography.labelMedium, color = colors.fg3)
+                visible.forEach { session ->
+                    GroupRow(session.title.ifBlank { session.pane }, labels.getValue(session.pane),
+                        indicator = if (session.pinned) "置顶" else "") {
+                        Routes.pane(session.pane)?.let(open)
                     }
                 }
                 if (!all && sessions.size > visible.size) TextButton(onClick = { all = true }) { Text("显示全部会话") }

@@ -3,6 +3,8 @@ package io.github.taosama.collie.ui
 import io.github.taosama.collie.data.NodeItem
 import org.junit.Assert.*
 import org.junit.Test
+import io.github.taosama.collie.data.ProjectSession
+import java.time.Instant
 
 class PolishTest {
     @Test fun onlyOnlineRemoteDevicesAddAnAttachmentChoice() {
@@ -28,5 +30,17 @@ class PolishTest {
             assertEquals((0 until count).toList(), (0 until count).map { railIndex(it + .5f, count, count) })
             assertEquals(minOf(count, 24), (0 until count).map { railSegment(it, count) }.distinct().size)
         }
+    }
+
+    @Test fun duplicateDirectoriesUseShortestUniqueSuffixOnEachMachine() {
+        fun session(id: String, path: String, machine: String = "Hub") =
+            ProjectSession(id, "测试", path, machine, false, Instant.EPOCH)
+        val rows = listOf(session("a", "/src/one/app/"), session("b", "/src/two/app"),
+            session("c", "/src/two/app", "Mac"), session("d", "/src/two/app"))
+        val labels = projectLabels(rows)
+        assertEquals("Hub · one/app", labels["a"])
+        assertEquals("Hub · two/app", labels["b"])
+        assertEquals(labels["b"], labels["d"])
+        assertEquals("Mac · app", labels["c"])
     }
 }

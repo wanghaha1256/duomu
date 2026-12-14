@@ -40,8 +40,9 @@ internal fun SessionList(ws: ChatWorkspace, data: Dashboard, version: Int) {
                     if (workers.isEmpty()) item { Text("暂无 Worker") }
                     items(workers) { worker ->
                         val name = worker.string("name")
-                        NavRow(name + " · " + worker.string("status"),
-                            worker.string("topic").ifEmpty { worker.string("title").ifEmpty { worker.string("kind") } }) {
+                        val state = workerState(worker.string("status"), worker.optBoolean("ended"))
+                        GroupRow(name, worker.string("topic").ifEmpty { worker.string("title").ifEmpty { worker.string("kind") } },
+                            indicator = state) {
                             ws.open(NativePage(Section.WORKER, name))
                         }
                     }
@@ -49,8 +50,10 @@ internal fun SessionList(ws: ChatWorkspace, data: Dashboard, version: Int) {
             }
             1 -> LazyColumn {
                 if (data.recentSessions.isEmpty()) item { Text("暂无项目会话") }
+                val labels = projectLabels(data.recentSessions)
                 items(data.recentSessions.sortedByDescending { it.pinned }) { session ->
-                    NavRow(session.title.ifBlank { session.pane }, session.machine + " · " + session.path) {
+                    GroupRow(session.title.ifBlank { session.pane }, labels.getValue(session.pane),
+                        indicator = if (session.pinned) "置顶" else "") {
                         ws.open(NativePage(Section.PANE, session.pane))
                     }
                 }
