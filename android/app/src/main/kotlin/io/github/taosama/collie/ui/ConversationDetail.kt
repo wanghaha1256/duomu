@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.taosama.collie.data.*
+import io.github.taosama.collie.sync.canWriteReply
 import java.io.IOException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -54,7 +55,7 @@ internal fun TopicMessage(
             endX = size.width * .35f))
     }
     Box(Modifier.fillMaxWidth().padding(top = if (start) 8.dp else 0.dp).then(paint)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)) {
+        Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 5.dp)) {
             if (card != null && start) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { ws.topic = if (ws.topic == card.name) null else card.name },
@@ -71,7 +72,9 @@ internal fun TopicMessage(
                 detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
                     else ws.open(NativePage(Section.MESSAGE, line.id)) })
             if (line.id in ws.repo.pending && line.decision) {
-                DecisionActions(ws, NativePage(Section.DECISION, line.id), line.options, line.check, "", false, false) {}
+                val item = ws.repo.decisionItems[line.id]
+                DecisionActions(ws, NativePage(Section.DECISION, line.id), line.options, line.check, "",
+                    item?.canWriteReply == true, false) {}
             }
             val worker = if (line.worker.isEmpty()) null else ws.repo.workers.firstOrNull { it.string("name") == line.worker }
             if (worker != null) {
@@ -118,6 +121,7 @@ private fun DecisionActions(
     val typed = ws.replies[page.id].orEmpty()
     var status by remember(page) { mutableStateOf("") }
     var busy by remember(page) { mutableStateOf(false) }
+    var writing by remember(page) { mutableStateOf(false) }
     var resolved by remember(page) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun submit(choice: String? = null, reply: String? = null) {
@@ -153,7 +157,21 @@ private fun DecisionActions(
         if (check) Button(onClick = { submit() }, enabled = !busy,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("已看") }
         DecisionOptions(options, !busy) { submit(it) }
-        if (allowReply) {
+        if (allowReply && !writing && !busy) {
+            WriteReplyButton {
+                val item = ws.repo.decisionItems[page.id]
+                if (item == null) writing = true
+                else scope.launch {
+                    busy = true
+                    try {
+                        openDecisionReply(item, page.id, false, { id ->
+                            status = if (ws.cancelPick(id).message == null) "" else "请核对自动选择状态"
+                        }) { writing = true }
+                    } finally { busy = false }
+                }
+            }
+        }
+        if (allowReply && writing) {
             OutlinedTextField(typed, { ws.updateReply(page.id, page.id, it) }, Modifier.fillMaxWidth(),
                 label = { Text("自己写") }, enabled = !busy, maxLines = 5)
             Button(onClick = { submit(reply = typed.trim()) }, enabled = !busy && typed.isNotBlank()) { Text("提交答复") }

@@ -67,7 +67,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
     if (!compact && count > 0) {
         TextButton(onClick = { tray = true }, shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.textButtonColors(containerColor = if (blocked + data.pending.size > 0) c.attnSoft
-                else c.info.copy(alpha = .06f)), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(48.dp)) {
+                else c.info.copy(alpha = .06f)), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(44.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
             Text(listOfNotNull(
                 "待确认 ${data.pending.size}".takeIf { data.pending.isNotEmpty() },
                 "待回复 $blocked".takeIf { blocked > 0 },
@@ -81,7 +81,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
     val topic = workspace.topic
     val draft = workspace.draft(topic)
     var editor by remember(draft) { mutableStateOf(false) }
-    var chooseMachine by remember(draft) { mutableStateOf(false) }
+    var tools by remember(draft) { mutableStateOf(false) }
     var removals by remember(draft) { mutableStateOf(emptyList<RemovedFile>()) }
     LaunchedEffect(removals, draft.sending) {
         if (removals.isNotEmpty()) {
@@ -112,19 +112,30 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
         }
     }
     fun select(machine: String) {
-        chooseMachine = false
+        tools = false
         workspace.pickMachine = machine
         workspace.pickScope = workspace.scope
         workspace.pickTarget = topic
         pick.launch(arrayOf("*/*"))
     }
 
+    if (tools) ComposerTools(workspace, draft, targets, { tools = false }, ::select)
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp).testTag("composer"),
         shape = RoundedCornerShape(22.dp), color = c.bg, border = BorderStroke(1.dp, c.line2),
-        shadowElevation = 2.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
+            val destination = draft.destination()
+            val routing = listOfNotNull(
+                (draft.quote?.topic?.takeIf(String::isNotBlank) ?: topic)?.takeIf(String::isNotBlank),
+                destination?.let { targets[it] ?: it },
+                draft.target.model.takeIf(String::isNotBlank),
+                draft.target.effort.takeIf(String::isNotBlank),
+            )
+            if (routing.isNotEmpty()) Text("发往 " + routing.joinToString(" · "),
+                Modifier.padding(start = 10.dp, top = 4.dp), style = MaterialTheme.typography.labelMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, color = c.info)
             draft.quote?.let { quote ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("引用 · " + quote.topic.ifEmpty { "主会话" } + "　" + quote.text,
@@ -151,8 +162,6 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                 }
             }
             if (draft.files.isNotEmpty()) {
-                Text("附件发往 " + (targets[draft.machine] ?: draft.machine), Modifier.padding(start = 8.dp),
-                    style = MaterialTheme.typography.labelSmall, color = c.fg3)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     draft.files.forEach { file ->
                         Surface(shape = RoundedCornerShape(12.dp), color = c.bg2) {
@@ -186,11 +195,9 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                     onValueChange = { draft.field = it; draft.error = null },
                     enabled = !draft.sending,
                     modifier = Modifier.fillMaxWidth().padding(
-                        start = if (!compact) 10.dp else if (reminder) 96.dp else 48.dp,
-                        end = if (compact) 96.dp else 10.dp,
-                        bottom = if (compact) 0.dp else 48.dp,
-                    ).heightIn(min = if (compact) 48.dp else 28.dp)
-                        .padding(vertical = if (compact) 12.dp else 3.dp),
+                        start = if (reminder) 96.dp else 48.dp,
+                        end = 48.dp,
+                    ).heightIn(min = 48.dp).padding(vertical = 12.dp),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = c.fg),
                     cursorBrush = SolidColor(c.accent),
                     maxLines = if (compact && screenHeight < 500.dp) 2 else 5,
@@ -210,33 +217,14 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                         modifier = Modifier.semantics { contentDescription = "待办和钉住 $count" }) {
                         Badge { Text(count.toString()) }
                     }
-                    Box {
-                        IconButton(enabled = !draft.sending, onClick = {
-                            when {
-                                draft.files.isNotEmpty() -> select(draft.machine)
-                                targets.size == 1 -> select(targets.keys.single())
-                                else -> chooseMachine = true
-                            }
-                        }, modifier = Modifier.semantics { contentDescription = targets.values.singleOrNull()?.let { "添加附件到 $it" } ?: "添加附件" }) {
-                            Text("＋", fontSize = 22.sp)
-                        }
-                        DropdownMenu(expanded = chooseMachine, onDismissRequest = { chooseMachine = false }) {
-                            Text("选择附件和任务的目标设备 · 单件 25 MB", Modifier.padding(12.dp),
-                                style = MaterialTheme.typography.bodySmall)
-                            targets.forEach { (id, label) ->
-                                DropdownMenuItem(text = { Text(label) }, onClick = { select(id) })
-                            }
-                        }
+                    IconButton(enabled = !draft.sending, onClick = { tools = true },
+                        modifier = Modifier.size(48.dp).semantics { contentDescription = "展开工具" }) {
+                        Text("＋", fontSize = 22.sp, color = c.fg2)
                     }
-                    if (!compact) Text(if (draft.files.isNotEmpty()) targets[draft.machine] ?: draft.machine
-                        else targets.values.singleOrNull() ?: "选择设备", Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodySmall, color = c.fg3, maxLines = 1)
-                    else Spacer(Modifier.weight(1f))
-                    if (expandable) TextButton(onClick = { editor = true }, enabled = !draft.sending,
-                        modifier = Modifier.width(48.dp), contentPadding = PaddingValues(0.dp)) { Text("展开") }
+                    Spacer(Modifier.weight(1f))
                     val label = if (draft.sending) "发送中" else if (draft.error != null) "重试" else "发送"
                     IconButton(enabled = draft.ready, onClick = { undo = null; removals = emptyList(); workspace.send(topic) },
-                        modifier = Modifier.testTag("send").semantics { contentDescription = label }) {
+                        modifier = Modifier.size(48.dp).testTag("send").semantics { contentDescription = label }) {
                         Box(Modifier.size(38.dp).background(if (draft.ready) c.accent else c.bg3, CircleShape),
                             contentAlignment = Alignment.Center) {
                             if (draft.sending) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -246,6 +234,8 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
                     }
                 }
             }
+            if (expandable) TextButton(onClick = { editor = true }, enabled = !draft.sending,
+                modifier = Modifier.align(Alignment.End).heightIn(min = 44.dp)) { Text("展开") }
         }
     }
 

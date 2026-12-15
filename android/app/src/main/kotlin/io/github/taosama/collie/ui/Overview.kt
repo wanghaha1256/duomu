@@ -113,3 +113,48 @@ internal fun ProjectOverview(data: Dashboard, open: (String) -> Unit) {
         }
     }
 }
+
+@Composable
+internal fun OverviewHeading(title: String, detail: String, action: (() -> Unit)? = null) {
+    val c = collieColors
+    Row(
+        Modifier.fillMaxWidth().then(if (action == null) Modifier else Modifier.clickable(role = Role.Button, onClick = action))
+            .heightIn(min = 48.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = c.fg)
+        Text(detail, color = if (action != null) c.info else c.fg3, style = MaterialTheme.typography.labelMedium)
+        if (action != null) { Spacer(Modifier.width(6.dp)); DisclosureChevron() }
+    }
+}
+
+@Composable
+internal fun DeviceOverview(data: Dashboard, open: (String) -> Unit) {
+    val c = collieColors
+    val known = data.stateAvailable && data.stateFetchedAt != null
+    val online = data.nodes.count { it.online }
+    val detail = if (known) "$online / ${data.nodes.size} 在线" else "待同步"
+    Column {
+        OverviewHeading("设备状态", detail) { open(Routes.devices()) }
+        if (known && data.nodes.isNotEmpty()) CompanionCard {
+            Column {
+                data.nodes.forEachIndexed { index, device ->
+                    if (index > 0) CompanionDivider()
+                    Row(
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) { open(Routes.devices()) }
+                            .heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val tint = if (device.online) c.ok else c.fg4
+                        Box(Modifier.size(8.dp).background(tint, androidx.compose.foundation.shape.CircleShape))
+                        Text(device.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleMedium)
+                        Text(if (device.online) "在线 · ${device.sessions} 个会话" else "离线",
+                            style = MaterialTheme.typography.bodySmall, color = c.fg2)
+                        DisclosureChevron()
+                    }
+                }
+            }
+        }
+    }
+}

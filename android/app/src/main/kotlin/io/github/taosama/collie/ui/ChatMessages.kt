@@ -13,6 +13,8 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import io.github.taosama.collie.data.TopicCard
@@ -81,7 +83,7 @@ internal fun MessageRow(
     LaunchedEffect(canQuote) {
         if (!canQuote) { dragging = false; drag = 0f }
     }
-    val gesture = if (canQuote) Modifier.pointerInput(line.id, canQuote) {
+    val gesture = if (canQuote && !expanded) Modifier.pointerInput(line.id, canQuote) {
         val threshold = 56.dp.toPx()
         detectHorizontalDragGestures(
             onDragStart = { dragging = true },
@@ -109,23 +111,25 @@ internal fun MessageRow(
                     RoundedCornerShape(14.dp)),
             horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         ) {
-            val shape = RoundedCornerShape(16.dp)
-            Column(
-                (if (mine) Modifier.fillMaxWidth(.8f).clip(shape).background(c.bg3)
-                    else Modifier.fillMaxWidth()).testTag("body:${line.id}")
-                    .combinedClickable(onClick = { expanded = !expanded }, onClickLabel = "展开操作",
-                        onLongClickLabel = if (canQuote) "引用消息" else null,
-                        onLongClick = if (canQuote) quote else null)
-                    .padding(horizontal = if (mine) 14.dp else 0.dp, vertical = if (mine) 11.dp else 4.dp),
-            ) {
-                if (line.quote.isNotBlank()) {
-                    Text("↳ " + line.quote, maxLines = 2, color = c.fg3,
-                        style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(6.dp))
+            BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.TopEnd else Alignment.TopStart) {
+                val shape = RoundedCornerShape(16.dp)
+                Column(
+                    (if (mine) Modifier.widthIn(max = maxWidth * .84f).clip(shape).background(if (androidx.compose.foundation.isSystemInDarkTheme()) c.bg3 else c.bg2)
+                        else Modifier.fillMaxWidth()).testTag("body:${line.id}")
+                        .combinedClickable(onClick = { expanded = !expanded }, onClickLabel = "展开操作",
+                            onLongClickLabel = if (canQuote && !expanded) "引用消息" else null,
+                            onLongClick = if (canQuote && !expanded) quote else null)
+                        .padding(horizontal = if (mine) 12.dp else 0.dp, vertical = if (mine) 8.dp else 4.dp),
+                ) {
+                    if (line.quote.isNotBlank()) {
+                        Text("↳ " + line.quote, maxLines = 2, color = c.fg3,
+                            style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    val body = line.text.ifEmpty { "查看完整内容" }
+                    if (expanded) SelectionContainer { RichMessage(ws, body, true) }
+                    else RichMessage(ws, body, false)
                 }
-                val body = line.text.ifEmpty { "查看完整内容" }
-                if (expanded) SelectionContainer { RichMessage(ws, body, true) }
-                else RichMessage(ws, body, false)
             }
             val receipt = receiptLabel(line.receipt)
             if (receipt.isNotEmpty()) Text(receipt, style = MaterialTheme.typography.labelMedium,
@@ -145,7 +149,12 @@ internal fun railSegment(index: Int, count: Int): Int =
     if (index !in 0 until count) -1 else index * minOf(count, 24) / count
 
 @Composable
-internal fun TopicRail(cards: List<TopicCard>, choose: (String) -> Unit, openMenu: () -> Unit) {
+internal fun TopicRail(
+    cards: List<TopicCard>,
+    choose: (String) -> Unit,
+    openMenu: () -> Unit,
+    content: @Composable () -> Unit = {},
+) {
     val c = collieColors
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val current by rememberUpdatedState(cards)
@@ -156,47 +165,60 @@ internal fun TopicRail(cards: List<TopicCard>, choose: (String) -> Unit, openMen
     var vertical by remember { mutableIntStateOf(0) }
     val shown = held ?: cards
     val trackLimit = (shown.size.coerceIn(2, 24) * 24).dp
-    Box(Modifier.heightIn(max = trackLimit).fillMaxHeight(.8f).width(16.dp).testTag("topic-rail")) {
-        Column(
-            Modifier.fillMaxSize().pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    if (down.position.x !in 0f..size.width.toFloat()) return@awaitEachGesture
-                    val frozen = current.toList()
-                    held = frozen
-                    try {
-                        while (true) {
-                            val change = awaitPointerEvent().changes.singleOrNull() ?: break
-                            if (change.id != down.id || change.isConsumed) break
-                            val delta = change.position - down.position
-                            if (abs(delta.x) > maxOf(viewConfiguration.touchSlop, abs(delta.y)) ||
-                                abs(delta.x) > 48.dp.toPx()) break
-                            if (change.changedToUp()) {
-                                val target = frozen.getOrNull(preview)
-                                if (target == null) open()
-                                else if (current.any { it.name == target.name }) pick(target.name)
-                                break
-                            }
-                            if (preview < 0 && abs(delta.y) < viewConfiguration.touchSlop) continue
+    var height by remember { mutableIntStateOf(0) }
+    // Observe the stream above the list. A transparent overlay with its own input node
+    // would swallow horizontal code scrolling, selection and button taps underneath.
+    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(false, PointerEventPass.Initial)
+            val railHeight = height
+            val top = (size.height - railHeight) / 2
+            if (current.isEmpty() || railHeight == 0 || down.position.x < size.width - 44.dp.toPx() ||
+                down.position.y - top !in 0f..railHeight.toFloat()) return@awaitEachGesture
+            val frozen = current.toList()
+            held = frozen
+            try {
+                while (true) {
+                    val change = awaitPointerEvent(PointerEventPass.Initial).changes.singleOrNull() ?: break
+                    if (change.id != down.id || change.isConsumed) break
+                    val delta = change.position - down.position
+                    if (preview < 0 && change.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis) break
+                    if (abs(delta.x) > maxOf(viewConfiguration.touchSlop, abs(delta.y)) || abs(delta.x) > 48.dp.toPx()) break
+                    if (change.changedToUp()) {
+                        val target = frozen.getOrNull(preview)
+                        if (target != null) {
                             change.consume()
-                            preview = railIndex(change.position.y, size.height, frozen.size)
-                            val limit = (size.height / 2 - 42.dp.roundToPx()).coerceAtLeast(0)
-                            vertical = (change.position.y.roundToInt() - size.height / 2 - 36.dp.roundToPx())
-                                .coerceIn(-limit, limit)
+                            if (current.any { it.name == target.name }) pick(target.name)
+                        } else if (down.position.x >= size.width - 12.dp.toPx()) {
+                            change.consume()
+                            open()
                         }
-                    } finally {
-                        held = null
-                        preview = -1
+                        break
                     }
+                    if (preview < 0 && abs(delta.y) < viewConfiguration.touchSlop) continue
+                    change.consume()
+                    val y = change.position.y - top
+                    preview = railIndex(y, railHeight, frozen.size)
+                    val limit = (railHeight / 2 - 42.dp.roundToPx()).coerceAtLeast(0)
+                    vertical = (y.roundToInt() - railHeight / 2 - 36.dp.roundToPx()).coerceIn(-limit, limit)
                 }
-            },
-            horizontalAlignment = Alignment.CenterHorizontally,
+            } finally {
+                held = null
+                preview = -1
+            }
+        }
+    }) {
+        content()
+        if (shown.isNotEmpty()) Column(
+            Modifier.align(Alignment.CenterEnd).heightIn(max = trackLimit).fillMaxHeight(.8f)
+                .width(44.dp).onSizeChanged { height = it.height }.testTag("topic-rail"),
+            horizontalAlignment = Alignment.End,
         ) {
             val segments = minOf(24, shown.size)
             repeat(segments) { i ->
                 val active = railSegment(preview, shown.size) == i
                 val card = shown[if (active) preview else (i * shown.size + segments - 1) / segments]
-                Spacer(Modifier.weight(1f).padding(vertical = 1.dp).width(5.dp)
+                Spacer(Modifier.weight(1f).padding(top = 1.dp, bottom = 1.dp, end = 6.dp).width(5.dp)
                     .clip(RoundedCornerShape(4.dp)).background(
                         topicTint(card.color, dark).copy(alpha = if (active) 1f else .55f)))
             }

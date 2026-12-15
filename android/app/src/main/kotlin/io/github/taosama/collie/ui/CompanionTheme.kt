@@ -18,6 +18,8 @@ private fun colorScheme(dark: Boolean, colors: CollieColors) =
         primaryContainer = colors.bg3,
         onPrimaryContainer = colors.fg,
         secondary = colors.info,
+        secondaryContainer = colors.info.copy(alpha = .10f),
+        onSecondaryContainer = colors.info,
         onSecondary = colors.bg,
         background = colors.bg,
         onBackground = colors.fg,
@@ -51,15 +53,15 @@ private fun type(size: Int, height: Int, weight: FontWeight = FontWeight.Normal)
 
 private val CompanionTypography = Typography(
     headlineMedium = type(20, 27, FontWeight.SemiBold),
-    titleLarge = type(16, 23, FontWeight.SemiBold),
+    titleLarge = type(18, 24, FontWeight.SemiBold),
     titleMedium = type(14, 20, FontWeight.SemiBold),
     titleSmall = type(13, 19, FontWeight.SemiBold),
-    bodyLarge = type(14, 21),
+    bodyLarge = type(14, 23),
     bodyMedium = type(14, 20),
     bodySmall = type(12, 17),
     labelLarge = type(13, 18, FontWeight.Medium),
     labelMedium = type(12, 17, FontWeight.Medium),
-    labelSmall = type(11, 15, FontWeight.Medium),
+    labelSmall = type(12, 16, FontWeight.Medium),
 )
 
 @Composable

@@ -148,7 +148,14 @@ internal fun DashboardScreen(
                         )
                     }
                 }
-                if (filter == -1) section("projects") { ProjectOverview(data, onRoute) }
+                if (filter == -1) item("attention") {
+                    Column {
+                        val known = data.pendingFetchedAt != null && data.stateFetchedAt != null
+                        val detail = if (known) "${counts.pendingConfirm} 待确认 · ${counts.awaitingReply} 待回复" else "待同步"
+                        OverviewHeading("等你回复", detail)
+                        if (known && counts.attentionTotal == 0) HomeEmpty("暂无需要处理的事项")
+                    }
+                }
                 val detached = workspace.replies.keys.filter { id -> data.pending.none { it.id == id && it.canWriteReply } }
                 if (filter == -1) sectionRows(detached, key = { "draft:$it" }) { id ->
                     val summary = workspace.replySummaries[id].orEmpty()
@@ -158,7 +165,7 @@ internal fun DashboardScreen(
                     })
                 }
                 if (filter == -1 || filter == 0) {
-                    section("pending") {
+                    if (filter == 0) section("pending") {
                         SectionHeading(data.pendingFetchedAt != null, R.string.home_pending_count,
                             counts.pendingConfirm, R.string.companion_pending_empty, colors.attn)
                     }
@@ -209,7 +216,7 @@ internal fun DashboardScreen(
                     }
                 }
                 if (filter == -1 || filter == 1) {
-                    section("reply") {
+                    if (filter == 1) section("reply") {
                         SectionHeading(data.stateFetchedAt != null, R.string.home_reply_count,
                             counts.awaitingReply, R.string.home_reply_empty, colors.info)
                     }
@@ -221,16 +228,16 @@ internal fun DashboardScreen(
                     section("diagnostics") { HomeNotice(stringResource(R.string.home_diagnostics), onDiagnostics) }
                 }
                 if (filter == -1 || filter == 2) {
-                    section("running") {
+                    item("running") {
                         Column {
-                            HomeCardHeading(
-                                if (data.tasksFetchedAt == null) "进行中 · 待同步" else stringResource(R.string.home_running_count, counts.inProgress),
-                                actionLabel = if (filter == -1 && otherTasks.isNotEmpty()) {
-                                    stringResource(if (tasksExpanded) R.string.home_collapse else R.string.home_all_tasks)
-                                } else null,
-                                expand = tasksExpanded,
-                                onAction = { tasksExpanded = !tasksExpanded },
-                            )
+                            val more = filter == -1 && otherTasks.isNotEmpty()
+                            val detail = when {
+                                data.tasksFetchedAt == null -> "待同步"
+                                more && tasksExpanded -> "收起"
+                                more -> stringResource(R.string.home_all_tasks)
+                                else -> stringResource(R.string.home_running_count, counts.inProgress)
+                            }
+                            OverviewHeading("任务进展", detail, if (more) ({ tasksExpanded = !tasksExpanded }) else null)
                             if (data.tasksFetchedAt != null && runningLeaders.isEmpty() && data.tasks.isEmpty()) {
                                 HomeEmpty(stringResource(R.string.home_running_empty))
                             }
@@ -246,6 +253,10 @@ internal fun DashboardScreen(
                             GroupDivider()
                         }
                     }
+                }
+                if (filter == -1) {
+                    section("devices") { DeviceOverview(data, onRoute) }
+                    section("projects") { ProjectOverview(data, onRoute) }
                 }
                 if (filter == -1 || filter == 3) {
                     section("completed") {

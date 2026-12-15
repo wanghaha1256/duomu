@@ -1,6 +1,8 @@
 package io.github.taosama.collie.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -23,11 +25,22 @@ internal fun DecisionOptions(
         val labels = options.map { if (compactLabels) shortChoiceLabel(it) ?: it else it }
         val inline = with(LocalDensity.current) {
             options.size in 2..3 && options.none { '\n' in it } && choicesFit(
-                options.map { measure.measure(it, style).size.width }, constraints.maxWidth, 32.dp.roundToPx(), 8.dp.roundToPx())
+                labels.map { measure.measure(it, style).size.width }, constraints.maxWidth, 26.dp.roundToPx(), 8.dp.roundToPx())
         }
         @Composable fun option(index: Int, modifier: Modifier) {
-            OutlinedButton(onClick = { onChoose(options[index]) }, enabled = enabled,
-                modifier = modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(12.dp, 8.dp)) {
+            val primary = index == 0
+            val colors = collieColors
+            Button(
+                onClick = { onChoose(options[index]) }, enabled = enabled,
+                modifier = modifier.heightIn(min = 48.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (primary) colors.accent else colors.bg,
+                    contentColor = if (primary) colors.onAccent else colors.fg,
+                ),
+                border = if (primary) null else BorderStroke(1.dp, colors.line2),
+            ) {
                 Text(labels[index], style = style)
             }
         }

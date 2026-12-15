@@ -2,6 +2,8 @@ package io.github.taosama.collie.ui
 
 import android.app.Application
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -273,5 +275,83 @@ class NativeInteractionTest {
         draft.files.add(file("local"))
         assertTrue(draft.restore(old).isEmpty())
         assertEquals("local", draft.files.single().name)
+    }
+    @Test fun titleSwipeMovesExactlyOneTopicAndLeavesDraftIntact() {
+        val repo = MainChatRepository(HubApi()) { null }
+        val frame = JSONObject("""{"entries":[{"id":"e1","role":"collie","topic":"甲","text":"内容"}],
+            "router":{"status":"working","model":"demo","effort":"high"}}""")
+        repo.snapshot(frame)
+        val ws = ChatWorkspace("test", repo)
+        val draft = ws.draft(null)
+        draft.quote = repo.lines.single()
+        draft.field = androidx.compose.ui.text.input.TextFieldValue("未发出")
+        controller.get().setContent { CompanionTheme { MainChatScreen(ws, Dashboard(), ws::navigate, {}) } }
+        val title = compose.onNodeWithTag("topic-title")
+        compose.onNodeWithText("处理中", substring = true).assertExists()
+        title.performTouchInput { swipeLeft() }
+        compose.runOnIdle { assertEquals("甲", ws.topic); repo.snapshot(frame) }
+        title.performTouchInput { swipeLeft() }
+        compose.runOnIdle { assertEquals("甲", ws.topic) }
+        title.performTouchInput { swipeRight() }
+        compose.runOnIdle { assertNull(ws.topic); assertEquals("e1", draft.quote?.id) }
+        compose.onNodeWithText("未发出").assertExists()
+        compose.onNodeWithText("移除").assertExists()
+        compose.onNodeWithTag("topic-rail").assertWidthIsEqualTo(44.dp)
+        compose.runOnIdle { ws.close() }
+    }
+
+    @Test fun codeHasAnIndependentEightLinePreviewAndHorizontalScrolling() {
+        val ws = ChatWorkspace("test", MainChatRepository(HubApi()) { null })
+        val body = (1..13).joinToString("\n") { "line$it " + "long content ".repeat(8) }
+        controller.get().setContent {
+            CompanionTheme { RichMessage(ws, "```text\n$body\n```", false) }
+        }
+        val code = compose.onNodeWithText("line8 ", substring = true)
+        code.assertExists().performTouchInput { swipeLeft() }
+        compose.onNodeWithText("line9 ", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("展开 13 行").performClick()
+        compose.onNodeWithText("line13 ", substring = true).assertExists()
+        compose.onNodeWithText("收起").performClick()
+        compose.onNodeWithText("line13 ", substring = true).assertDoesNotExist()
+        compose.runOnIdle { ws.close() }
+    }
+
+    // Use real glyph advances when measuring the row, not the legacy stub text widths.
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun shortChoicesStayInOneRowAndLongOnesCanWrap() {
+        val choices = androidx.compose.runtime.mutableStateOf(listOf("继续整理", "先看结果", "暂时不用"))
+        var picked = ""
+        controller.get().setContent {
+            CompanionTheme { DecisionOptions(choices.value, true) { picked = it } }
+        }
+        val bounds = choices.value.map { compose.onNodeWithText(it).fetchSemanticsNode().boundsInRoot }
+        assertTrue(bounds.all { kotlin.math.abs(it.top - bounds.first().top) < 1f })
+        compose.onNodeWithText("先看结果").performClick()
+        assertEquals("先看结果", picked)
+        compose.runOnIdle { choices.value = listOf("需要完整保留的特别长的选项内容", "结束") }
+        val first = compose.onNodeWithText(choices.value.first()).fetchSemanticsNode().boundsInRoot
+        val last = compose.onNodeWithText("结束").fetchSemanticsNode().boundsInRoot
+        assertTrue("Long choice must have its own row: $first, $last", last.top > first.bottom)
+    }
+
+    @Test fun transparentRailAllowsHorizontalScrollingAndButtonTaps() {
+        val picked = mutableListOf<String>()
+        val cards = (1..8).map { TopicCard("话题$it", it, "doing", 1, 0, emptyList(), "", "") }
+        val scroll = androidx.compose.foundation.ScrollState(0)
+        var tapped = false
+        controller.get().setContent {
+            CompanionTheme {
+                TopicRail(cards, { picked.add(it) }, { error("Should not open topic drawer") }) {
+                    Box(Modifier.fillMaxSize().horizontalScroll(scroll)) {
+                        Box(Modifier.width(1000.dp).fillMaxHeight().clickable { tapped = true })
+                    }
+                }
+            }
+        }
+        val rail = compose.onNodeWithTag("topic-rail")
+        rail.performTouchInput { click(center) }
+        compose.runOnIdle { assertTrue(tapped) }
+        rail.performTouchInput { swipe(center, center.copy(x = center.x - 180.dp.toPx())) }
+        compose.runOnIdle { assertTrue(scroll.value > 0); assertTrue(picked.isEmpty()) }
     }
 }

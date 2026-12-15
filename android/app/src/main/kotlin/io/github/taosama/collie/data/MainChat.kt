@@ -79,12 +79,22 @@ internal fun mergeLines(old: List<ChatLine>, incoming: List<ChatLine>, history: 
 
 internal fun List<ChatLine>.unreadAfter(number: Long) = filter { it.role == "collie" && it.number > number }
 
+// Per-draft overrides for /api/super/say. null machine means the Hub default,
+// while an explicitly selected empty machine means execution on the Hub itself.
+internal data class DispatchTarget(
+    val machine: String? = null,
+    val kind: String = "",
+    val model: String = "",
+    val effort: String = "",
+)
+
 internal data class Outgoing(
     val text: String,
     val quote: ChatLine?,
     val topic: String?,
     val paths: List<String>,
     val machine: String,
+    val target: DispatchTarget = DispatchTarget(),
 ) {
     fun body(client: String): JSONObject {
         require(quote == null || quote.canQuote)
@@ -96,7 +106,14 @@ internal data class Outgoing(
         return JSONObject().put("client_id", client).put("text", content).apply {
             if (quote != null) put("re", quote.id)
             (quote?.topic?.ifBlank { null } ?: topic)?.takeIf { it.isNotBlank() }?.let { put("topic", it) }
-            if (paths.isNotEmpty()) put("machine", machine.ifEmpty { "local" })
+            val destination = if (paths.isNotEmpty()) machine else target.machine
+            if (destination != null) put("machine", destination.ifEmpty { "local" })
+            if (target.kind.isNotBlank()) put("kind", target.kind)
+            if (target.model.isNotBlank()) {
+                put("model", target.model)
+                put("alias", "")
+            }
+            if (target.effort.isNotBlank()) put("effort", target.effort)
         }
     }
 }

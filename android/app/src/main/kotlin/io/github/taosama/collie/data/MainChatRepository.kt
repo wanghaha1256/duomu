@@ -12,6 +12,8 @@ import kotlinx.coroutines.isActive
 import okhttp3.RequestBody
 import org.json.JSONObject
 
+internal data class ChatRouter(val status: String = "", val model: String = "", val effort: String = "")
+
 /** One foreground reader per pairing. The notification service keeps its compact stream. */
 internal class MainChatRepository(
     private val api: HubApi,
@@ -34,7 +36,11 @@ internal class MainChatRepository(
     }
     private var views by mutableStateOf(emptyList<JSONObject>())
     private val colors = mutableStateMapOf<String, Int>()
+    var router by mutableStateOf(ChatRouter())
+        private set
     var topicsEnabled by mutableStateOf(true)
+        private set
+    var decisionItems by mutableStateOf(emptyMap<String, PendingDecision>())
         private set
     var pending by mutableStateOf(emptySet<String>())
         private set
@@ -68,6 +74,8 @@ internal class MainChatRepository(
 
     internal fun snapshot(data: JSONObject) {
         val fresh = chatLines(data)
+        val runtime = data.optJSONObject("router")
+        router = ChatRouter(runtime.string("status").trim(), runtime.string("model").trim(), runtime.string("effort").trim())
         val nextRevision = data.optInt("chat_revision")
         if (!initialized || revision != nextRevision) {
             revision = nextRevision
@@ -96,7 +104,8 @@ internal class MainChatRepository(
         rememberColors(data)
         views = data.objects("topics")
         views.forEach { view -> view.optInt("color").takeIf { it in 1..12 }?.let { colors[view.string("name")] = it } }
-        pending = data.objects("pending").map { it.string("id") }.toSet()
+        decisionItems = pendingDecisions(data).associateBy { it.id }
+        pending = decisionItems.keys
         workers = data.objects("workers") + data.objects("ended_worker_index")
         pinned = data.objects("pinned").map { it.string("summary") }.filter { it.isNotBlank() }
         loaded = true

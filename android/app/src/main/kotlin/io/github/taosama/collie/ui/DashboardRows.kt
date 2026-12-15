@@ -94,7 +94,7 @@ internal fun DecisionRow(
                 CompanionButton(
                     phaseLabel ?: stringResource(R.string.home_acknowledge),
                     onAcknowledge,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     enabled = phase == null,
                 )
             }
@@ -107,7 +107,7 @@ internal fun DecisionRow(
                 if (phaseLabel != null) {
                     CompanionButton(
                         phaseLabel, {},
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { liveRegion = LiveRegionMode.Polite },
                         enabled = false,
                     )
                 } else {
@@ -142,7 +142,7 @@ internal fun DecisionRow(
 }
 
 @Composable
-private fun WriteReplyButton(onClick: () -> Unit) {
+internal fun WriteReplyButton(onClick: () -> Unit) {
     val colors = collieColors
     val dashBorderColor = colors.line2
     Box(
@@ -412,7 +412,7 @@ private fun DashboardRowLink(
 private fun DashboardRowText(title: String, summary: String, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
         RowTitle(title)
-        if (summary.isNotBlank()) {
+        if (summary.isNotBlank() && summary.trim() != title.trim()) {
             Text(
                 summary,
                 style = MaterialTheme.typography.bodySmall,

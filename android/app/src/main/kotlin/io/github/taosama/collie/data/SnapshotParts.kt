@@ -88,7 +88,7 @@ data class SnapshotParts(
     }
 }
 
-private fun pendingDecisions(payload: JSONObject?): List<PendingDecision> =
+internal fun pendingDecisions(payload: JSONObject?): List<PendingDecision> =
     payload.objects("pending").mapNotNull { entry ->
         val id = entry.string("id")
         val at = entry.instant("at")

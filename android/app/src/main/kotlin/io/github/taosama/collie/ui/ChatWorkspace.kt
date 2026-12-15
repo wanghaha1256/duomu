@@ -8,6 +8,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import io.github.taosama.collie.data.*
 import io.github.taosama.collie.sync.CompanionRuntime
+import io.github.taosama.collie.sync.cancelAutoPick
+import io.github.taosama.collie.sync.AutoPickCancelResult
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -25,7 +27,7 @@ internal class WorkspaceModel : ViewModel() {
             current = scope?.let { key ->
                 ChatWorkspace(key, MainChatRepository(runtime.api) {
                     runtime.paired.value?.takeIf { it.scope == key }?.credentials
-                })
+                }).also { ws -> ws.cancelPick = { id -> runtime.cancelAutoPick(id, key) } }
             }
         }
         return current
@@ -45,7 +47,16 @@ internal data class RemovedFile(val index: Int, val file: DraftFile, val machine
 
 internal class ChatDraft {
     var field by mutableStateOf(TextFieldValue())
-    var quote by mutableStateOf<ChatLine?>(null)
+    private var quoteState by mutableStateOf<ChatLine?>(null)
+    private var quoteVersion = 0L
+    private var submittedQuoteVersion = 0L
+    var quote: ChatLine?
+        get() = quoteState
+        set(value) {
+            quoteVersion++
+            quoteState = value
+        }
+    var target by mutableStateOf(DispatchTarget())
     val files = mutableStateListOf<DraftFile>()
     var machine by mutableStateOf("")
     var sending by mutableStateOf(false)
@@ -80,8 +91,9 @@ internal class ChatDraft {
 
     fun prepare(topic: String?): Pair<Outgoing, String> {
         check(ready)
-        val message = Outgoing(field.text, quote, topic, files.map { it.path }, machine)
+        val message = Outgoing(field.text, quote, topic, files.map { it.path }, machine, target)
         if (message != submitted) client = UUID.randomUUID().toString()
+        submittedQuoteVersion = quoteVersion
         submitted = message
         return message to requireNotNull(client)
     }
@@ -89,10 +101,11 @@ internal class ChatDraft {
     fun reconcile(id: String) {
         if (client != id) return
         val pending = submitted ?: return
-        if (pending == Outgoing(field.text, quote, pending.topic, files.map { it.path }, machine)) {
+        if (submittedQuoteVersion == quoteVersion && pending == Outgoing(field.text, quote, pending.topic, files.map { it.path }, machine, target)) {
             field = TextFieldValue()
             quote = null
             files.clear()
+            target = DispatchTarget()
             machine = ""
         }
         submitted = null
@@ -105,6 +118,7 @@ internal data class ReadingPlace(val id: String, val offset: Int)
 
 internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    var cancelPick: suspend (String) -> AutoPickCancelResult = { AutoPickCancelResult.UNREACHABLE }
     val replies = mutableStateMapOf<String, String>()
     val replySummaries = mutableStateMapOf<String, String>()
     val drafts = mutableMapOf<String?, ChatDraft>()

@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -110,21 +111,28 @@ private fun Prose(ws: ChatWorkspace, block: MessageBlock.Prose, expanded: Boolea
 }
 
 @Composable
-private fun CodeBlock(code: MessageBlock.Code, expanded: Boolean) {
+private fun CodeBlock(code: MessageBlock.Code) {
+    val lines = remember(code.source) { code.source.lines() }
+    val collapsible = lines.size > 12
+    var open by rememberSaveable { mutableStateOf(false) }
+    val visible = if (collapsible && !open) lines.take(8).joinToString("\n") else code.source
     val context = LocalContext.current
     Surface(color = collieColors.bg2, shape = RoundedCornerShape(10.dp)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(code.language.ifBlank { "代码" }, Modifier.weight(1f), maxLines = 1,
                     style = MaterialTheme.typography.labelMedium, color = collieColors.fg3)
+                if (collapsible) TextButton(onClick = { open = !open }) {
+                    Text(if (open) "收起" else "展开 ${lines.size} 行")
+                }
                 TextButton(onClick = {
                     context.getSystemService(ClipboardManager::class.java)
                         ?.setPrimaryClip(ClipData.newPlainText("代码", code.source))
                 }) { Text("复制代码") }
             }
-            Text(code.source, Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
+            Text(visible, Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
                 style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                maxLines = if (expanded) Int.MAX_VALUE else 12, overflow = TextOverflow.Ellipsis)
+                softWrap = false)
         }
     }
 }
@@ -132,11 +140,11 @@ private fun CodeBlock(code: MessageBlock.Code, expanded: Boolean) {
 @Composable
 internal fun RichMessage(ws: ChatWorkspace, body: String, expanded: Boolean) {
     val blocks = remember(body) { messageBlocks(body) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         for (block in if (expanded) blocks else blocks.take(18)) {
             when (block) {
                 is MessageBlock.Prose -> Prose(ws, block, expanded)
-                is MessageBlock.Code -> CodeBlock(block, expanded)
+                is MessageBlock.Code -> CodeBlock(block)
                 is MessageBlock.Table -> Column(Modifier.horizontalScroll(rememberScrollState())) {
                     block.rows.take(if (expanded) Int.MAX_VALUE else 12).forEachIndexed { index, row ->
                         Row {
@@ -150,7 +158,7 @@ internal fun RichMessage(ws: ChatWorkspace, body: String, expanded: Boolean) {
                 }
             }
         }
-        if (!expanded && (blocks.size > 18 || body.lines().size > 12)) {
+        if (!expanded && (blocks.size > 18 || blocks.any { it is MessageBlock.Table && it.rows.size > 12 || it is MessageBlock.Prose && it.text.lines().size > 18 })) {
             Text("点按展开", style = MaterialTheme.typography.labelMedium, color = collieColors.info)
         }
     }

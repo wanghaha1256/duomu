@@ -1,11 +1,6 @@
 package io.github.taosama.collie.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.res.painterResource
-import io.github.taosama.collie.R
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
@@ -15,7 +10,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -50,33 +44,15 @@ internal fun MainChatScreen(
     }
     BackHandler(enabled = topic != null) { workspace.topic = null }
     Column(Modifier.fillMaxSize().imePadding()) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = 12.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            CollieMark(Modifier.size(22.dp))
-            TextButton(onClick = { menu = true }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
-                repo.cards.firstOrNull { it.name == topic }?.let {
-                    Box(Modifier.size(8.dp).background(topicTint(it.color, isSystemInDarkTheme()), CircleShape))
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text((topic?.ifEmpty { "其他提问" } ?: "全部话题") + " ▾", Modifier.weight(1f),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
-            }
-            IconButton(onClick = { workspace.open(NativePage(Section.SEARCH)) }) {
-                Icon(painterResource(R.drawable.ic_chat_search), "搜索")
-            }
-            IconButton(onClick = { workspace.open(NativePage(Section.MORE)) }) {
-                Icon(painterResource(R.drawable.ic_chat_more), "更多")
-            }
-        }
+        ChatHeader(workspace) { menu = true }
         if (menu) TopicDrawer(workspace) { menu = false }
         if (repo.reconnecting) {
             TextButton(onClick = { retry++ }) { Text("同步中断 · 点此重连", color = c.attn) }
         }
         HorizontalDivider(color = c.line)
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            key(topic, repo.revision) { ChatTimeline(workspace, navigate) }
-            if (repo.cards.isNotEmpty()) Box(Modifier.align(Alignment.CenterEnd)) {
-                TopicRail(repo.cards, { workspace.topic = it }, { menu = true })
+            TopicRail(repo.cards, { workspace.topic = it }, { menu = true }) {
+                key(topic, repo.revision) { ChatTimeline(workspace, navigate) }
             }
         }
         MainChatComposer(workspace, data, showTasks)
@@ -193,7 +169,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 8.dp, end = 16.dp, bottom = 20.dp)) {
+            contentPadding = PaddingValues(start = 5.dp, end = 12.dp, bottom = 12.dp)) {
             item("history") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (loading || !repo.loaded) {
