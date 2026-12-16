@@ -34,7 +34,13 @@ class MainChatTest {
             "/api/super/read" -> """{"id":"e20"}"""
             "/api/uploads" -> """{"path":"/uploads/notes.txt"}"""
             "/api/super/earlier" -> """{"entries":[{"id":"e1","text":"first","role":"user"}],"before":"e1","more":false}"""
-            "/api/super/topic" -> """{"entries":[{"id":"e7","text":"topic","topic":"甲","role":"collie"}]}"""
+            "/api/super/topic" -> if (request.url.queryParameter("name") == "上下文") {
+                if (request.url.queryParameter("before") == "e4") """{"entries":[{"id":"e1","role":"user","text":"最早"}]}"""
+                else """{"name":"上下文","before":"e4","entries":[
+                    {"id":"e4","role":"user","text":"引用链原文"},
+                    {"id":"e5","role":"collie","topic":"上下文","text":"旧正文"},
+                    {"id":"e6","role":"collie","text":"已删除"}]}"""
+            } else """{"entries":[{"id":"e7","text":"topic","topic":"甲","role":"collie"}]}"""
             "/api/events" -> {
                 mime = "text/event-stream"
                 "event: super\ndata: {\"entries\":[]}\n\n"
@@ -148,4 +154,24 @@ class MainChatTest {
         assertEquals(listOf("node2", "node1"), projectSessions(agents).map { it.machine })
     }
 
+    @Test fun topicPagesKeepUntitledAncestorsAndLiveEditsAndRespectRemovals() = runBlocking {
+        repo.snapshot(JSONObject("""{"entries":[
+            {"id":"e5","role":"collie","topic":"上下文","text":"实时正文"},
+            {"id":"e6","role":"collie","receipt":{"state":"removed"}},
+            {"id":"e8","role":"user","topic":"另一个话题","text":"其他"}
+        ]}"""))
+        repo.page("上下文", initial = true)
+        assertTrue(repo.hasMore("上下文"))
+        repo.page("上下文")
+        assertEquals("e4", calls.last().url.queryParameter("before"))
+        repo.page("上下文", initial = true)
+        assertNull(calls.last().url.queryParameter("before"))
+        assertFalse(repo.hasMore("上下文"))
+        assertEquals(listOf("最早","引用链原文","实时正文"),
+            conversationRows(repo.lines,"上下文",false).map { it.text })
+        repo.snapshot(JSONObject("""{"entries":[{"id":"e4","text":"变更","role":"user","topic":"另一个话题"}]}"""))
+        assertEquals(listOf("e1","e5"), conversationRows(repo.lines,"上下文",false).map { it.id })
+        repo.snapshot(JSONObject("""{"entries":[{"id":"e4","role":"user"}],"chat_revision":2}"""))
+        assertTrue(conversationRows(repo.lines,"上下文",false).isEmpty())
+    }
 }

@@ -2,6 +2,7 @@ package io.github.taosama.collie.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -107,7 +108,7 @@ internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
                 val visible = if (query.isNotBlank()) cards else active
                 fun androidx.compose.foundation.lazy.LazyListScope.topicRows(rows: List<TopicCard>) {
                     items(rows, key = { "topic:" + it.name }) { card ->
-                        Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                        Column(Modifier.fillMaxWidth().clickable { choose(card.name) }.padding(vertical = 3.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.weight(1f)) {
                                     TopicChip(card, ws.topic == card.name, "drawer") { choose(card.name) }
@@ -127,7 +128,7 @@ internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
                                     ws.jump = card.latest
                                 }) { Text("定位原文") }
                                 card.pending.lastOrNull()?.let { id ->
-                                    TextButton(onClick = { close(); ws.open(NativePage(Section.DECISION, id)) }) { Text("去确认") }
+                                    TextButton(onClick = { close(); ws.review(id) }) { Text("去确认") }
                                 }
                             }
                         }

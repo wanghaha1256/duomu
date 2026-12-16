@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -153,7 +154,10 @@ class MainActivity : ComponentActivity() {
             },
             containerColor = colors.bg,
         ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+            // Scaffold already reserved the system bars. Descendants applying imePadding
+            // should reserve only the remaining keyboard height.
+            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
+                contentAlignment = Alignment.TopCenter) {
                 when {
                     !ready -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                     scopeKey != null && state.origin != null && permissions != null && workspace != null ->

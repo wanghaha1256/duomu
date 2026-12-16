@@ -206,7 +206,7 @@ internal fun DashboardScreen(
                     sectionRows(data.pending, key = { "decision:" + it.id }) { item ->
                         val preview = previews.getValue(item.id)
                         if (filter == 0) {
-                            PendingPreviewRow(item.id, preview) { workspace.open(NativePage(Section.DECISION, item.id)) }
+                            PendingPreviewRow(item.id, preview) { workspace.review(item.id) }
                             CompanionDivider()
                             return@sectionRows
                         }
@@ -221,7 +221,7 @@ internal fun DashboardScreen(
                                         color = colors.info, style = MaterialTheme.typography.labelMedium)
                                 }
                                 DecisionRow(
-                                    item, state.decisionPhases[item.id], now, onRoute,
+                                    item, state.decisionPhases[item.id], now, { workspace.review(item.id) },
                                     preview = preview,
                                     onAcknowledge = { follow(item.id); onAcknowledge(item.id) },
                                     onChoose = { option ->

@@ -87,7 +87,7 @@ class V19InteractionTest {
         compose.runOnIdle { assertEquals(Section.MORE, ws.page?.kind) }
     }
 
-    @Test fun pendingUsesSnapshotColorAndFullBodyAndOpensDecisionDirectly() {
+    @Test fun pendingUsesSnapshotColorAndOpensItsConversationAtTheDecision() {
         val rows = listOf(PendingDecision("e1","摘要"), PendingDecision("e2","确认下一步"))
         ws.repo.snapshot(JSONObject("""{"entries":[{"id":"e1","role":"collie","text":"完整正文"}],
             "topics":[{"name":"设计","pending_ids":["e1"],"color":6}],"pending":[{"id":"e1"}]}"""))
@@ -99,7 +99,12 @@ class V19InteractionTest {
         compose.onNodeWithText("待确认 2").performClick()
         compose.onNodeWithTag("pending:e2").assertExists()
         compose.onNodeWithTag("pending:e1").assertHasClickAction().performClick()
-        compose.runOnIdle { assertEquals(NativePage(Section.DECISION,"e1"), ws.page) }
+        compose.runOnIdle {
+            assertEquals("设计", ws.topic)
+            assertNull(ws.page)
+            ws.review("e2")
+            assertEquals(NativePage(Section.DECISION,"e2"), ws.page)
+        }
     }
 
     @Test fun optionsStayCollapsedUntilRequestedAndNeverSubmitOnToggle() {

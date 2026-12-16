@@ -123,6 +123,17 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
     val replySummaries = mutableStateMapOf<String, String>()
     val drafts = mutableMapOf<String?, ChatDraft>()
     val places = mutableMapOf<String?, ReadingPlace>()
+    val foldedReplies = mutableStateMapOf<String, Boolean>()
+
+    fun review(id: String) {
+        val name = repo.cards.firstOrNull { id in it.pending }?.name
+            ?: repo.lines.firstOrNull { it.id == id }?.topic
+        if (name.isNullOrBlank()) open(NativePage(Section.DECISION, id))
+        else {
+            foldedReplies.remove(id)
+            open(NativePage(Section.CHAT, id, name))
+        }
+    }
     val lastSeen = mutableMapOf<String?, Long>()
     var topic by mutableStateOf<String?>(null)
     var jump by mutableStateOf<String?>(null)
@@ -211,6 +222,7 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
         replySummaries.clear()
         drafts.clear()
         places.clear()
+        foldedReplies.clear()
         lastSeen.clear()
     }
 }

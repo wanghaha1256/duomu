@@ -67,46 +67,63 @@ internal fun TopicMessage(
                     HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
                 }
             }
-            MessageRow(ws, line, highlighted, !draft.sending, showReceipt = showProcess,
-                quote = { draft.quote = line },
-                detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
-                    else ws.open(NativePage(Section.MESSAGE, line.id)) })
-            if (!showProcess) {
-                AttachmentLinks(ws, line, includeLinks = false)
+            val assistant = line.role == "collie"
+            if (assistant && ws.foldedReplies[line.id] == true) {
+                FoldedReply(line, line.id in ws.repo.pending) { ws.foldedReplies.remove(line.id) }
                 return@Column
             }
-            if (line.decision && line.id !in ws.repo.pending) {
-                val record = ws.repo.history[line.id]
-                if (record != null) {
-                    SettledChip(record.label) {
-                        if (record.replyId != null) ws.open(NativePage(Section.MESSAGE, record.replyId))
-                        else Routes.decision(line.id)?.let(navigate)
-                    }
-                } else if (line.check) {
-                    // A missing pending row can also mean an expired entry. Verify before labelling.
-                    LaunchedEffect(line.id) {
-                        try {
-                            ws.repo.read("/api/super/decision", mapOf("id" to line.id)).settledChoice()
-                                ?.let { ws.repo.recordDecision(line.id, it) }
-                        } catch (_: IOException) { /* keep the original detail accessible */ }
-                    }
+            Row(Modifier.fillMaxWidth()) {
+                Box(Modifier.weight(1f)) {
+                    MessageRow(ws, line, highlighted, !draft.sending, showReceipt = showProcess,
+                        quote = { draft.quote = line },
+                        detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
+                            else ws.open(NativePage(Section.MESSAGE, line.id)) })
                 }
+                if (assistant) FoldReplyButton(line.id) { ws.foldedReplies[line.id] = true }
             }
-            if (line.id in ws.repo.pending && line.decision) {
-                val item = ws.repo.decisionItems[line.id]
-                DecisionActions(ws, NativePage(Section.DECISION, line.id), line.options, line.check, "",
-                    item?.canWriteReply == true, false) {}
-            }
-            val worker = if (line.worker.isEmpty()) null else ws.repo.workers.firstOrNull { it.string("name") == line.worker }
-            if (worker != null) {
-                NavRow(line.worker, worker.string("status") + " · 查看汇报和终端") {
-                    ws.open(NativePage(Section.WORKER, line.worker))
-                }
-            } else if (line.pane.isNotEmpty()) {
-                NavRow("打开 Agent 会话") { ws.open(NativePage(Section.PANE, line.pane)) }
-            }
+            val readingTopic = !ws.topic.isNullOrEmpty()
+            if (showProcess || readingTopic) InlineDecision(ws, line, navigate)
+            if (showProcess) WorkerLinks(ws, line)
             AttachmentLinks(ws, line, includeLinks = false)
         }
+    }
+}
+
+@Composable
+private fun InlineDecision(ws: ChatWorkspace, line: ChatLine, navigate: (String) -> Unit) {
+    if (line.decision && line.id !in ws.repo.pending) {
+        val record = ws.repo.history[line.id]
+        if (record != null) {
+            SettledChip(record.label) {
+                if (record.replyId != null) ws.open(NativePage(Section.MESSAGE, record.replyId))
+                else Routes.decision(line.id)?.let(navigate)
+            }
+        } else if (line.check) {
+            // A missing pending row can also mean an expired entry. Verify before labelling.
+            LaunchedEffect(line.id) {
+                try {
+                    ws.repo.read("/api/super/decision", mapOf("id" to line.id)).settledChoice()
+                        ?.let { ws.repo.recordDecision(line.id, it) }
+                } catch (_: IOException) { /* keep the original detail accessible */ }
+            }
+        }
+    }
+    if (line.id in ws.repo.pending && line.decision) {
+        val item = ws.repo.decisionItems[line.id]
+        DecisionActions(ws, NativePage(Section.DECISION, line.id), line.options, line.check, "",
+            item?.canWriteReply == true, false) {}
+    }
+}
+
+@Composable
+private fun WorkerLinks(ws: ChatWorkspace, line: ChatLine) {
+    val worker = if (line.worker.isEmpty()) null else ws.repo.workers.firstOrNull { it.string("name") == line.worker }
+    if (worker != null) {
+        NavRow(line.worker, worker.string("status") + " · 查看汇报和终端") {
+            ws.open(NativePage(Section.WORKER, line.worker))
+        }
+    } else if (line.pane.isNotEmpty()) {
+        NavRow("打开 Agent 会话") { ws.open(NativePage(Section.PANE, line.pane)) }
     }
 }
 

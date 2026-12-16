@@ -70,7 +70,7 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
             items(data.pending, key = { it.id }) { item ->
                 PendingPreviewRow(item.id, previews.getValue(item.id)) {
                     tray = false
-                    workspace.open(NativePage(Section.DECISION, item.id))
+                    workspace.review(item.id)
                 }
                 HorizontalDivider(color = c.line)
             }

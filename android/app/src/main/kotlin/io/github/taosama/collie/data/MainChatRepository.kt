@@ -31,8 +31,16 @@ internal class MainChatRepository(
     internal fun terminal(id: String) = api.terminal(device(), id)
     internal suspend fun preview(path: String, machine: String) = api.preview(device(), path, machine)
     private var wire by mutableStateOf(emptyList<ChatLine>())
+    // A topic page includes quote-chain ancestors whose stored topic may be empty.
+    // Keep membership separate from the live payload so edits still win by ID.
+    private val pageTopics = mutableStateMapOf<String, String>()
+    private val removedIds = mutableSetOf<String>()
+    private var pendingTopics by mutableStateOf(emptyMap<String, String>())
     val lines by androidx.compose.runtime.derivedStateOf {
-        if (topicsEnabled) effectiveTopics(wire) else wire
+        if (!topicsEnabled) wire else effectiveTopics(wire.map { line ->
+            val name = pendingTopics[line.id] ?: pageTopics[line.id]
+            if (name != null && line.topic.isBlank()) line.copy(topic = name) else line
+        })
     }
     private var views by mutableStateOf(emptyList<JSONObject>())
     private val colors = mutableStateMapOf<String, Int>()
@@ -90,6 +98,8 @@ internal class MainChatRepository(
             colors.clear()
             confirmed.clear()
             topicCursors.clear()
+            pageTopics.clear()
+            removedIds.clear()
             oldest = ""
             initialized = true
         }
@@ -104,13 +114,27 @@ internal class MainChatRepository(
         readThrough = maxOf(readThrough, read.string("id").drop(1).toLongOrNull() ?: 0)
         firstUnread = read.string("first_unread")
         val late = data.optJSONObject("late_receipts")
-        wire = mergeLines(wire, fresh).map { line ->
+        fresh.forEach { line ->
+            if (line.removed) removedIds.add(line.id) else removedIds.remove(line.id)
+        }
+        wire = mergeLines(wire, fresh).mapNotNull { line ->
             val receipt = late?.optJSONObject(line.id).string("state")
-            if (receipt.isEmpty()) line else line.copy(receipt = receipt)
+            when (receipt) {
+                "removed" -> { removedIds.add(line.id); null }
+                "" -> line
+                else -> line.copy(receipt = receipt)
+            }
         }
         topicsEnabled = data.optBoolean("topics_goals", true)
         rememberColors(data)
         views = data.objects("topics")
+        pendingTopics = buildMap {
+            views.forEach { view ->
+                val name = view.string("name")
+                if (name.isNotBlank()) (view.strings("pending_ids") + view.string("pending_id"))
+                    .filter { it.isNotBlank() }.forEach { put(it, name) }
+            }
+        }
         views.forEach { view -> view.optInt("color").takeIf { it in 1..12 }?.let { colors[view.string("name")] = it } }
         decisionItems = pendingDecisions(data).associateBy { it.id }
         pending = decisionItems.keys - confirmed.keys
@@ -150,8 +174,8 @@ internal class MainChatRepository(
     suspend fun page(topic: String?, initial: Boolean = false) {
         val version = revision
         val named = !topic.isNullOrEmpty()
-        val cursor = if (named) topicCursors[topic] else before
-        if (initial && (!named || cursor != null)) return
+        if (initial && !named) return
+        val cursor = if (named) topicCursors[topic].takeUnless { initial } else before
         if (cursor == "") return
         val response = api.get(device(), if (named) "/api/super/topic" else "/api/super/earlier", buildMap {
             if (named) put("name", topic.orEmpty())
@@ -160,11 +184,15 @@ internal class MainChatRepository(
         if (version != revision) return
         rememberColors(response)
         if (!topic.isNullOrEmpty()) response.optInt("color").takeIf { it in 1..12 }?.let { colors[topic] = it }
-        val older = chatLines(response)
+        val older = chatLines(response).filterNot { it.id in removedIds }
+        if (!topic.isNullOrEmpty()) {
+            older.filterNot { it.removed }.forEach { pageTopics[it.id] = topic }
+        }
         wire = mergeLines(wire, older, history = true)
         val next = response.string("before")
         if (named) {
-            topicCursors[topic.orEmpty()] = next
+            val name = topic.orEmpty()
+            if (!initial || name !in topicCursors) topicCursors[name] = next
         } else {
             oldest = next.ifEmpty { oldest }
             before = if (response.optBoolean("more")) next else ""
@@ -177,7 +205,7 @@ internal class MainChatRepository(
         val result = api.get(device(), "/api/super/earlier", mapOf("around" to id))
         if (version == revision) {
             rememberColors(result)
-            wire = mergeLines(wire, chatLines(result), history = true)
+            wire = mergeLines(wire, chatLines(result).filterNot { it.id in removedIds }, history = true)
         }
     }
 

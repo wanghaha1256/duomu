@@ -67,7 +67,8 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
             row.optJSONObject("re").string("text"), row.optJSONObject("receipt").string("state"),
             row.optBoolean("check") || row.optJSONArray("options")?.length()?.let { it > 0 } == true ||
                 row.string("tone") == "leader-decision",
-            row.optBoolean("removed"), row.optJSONObject("re").string("entry"),
+            row.optBoolean("removed") || row.optJSONObject("receipt").string("state") == "removed",
+            row.optJSONObject("re").string("entry"),
             row.optJSONObject("re").string("worker").ifBlank { row.string("ref") },
             attachedFiles(row), row.strings("options"), row.optBoolean("check"), row.string("pane_id"),
             answer = row.optBoolean("answer"),

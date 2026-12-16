@@ -51,6 +51,7 @@ internal fun conversationRows(
         !line.removed && (topic == null || topic == line.topic) && when {
             showProcess -> line.id !in echoes
             line.role == "user" -> true
+            !topic.isNullOrEmpty() && line.decision -> true
             line.role != "collie" -> false
             line.files.isNotEmpty() -> true
             else -> !line.reminder && line.tone !in processCards

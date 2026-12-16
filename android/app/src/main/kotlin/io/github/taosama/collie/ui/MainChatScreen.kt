@@ -112,20 +112,31 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
         loading = true
         try {
             if (!topic.isNullOrEmpty()) repo.page(topic, initial = true)
-            if (start != null && topic == null) repo.around(start)
+            if (start != null && (topic == null || target != null)) repo.around(start)
         } catch (_: IOException) {
             pageError = true
         } finally { loading = false }
         withFrameNanos { }
         val anchor = readingAnchor(start, latest, target != null)
         if (anchor != null) {
-            locate(ReadingPlace(anchor, if (target == null && anchor == start) saved?.offset ?: 0 else 0))
+            // Leave the preceding question in view when entering from a pending row.
+            val context = if (target != null && !topic.isNullOrEmpty()) {
+                (list.layoutInfo.viewportSize.height / 3).coerceAtLeast(0)
+            } else 0
+            locate(ReadingPlace(anchor, if (target == null && anchor == start) saved?.offset ?: 0 else -context))
         } else {
             if (target != null) {
-                if (repo.lines.any { it.id == target }) workspace.open(NativePage(Section.MESSAGE, target))
+                if (target in repo.pending) workspace.open(NativePage(Section.DECISION, target))
+                else if (repo.lines.any { it.id == target }) workspace.open(NativePage(Section.MESSAGE, target))
                 else unavailable = target
             }
-            if (!initialized) bottom()
+            if (!initialized) {
+                val last = latest.lastOrNull()
+                if (!topic.isNullOrEmpty() && last?.decision == true) {
+                    locate(ReadingPlace(last.id, -list.layoutInfo.viewportSize.height / 3))
+                    highlight = ""
+                } else bottom()
+            }
         }
         if (seen == 0L) seen = if (follow) latest.lastOrNull()?.number ?: 0 else repo.readThrough
         initialized = true
@@ -134,7 +145,8 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
     // IME, attachment and draft height changes should only move readers already following the tail.
     LaunchedEffect(initialized) {
         if (initialized) snapshotFlow { list.layoutInfo.viewportSize.height }.collect { height ->
-            if (height > 0 && follow && !list.isScrollInProgress) bottom()
+            if (height > 0 && follow && !list.isScrollInProgress &&
+                list.layoutInfo.visibleItemsInfo.lastOrNull()?.key == latest.lastOrNull()?.id) bottom()
         }
     }
     LaunchedEffect(initialized, messages.lastOrNull()) {
@@ -144,7 +156,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
     LaunchedEffect(initialized) {
         if (!initialized) return@LaunchedEffect
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (moving, canScroll) ->
-            if (moving) follow = false
+            if (moving || list.layoutInfo.visibleItemsInfo.lastOrNull()?.index != latest.size) follow = false
             else if (!canScroll) follow = true
         }
     }
@@ -173,7 +185,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
     }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 5.dp, end = 12.dp, bottom = 8.dp)) {
+            contentPadding = PaddingValues(start = 5.dp, end = 7.dp, bottom = 8.dp)) {
             item("history") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (loading || !repo.loaded) {
