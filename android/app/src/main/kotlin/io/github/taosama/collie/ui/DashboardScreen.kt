@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,8 +53,6 @@ import io.github.taosama.collie.sync.canDelegateToCollie
 import io.github.taosama.collie.sync.nativeChoices
 import kotlinx.coroutines.launch
 
-private const val COMPLETED_PREVIEW = 2
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DashboardScreen(
@@ -79,6 +78,8 @@ internal fun DashboardScreen(
         val runningPaths = runningTasks.map { it.path }.toSet()
         data.tasks.filterNot { it.path in runningPaths }
     }
+    val (direct, delegated) = remember(runningTasks) { runningTasks.partition { !it.isDelegated() } }
+    var delegatedOpen by rememberSaveable { mutableStateOf(false) }
     val pendingIds = remember(data) { data.pending.map { it.id }.toSet() }
     val now = rememberHomeClock()
     val colors = collieColors
@@ -94,6 +95,26 @@ internal fun DashboardScreen(
     val replyDraft = workspace.replies[replyTarget?.id].orEmpty()
     var filter by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(-1) }
     val list = rememberLazyListState()
+    val pendingOrder = remember(data.pending) { data.pending.map { it.id } }
+    val detached = workspace.replies.keys.filter { id -> data.pending.none { it.id == id && it.canWriteReply } }
+    var step by remember(filter) { mutableStateOf<PendingStep?>(null) }
+    var continuing by remember(filter) { mutableStateOf(false) }
+    fun follow(id: String) { step = PendingStep(id, pendingOrder) }
+
+    LaunchedEffect(step, pendingOrder) {
+        val sent = step ?: return@LaunchedEffect
+        // Submission alone isn't evidence. Wait until the authoritative list drops the item.
+        if (sent.submitted in pendingOrder || data.pendingFetchedAt == null) return@LaunchedEffect
+        val next = sent.next(pendingOrder)
+        val firstRow = (if (offline) 1 else 0) + 1 + if (filter == -1) detached.size else 0
+        continuing = true
+        val index = when {
+            next != null -> firstRow + pendingOrder.indexOf(next)
+            filter == -1 && data.blocked.isNotEmpty() -> firstRow
+            else -> 0
+        }
+        try { list.animateScrollToItem(index) } finally { if (step == sent) step = null }
+    }
     var replySubmitting by remember { mutableStateOf(false) }
     var replyError by remember { mutableStateOf<Int?>(null) }
     var autoPickCancelId by remember { mutableStateOf<String?>(null) }
@@ -117,6 +138,12 @@ internal fun DashboardScreen(
         StatusFilters(data, filter) { next ->
             filter = if (next == filter) -1 else next
             list.requestScrollToItem(0)
+        }
+        if (continuing && data.pendingFetchedAt != null) {
+            val count = if (filter == 0) counts.pendingConfirm else counts.attentionTotal
+            Text("剩余 $count 条" + if (count > 0) " · 请逐项确认" else " · 处理完毕",
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 5.dp),
+                color = if (count > 0) colors.info else colors.ok, style = MaterialTheme.typography.labelLarge)
         }
         PullToRefreshBox(
             isRefreshing = syncing,
@@ -156,7 +183,6 @@ internal fun DashboardScreen(
                         if (known && counts.attentionTotal == 0) HomeEmpty("暂无需要处理的事项")
                     }
                 }
-                val detached = workspace.replies.keys.filter { id -> data.pending.none { it.id == id && it.canWriteReply } }
                 if (filter == -1) sectionRows(detached, key = { "draft:$it" }) { id ->
                     val summary = workspace.replySummaries[id].orEmpty()
                     CompanionButton("查看已失效的回复草稿 · " + summary.take(24), {
@@ -182,7 +208,7 @@ internal fun DashboardScreen(
                                 }
                                 DecisionRow(
                                     item, state.decisionPhases[item.id], now, onRoute,
-                                    onAcknowledge = { onAcknowledge(item.id) },
+                                    onAcknowledge = { follow(item.id); onAcknowledge(item.id) },
                                     onChoose = { option ->
                                         confirmation = ChoiceConfirmation(item.id, headline, option)
                                     },
@@ -246,7 +272,11 @@ internal fun DashboardScreen(
                     sectionRows(runningLeaders, key = { "leader:" + it.id }) { item ->
                         CompanionCard { LeaderRow(item, onRoute) }
                     }
-                    val rows = if (tasksExpanded || filter == 2) runningTasks + otherTasks else runningTasks
+                    if (delegated.isNotEmpty()) item("delegated") {
+                        FoldHeading("已派出", delegated.size, delegatedOpen) { delegatedOpen = !delegatedOpen }
+                    }
+                    val rows = (if (delegatedOpen) delegated else emptyList()) + direct +
+                        (if (tasksExpanded || filter == 2) otherTasks else emptyList())
                     items(rows, key = { "task:" + it.path }) { item ->
                         Column {
                             TaskDashboardRow(item, item.decision.takeIf { it in pendingIds }, onRoute)
@@ -260,7 +290,7 @@ internal fun DashboardScreen(
                 }
                 if (filter == -1 || filter == 3) {
                     section("completed") {
-                        val canExpand = filter == -1 && data.completed.size > COMPLETED_PREVIEW
+                        val canExpand = filter == -1 && data.completed.isNotEmpty()
                         Column {
                             HomeCardHeading(
                                 if (data.completedFetchedAt == null) "今日完成 · 待同步" else stringResource(R.string.home_completed_count, counts.completedToday),
@@ -275,7 +305,7 @@ internal fun DashboardScreen(
                             }
                         }
                     }
-                    val rows = if (completedExpanded || filter == 3) data.completed else data.completed.take(COMPLETED_PREVIEW)
+                    val rows = if (completedExpanded || filter == 3) data.completed else emptyList()
                     sectionRows(rows, key = { "done:" + it.path }) { item ->
                         CompanionCard { CompletedTaskRow(item.title, Routes.task(item.path), onRoute) }
                     }
@@ -293,11 +323,13 @@ internal fun DashboardScreen(
                 val current = data.pending.firstOrNull { it.id == selected.id }
                 if (selected.delegated) {
                     if (current != null && current.canDelegateToCollie) {
+                        follow(selected.id)
                         onDelegate(selected.id)
                     } else {
                         onMessage(R.string.home_choice_unavailable)
                     }
                 } else if (current != null && selected.option in current.nativeChoices) {
+                    follow(selected.id)
                     onDecide(selected.id, selected.option)
                 } else {
                     onMessage(R.string.home_choice_unavailable)
@@ -341,6 +373,7 @@ internal fun DashboardScreen(
                         val result = onReply(target.id, text)
                         when (result) {
                             DecisionResult.REPLIED, DecisionResult.SESSION_CHANGED -> {
+                                if (result == DecisionResult.REPLIED) follow(target.id)
                                 workspace.updateReply(target.id, target.summary, "")
                                 replyTarget = null
                                 replyError = null
@@ -420,9 +453,9 @@ private fun SectionHeading(known: Boolean, label: Int, count: Int, empty: Int, t
 
 
 private fun LazyListScope.section(name: String, content: @Composable () -> Unit) {
-    item(name) { Column(Modifier.padding(bottom = 12.dp)) { content() } }
+    item(name) { Column(Modifier.padding(bottom = 6.dp)) { content() } }
 }
 
 private fun <T> LazyListScope.sectionRows(rows: List<T>, key: (T) -> String, content: @Composable (T) -> Unit) {
-    items(rows, key = key) { row -> Column(Modifier.padding(bottom = 12.dp)) { content(row) } }
+    items(rows, key = key) { row -> Column(Modifier.padding(bottom = 6.dp)) { content(row) } }
 }

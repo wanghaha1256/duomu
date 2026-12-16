@@ -17,6 +17,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.taosama.collie.R
 import io.github.taosama.collie.data.Dashboard
+import io.github.taosama.collie.data.TaskItem
 import io.github.taosama.collie.data.statusCounts
 
 @Composable
@@ -97,12 +98,13 @@ internal fun ProjectOverview(data: Dashboard, open: (String) -> Unit) {
                 val sessions = data.recentSessions
                 if (!data.stateAvailable) Text("等待同步，以下可能为缓存", Modifier.padding(12.dp), color = colors.attn)
                 val labels = remember(sessions) { projectLabels(sessions) }
-                val visible = if (all) sessions else sessions.take(4)
+                val ordered = sessions.sortedByDescending { it.pinned }
+                val visible = if (all) ordered else ordered.take(5)
                 if (visible.isNotEmpty()) Text("最近会话", Modifier.padding(12.dp, 4.dp),
                     style = MaterialTheme.typography.labelMedium, color = colors.fg3)
                 visible.forEach { session ->
                     GroupRow(session.title.ifBlank { session.pane }, labels.getValue(session.pane),
-                        indicator = if (session.pinned) "置顶" else "") {
+                        indicator = if (session.pinned) "置顶" else "", dense = true) {
                         Routes.pane(session.pane)?.let(open)
                     }
                 }
@@ -156,5 +158,16 @@ internal fun DeviceOverview(data: Dashboard, open: (String) -> Unit) {
                 }
             }
         }
+    }
+}
+
+internal fun TaskItem.isDelegated() = decision.isBlank() && (worker.isNotBlank() || workerNames.isNotEmpty())
+
+@Composable
+internal fun FoldHeading(title: String, count: Int, open: Boolean, toggle: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle)
+        .heightIn(min = 44.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("$title · $count", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = collieColors.fg2)
+        Text(if (open) "收起  ▴" else "展开  ▾", style = MaterialTheme.typography.labelMedium, color = collieColors.info)
     }
 }

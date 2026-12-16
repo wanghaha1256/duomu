@@ -65,8 +65,9 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
     val topic = workspace.topic
     val scope = rememberCoroutineScope()
     val list = remember { LazyListState() }
-    val messages = remember(repo.lines, topic) {
-        repo.lines.filter { topic == null || it.topic == topic }
+    val messages = remember(repo.lines, repo.history, topic, workspace.jump) {
+        val echoes = repo.history.values.mapNotNull { it.replyId }.toSet()
+        repo.lines.filter { (topic == null || it.topic == topic) && (it.id !in echoes || it.id == workspace.jump) }
     }
     val latest by rememberUpdatedState(messages)
     var initialized by remember { mutableStateOf(false) }
@@ -169,7 +170,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 5.dp, end = 12.dp, bottom = 12.dp)) {
+            contentPadding = PaddingValues(start = 5.dp, end = 12.dp, bottom = 8.dp)) {
             item("history") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (loading || !repo.loaded) {

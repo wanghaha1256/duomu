@@ -119,12 +119,12 @@ internal fun MessageRow(
                         .combinedClickable(onClick = { expanded = !expanded }, onClickLabel = "展开操作",
                             onLongClickLabel = if (canQuote && !expanded) "引用消息" else null,
                             onLongClick = if (canQuote && !expanded) quote else null)
-                        .padding(horizontal = if (mine) 12.dp else 0.dp, vertical = if (mine) 8.dp else 4.dp),
+                        .padding(horizontal = if (mine) 12.dp else 0.dp, vertical = if (mine) 6.dp else 1.dp),
                 ) {
                     if (line.quote.isNotBlank()) {
                         Text("↳ " + line.quote, maxLines = 2, color = c.fg3,
                             style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(3.dp))
                     }
                     val body = line.text.ifEmpty { "查看完整内容" }
                     if (expanded) SelectionContainer { RichMessage(ws, body, true) }
@@ -134,7 +134,7 @@ internal fun MessageRow(
             val receipt = receiptLabel(line.receipt)
             if (receipt.isNotEmpty()) Text(receipt, style = MaterialTheme.typography.labelMedium,
                 color = if (line.receipt == "failed") c.danger else c.fg3)
-            if (expanded || line.decision) Row {
+            if (expanded) Row {
                 if (line.canQuote) TextButton(onClick = quote, enabled = allowQuote) { Text("引用") }
                 TextButton(onClick = detail) { Text(if (line.decision) "查看决定" else "消息详情") }
             }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -63,6 +64,7 @@ internal fun TopicChip(card: TopicCard, selected: Boolean, tag: String, select: 
 @Composable
 internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
     var query by remember { mutableStateOf("") }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
     fun choose(name: String?) { ws.topic = name; close() }
     ModalBottomSheet(onDismissRequest = close, containerColor = collieColors.bg) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp).imePadding()) {
@@ -77,33 +79,44 @@ internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
             if (query.isNotBlank() && cards.none { it.name == query.trim() }) {
                 TextButton(onClick = { choose(query.trim()) }) { Text("带新话题发送 · " + query.trim()) }
             }
+            val (history, active) = cards.partition {
+                it.state == "done" && it.pending.isEmpty() && it.unread == 0
+            }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
-                items(cards, key = { it.name }) { card ->
-                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f)) {
-                                TopicChip(card, ws.topic == card.name, "drawer") { choose(card.name) }
+                val visible = if (query.isNotBlank()) cards else active
+                fun androidx.compose.foundation.lazy.LazyListScope.topicRows(rows: List<TopicCard>) {
+                    items(rows, key = { "topic:" + it.name }) { card ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.weight(1f)) {
+                                    TopicChip(card, ws.topic == card.name, "drawer") { choose(card.name) }
+                                }
+                                val state = when (card.state) {
+                                    "pending" -> "待拍板"
+                                    "doing" -> "进行中"
+                                    else -> "已完成"
+                                }
+                                Text("$state · ${card.count}", style = MaterialTheme.typography.labelMedium)
                             }
-                            val state = when (card.state) {
-                                "pending" -> "待拍板"
-                                "doing" -> "进行中"
-                                else -> "已完成"
+                            Text(card.preview, maxLines = 1, overflow = TextOverflow.Ellipsis, color = collieColors.fg2)
+                            Row {
+                                TextButton(onClick = { choose(card.name) }) { Text("只看此话题") }
+                                if (card.latest.isNotEmpty()) TextButton(onClick = {
+                                    choose(null)
+                                    ws.jump = card.latest
+                                }) { Text("定位原文") }
+                                card.pending.lastOrNull()?.let { id ->
+                                    TextButton(onClick = { close(); ws.open(NativePage(Section.DECISION, id)) }) { Text("去确认") }
+                                }
                             }
-                            Text("$state · ${card.count}", style = MaterialTheme.typography.labelMedium)
                         }
-                        Text(card.preview, maxLines = 2, overflow = TextOverflow.Ellipsis, color = collieColors.fg2)
-                        Row {
-                            TextButton(onClick = { choose(card.name) }) { Text("只看此话题") }
-                            if (card.latest.isNotEmpty()) TextButton(onClick = {
-                                choose(null)
-                                ws.jump = card.latest
-                            }) { Text("定位原文") }
-                            card.pending.lastOrNull()?.let { id ->
-                                TextButton(onClick = { close(); ws.open(NativePage(Section.DECISION, id)) }) { Text("去确认") }
-                            }
-                        }
+                        HorizontalDivider(color = collieColors.line)
                     }
-                    HorizontalDivider(color = collieColors.line)
+                }
+                topicRows(visible)
+                if (query.isBlank() && history.isNotEmpty()) {
+                    item("history") { FoldHeading("已完成话题", history.size, showHistory) { showHistory = !showHistory } }
+                    if (showHistory) topicRows(history)
                 }
             }
         }

@@ -43,6 +43,8 @@ internal data class ChatLine(
     val options: List<String> = emptyList(),
     val check: Boolean = false,
     val pane: String = "",
+    val answer: Boolean = false,
+    val automaticChoice: String? = null,
 ) {
     val number get() = id.drop(1).toLongOrNull() ?: 0L
     val canQuote get() = !decision && role != "event" && !removed
@@ -66,6 +68,10 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
             row.optBoolean("removed"), row.optJSONObject("re").string("entry"),
             row.optJSONObject("re").string("worker").ifBlank { row.string("ref") },
             attachedFiles(row), row.strings("options"), row.optBoolean("check"), row.string("pane_id"),
+            answer = row.optBoolean("answer"),
+            automaticChoice = row.optJSONObject("auto_pick")?.takeIf {
+                it.string("state") == "fired" && it.optJSONObject("correction") == null
+            }?.string("choice")?.takeIf { it.isNotBlank() },
         )
     }
 }
@@ -88,6 +94,9 @@ internal data class DispatchTarget(
     val effort: String = "",
 )
 
+internal fun destinationTopic(quote: ChatLine?, topic: String?) =
+    quote?.topic?.takeIf { it.isNotBlank() } ?: topic?.takeIf { it.isNotBlank() }
+
 internal data class Outgoing(
     val text: String,
     val quote: ChatLine?,
@@ -105,7 +114,7 @@ internal data class Outgoing(
         require(content.isNotBlank())
         return JSONObject().put("client_id", client).put("text", content).apply {
             if (quote != null) put("re", quote.id)
-            (quote?.topic?.ifBlank { null } ?: topic)?.takeIf { it.isNotBlank() }?.let { put("topic", it) }
+            destinationTopic(quote, topic)?.let { put("topic", it) }
             val destination = if (paths.isNotEmpty()) machine else target.machine
             if (destination != null) put("machine", destination.ifEmpty { "local" })
             if (target.kind.isNotBlank()) put("kind", target.kind)

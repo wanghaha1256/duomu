@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.taosama.collie.data.ChatLine
+import io.github.taosama.collie.data.destinationTopic
 import io.github.taosama.collie.data.Dashboard
 import kotlinx.coroutines.delay
 
@@ -128,17 +129,18 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
             val destination = draft.destination()
             val routing = listOfNotNull(
-                (draft.quote?.topic?.takeIf(String::isNotBlank) ?: topic)?.takeIf(String::isNotBlank),
+                destinationTopic(draft.quote, topic)?.let { "「$it」" }
+                    ?: "主会话".takeIf { draft.quote != null },
                 destination?.let { targets[it] ?: it },
                 draft.target.model.takeIf(String::isNotBlank),
                 draft.target.effort.takeIf(String::isNotBlank),
             )
-            if (routing.isNotEmpty()) Text("发往 " + routing.joinToString(" · "),
+            if (routing.isNotEmpty()) Text("发到 " + routing.joinToString(" · "),
                 Modifier.padding(start = 10.dp, top = 4.dp), style = MaterialTheme.typography.labelMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, color = c.info)
             draft.quote?.let { quote ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("引用 · " + quote.topic.ifEmpty { "主会话" } + "　" + quote.text,
+                    Text("引用 · " + quote.text,
                         Modifier.weight(1f).padding(start = 8.dp), color = c.info,
                         style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = { undo = quote; draft.quote = null }, enabled = !draft.sending) { Text("移除") }

@@ -54,10 +54,10 @@ internal fun GroupDivider() {
 }
 
 @Composable
-internal fun GroupRow(title: String, summary: String, indicator: String = "", unread: Int = 0, open: () -> Unit) {
+internal fun GroupRow(title: String, summary: String, indicator: String = "", unread: Int = 0, dense: Boolean = false, open: () -> Unit) {
     val c = collieColors
     Column(Modifier.fillMaxWidth().background(c.bg).clickable(role = Role.Button, onClick = open)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 12.dp, vertical = 7.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = if (dense) 48.dp else 60.dp).padding(horizontal = 12.dp, vertical = if (dense) 4.dp else 7.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (indicator.isNotBlank()) StatusDot(indicator)
             Column(Modifier.weight(1f)) {

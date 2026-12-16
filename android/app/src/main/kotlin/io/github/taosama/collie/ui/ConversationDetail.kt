@@ -54,8 +54,8 @@ internal fun TopicMessage(
         drawPath(edge, Brush.horizontalGradient(listOf(tint.copy(alpha = .06f), tint.copy(alpha = 0f)),
             endX = size.width * .35f))
     }
-    Box(Modifier.fillMaxWidth().padding(top = if (start) 8.dp else 0.dp).then(paint)) {
-        Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 5.dp)) {
+    Box(Modifier.fillMaxWidth().padding(top = if (start) 5.dp else 0.dp).then(paint)) {
+        Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = if (end) 5.dp else 2.dp)) {
             if (card != null && start) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { ws.topic = if (ws.topic == card.name) null else card.name },
@@ -71,6 +71,23 @@ internal fun TopicMessage(
                 quote = { draft.quote = line },
                 detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
                     else ws.open(NativePage(Section.MESSAGE, line.id)) })
+            if (line.decision && line.id !in ws.repo.pending) {
+                val record = ws.repo.history[line.id]
+                if (record != null) {
+                    SettledChip(record.label) {
+                        if (record.replyId != null) ws.open(NativePage(Section.MESSAGE, record.replyId))
+                        else Routes.decision(line.id)?.let(navigate)
+                    }
+                } else if (line.check) {
+                    // A missing pending row can also mean an expired entry. Verify before labelling.
+                    LaunchedEffect(line.id) {
+                        try {
+                            ws.repo.read("/api/super/decision", mapOf("id" to line.id)).settledChoice()
+                                ?.let { ws.repo.recordDecision(line.id, it) }
+                        } catch (_: IOException) { /* keep the original detail accessible */ }
+                    }
+                }
+            }
             if (line.id in ws.repo.pending && line.decision) {
                 val item = ws.repo.decisionItems[line.id]
                 DecisionActions(ws, NativePage(Section.DECISION, line.id), line.options, line.check, "",
@@ -102,8 +119,9 @@ internal fun DecisionScreen(ws: ChatWorkspace, page: NativePage, version: Int, r
                 DecisionActions(ws, page, options, detail.string("kind") == "check",
                     detail.string("sig"), !pane && !detail.optBoolean("require_choice") && options.isNotEmpty(), true, refresh)
             } else {
-                Text("该事项已处理或已失效", color = collieColors.fg3)
-                detail.optJSONObject("answer")?.let { Text(it.string("choice")) }
+                val label = detail.settledChoice()
+                if (label == null) Text("该事项已处理或已失效", color = collieColors.fg3)
+                else SettledChip(label)
             }
             if (pane) NavRow("查看实时终端") { ws.open(NativePage(Section.TERMINAL, page.id)) }
             else NavRow("返回原消息") { ws.open(NativePage(Section.CHAT, page.id)) }
@@ -147,7 +165,13 @@ private fun DecisionActions(
                 if (!ws.repo.write("/api/super/decide", body).optBoolean("ok")) throw IOException()
                 if (reply != null) ws.updateReply(page.id, "", "")
                 resolved = true
-                status = "已提交"
+                val label = when {
+                    check -> "已看"
+                    choice != null -> "已选 · $choice"
+                    else -> "已回复 · $reply"
+                }
+                if (!pane) ws.repo.recordDecision(page.id, label)
+                status = label
                 refresh()
             } catch (_: IOException) { status = "状态待核实，请刷新后确认" }
             finally { busy = false }
@@ -181,7 +205,7 @@ private fun DecisionActions(
             if (pane) NavRow("打开会话") { ws.open(NativePage(Section.PANE, page.id)) }
         }
     }
-    if (status.isNotEmpty()) Text(status, color = collieColors.info)
+    if (resolved) SettledChip(status) else if (status.isNotEmpty()) Text(status, color = collieColors.info)
 }
 
 @Composable

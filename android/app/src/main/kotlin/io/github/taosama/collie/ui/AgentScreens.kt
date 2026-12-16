@@ -24,6 +24,7 @@ import org.json.JSONObject
 
 @Composable
 internal fun SessionList(ws: ChatWorkspace, data: Dashboard, version: Int) {
+    var historyOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var tab by remember { mutableIntStateOf(if (ws.page?.kind == Section.PROJECTS) 1 else 0) }
     Column {
         Row {
@@ -38,14 +39,22 @@ internal fun SessionList(ws: ChatWorkspace, data: Dashboard, version: Int) {
                     .distinctBy { row -> row.string("name") }.sortedBy { row -> row.optBoolean("ended") }
                 LazyColumn {
                     if (workers.isEmpty()) item { Text("暂无 Worker") }
-                    items(workers) { worker ->
-                        val name = worker.string("name")
-                        val state = workerState(worker.string("status"), worker.optBoolean("ended"))
-                        GroupRow(name, worker.string("topic").ifEmpty { worker.string("title").ifEmpty { worker.string("kind") } },
-                            indicator = state) {
-                            ws.open(NativePage(Section.WORKER, name))
+                    val (ended, active) = workers.partition { row -> row.optBoolean("ended") }
+                    fun androidx.compose.foundation.lazy.LazyListScope.workerRows(rows: List<JSONObject>) {
+                        items(rows, key = { row -> row.string("name") }) { worker ->
+                            val name = worker.string("name")
+                            val state = workerState(worker.string("status"), worker.optBoolean("ended"))
+                            GroupRow(name, worker.string("topic").ifEmpty { worker.string("title").ifEmpty { worker.string("kind") } },
+                                indicator = state, dense = true) {
+                                ws.open(NativePage(Section.WORKER, name))
+                            }
                         }
                     }
+                    workerRows(active)
+                    if (ended.isNotEmpty()) item("history-heading") {
+                        FoldHeading("历史子任务", ended.size, historyOpen) { historyOpen = !historyOpen }
+                    }
+                    if (historyOpen) workerRows(ended)
                 }
             }
             1 -> LazyColumn {
@@ -53,7 +62,7 @@ internal fun SessionList(ws: ChatWorkspace, data: Dashboard, version: Int) {
                 val labels = projectLabels(data.recentSessions)
                 items(data.recentSessions.sortedByDescending { it.pinned }) { session ->
                     GroupRow(session.title.ifBlank { session.pane }, labels.getValue(session.pane),
-                        indicator = if (session.pinned) "置顶" else "") {
+                        indicator = if (session.pinned) "置顶" else "", dense = true) {
                         ws.open(NativePage(Section.PANE, session.pane))
                     }
                 }

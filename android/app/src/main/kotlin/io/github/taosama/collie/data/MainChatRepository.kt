@@ -44,6 +44,13 @@ internal class MainChatRepository(
         private set
     var pending by mutableStateOf(emptySet<String>())
         private set
+    private val confirmed = mutableStateMapOf<String, String>()
+    val history by androidx.compose.runtime.derivedStateOf { decisionHistory(lines, pending, confirmed) }
+    fun recordDecision(id: String, label: String) {
+        confirmed[id] = label
+        pending = pending - id
+    }
+
     var workers by mutableStateOf(emptyList<JSONObject>())
         private set
     val cards by androidx.compose.runtime.derivedStateOf {
@@ -81,6 +88,7 @@ internal class MainChatRepository(
             revision = nextRevision
             wire = emptyList()
             colors.clear()
+            confirmed.clear()
             topicCursors.clear()
             oldest = ""
             initialized = true
@@ -105,7 +113,7 @@ internal class MainChatRepository(
         views = data.objects("topics")
         views.forEach { view -> view.optInt("color").takeIf { it in 1..12 }?.let { colors[view.string("name")] = it } }
         decisionItems = pendingDecisions(data).associateBy { it.id }
-        pending = decisionItems.keys
+        pending = decisionItems.keys - confirmed.keys
         workers = data.objects("workers") + data.objects("ended_worker_index")
         pinned = data.objects("pinned").map { it.string("summary") }.filter { it.isNotBlank() }
         loaded = true
