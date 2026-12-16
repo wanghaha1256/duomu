@@ -26,13 +26,6 @@ class PolishTest {
         assertFalse(choicesFit(listOf(10, 10, 120), 312, 32, 8))
     }
 
-    @Test fun longRailsKeepEveryCandidateReachable() {
-        for (count in listOf(1, 8, 30)) {
-            assertEquals((0 until count).toList(), (0 until count).map { railIndex(it + .5f, count, count) })
-            assertEquals(minOf(count, 24), (0 until count).map { railSegment(it, count) }.distinct().size)
-        }
-    }
-
     @Test fun duplicateDirectoriesUseShortestUniqueSuffixOnEachMachine() {
         fun session(id: String, path: String, machine: String = "Hub") =
             ProjectSession(id, "测试", path, machine, false, Instant.EPOCH)

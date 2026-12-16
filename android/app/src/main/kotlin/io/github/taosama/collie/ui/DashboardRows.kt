@@ -20,6 +20,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.testTag
+import io.github.taosama.collie.data.topicColor
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,7 +52,6 @@ import io.github.taosama.collie.data.LeaderItem
 import io.github.taosama.collie.data.PendingDecision
 import io.github.taosama.collie.data.TaskItem
 import io.github.taosama.collie.notification.ProgressUnit
-import io.github.taosama.collie.notification.decisionHeadline
 import io.github.taosama.collie.notification.measuredProgress
 import io.github.taosama.collie.notification.shortChoiceLabel
 import io.github.taosama.collie.sync.DecisionPhase
@@ -68,10 +74,11 @@ internal fun DecisionRow(
     onDelegate: () -> Unit = {},
     autoPickCancelling: Boolean = false,
     onCancelAutoPick: () -> Unit = {},
+    preview: PendingPreview? = null,
+    initiallyExpanded: Boolean = false,
 ) {
+    var expanded by rememberSaveable(item.id, item.options) { mutableStateOf(initiallyExpanded) }
     val route = Routes.decision(item.id)
-    val title = decisionHeadline(item.summary, item.taskTitle, item.task)
-        .ifBlank { stringResource(R.string.home_decision_source) }
     val summary = item.summary.ifBlank { stringResource(R.string.companion_attention_fallback) }
     val options = item.nativeChoices
     val phaseLabel = when (phase) {
@@ -83,13 +90,23 @@ internal fun DecisionRow(
         val source = stringResource(
             if (item.canAcknowledge) R.string.companion_attention_fallback else R.string.home_decision_source,
         )
-        AttentionMetadata(source, item.at, now)
+        val subject = preview?.topic ?: item.displayTitle.ifBlank { source }
+        AttentionMetadata(subject, item.at, now, preview?.color ?: topicColor(subject))
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            DashboardRowLink(title, summary, route, onRoute, Modifier.weight(1f), chevron = !item.canAcknowledge)
+            Column(Modifier.weight(1f).clickableRoute(route, onRoute).heightIn(min = 44.dp)
+                .padding(vertical = 5.dp), verticalArrangement = Arrangement.Center) {
+                if (item.displayTitle.isNotBlank() && item.displayTitle != subject) {
+                    Text(item.displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall, color = collieColors.fg3)
+                }
+                Text(preview?.body ?: summary, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 4, overflow = TextOverflow.Ellipsis)
+            }
+            if (!item.canAcknowledge && route != null) DisclosureChevron()
             if (item.canAcknowledge && route != null) {
                 CompanionButton(
                     phaseLabel ?: stringResource(R.string.home_acknowledge),
@@ -100,7 +117,14 @@ internal fun DecisionRow(
             }
         }
         if (options.isNotEmpty() && route != null) {
-            FlowRow(
+            TextButton(
+                onClick = { expanded = !expanded }, enabled = phase == null,
+                modifier = Modifier.testTag("options:${item.id}").heightIn(min = 44.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+            ) {
+                Text(if (expanded) "收起选项  ▴" else "展开 ${options.size} 个选项  ▾", color = collieColors.info)
+            }
+            if (expanded || phase != null) FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -216,7 +240,8 @@ internal fun SessionRow(item: BlockedPane, now: Instant, onRoute: (String) -> Un
     Column(
         Modifier.fillMaxWidth().clickableRoute(route, onRoute).padding(horizontal = 14.dp, vertical = 9.dp),
     ) {
-        AttentionMetadata(source, item.at, now)
+        val subject = item.displayTitle.ifBlank { source }
+        AttentionMetadata(source, item.at, now, topicColor(subject))
         Row(
             Modifier.heightIn(min = 38.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -233,7 +258,7 @@ internal fun SessionRow(item: BlockedPane, now: Instant, onRoute: (String) -> Un
 }
 
 @Composable
-private fun AttentionMetadata(source: String, time: Instant?, now: Instant) {
+private fun AttentionMetadata(source: String, time: Instant?, now: Instant, color: Int) {
     val colors = collieColors
     val typography = MaterialTheme.typography
     Row(
@@ -241,14 +266,7 @@ private fun AttentionMetadata(source: String, time: Instant?, now: Instant) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            source,
-            modifier = Modifier.weight(1f),
-            color = colors.fg3,
-            style = typography.labelMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        TopicLabel(source, color, Modifier.weight(1f))
         if (time != null) {
             Text(
                 relativeTime(time, now),

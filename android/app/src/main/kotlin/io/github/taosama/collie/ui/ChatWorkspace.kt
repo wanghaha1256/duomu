@@ -146,7 +146,7 @@ internal class ChatWorkspace(val scope: String, val repo: MainChatRepository) {
     fun back() {
         if (navigation.isNotEmpty()) navigation.removeAt(navigation.lastIndex)
     }
-    var chatOpen by mutableStateOf(false)
+    var chatOpen by mutableStateOf(true)
     var pickMachine = ""
     var pickTarget: String? = null
     var pickScope: String? = null

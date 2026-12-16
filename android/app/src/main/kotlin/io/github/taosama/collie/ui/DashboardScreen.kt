@@ -81,6 +81,14 @@ internal fun DashboardScreen(
     val (direct, delegated) = remember(runningTasks) { runningTasks.partition { !it.isDelegated() } }
     var delegatedOpen by rememberSaveable { mutableStateOf(false) }
     val pendingIds = remember(data) { data.pending.map { it.id }.toSet() }
+    // The compact dashboard feed omits topics. Refresh the existing chat snapshot when
+    // opening Tasks directly or when a new decision arrives while chat isn't visible.
+    LaunchedEffect(pendingIds) {
+        if (pendingIds.any { it !in workspace.repo.decisionItems } && !workspace.chatOpen) {
+            try { workspace.repo.refresh() } catch (_: java.io.IOException) { /* keep cached summaries */ }
+        }
+    }
+    val previews = rememberPreviews(data.pending, workspace.repo)
     val now = rememberHomeClock()
     val colors = collieColors
     val pullState = rememberPullToRefreshState()
@@ -196,6 +204,12 @@ internal fun DashboardScreen(
                             counts.pendingConfirm, R.string.companion_pending_empty, colors.attn)
                     }
                     sectionRows(data.pending, key = { "decision:" + it.id }) { item ->
+                        val preview = previews.getValue(item.id)
+                        if (filter == 0) {
+                            PendingPreviewRow(item.id, preview) { workspace.open(NativePage(Section.DECISION, item.id)) }
+                            CompanionDivider()
+                            return@sectionRows
+                        }
                         CompanionCard {
                             val fallback = stringResource(R.string.home_decision_source)
                             val summaryFallback = stringResource(R.string.companion_attention_fallback)
@@ -208,6 +222,7 @@ internal fun DashboardScreen(
                                 }
                                 DecisionRow(
                                     item, state.decisionPhases[item.id], now, onRoute,
+                                    preview = preview,
                                     onAcknowledge = { follow(item.id); onAcknowledge(item.id) },
                                     onChoose = { option ->
                                         confirmation = ChoiceConfirmation(item.id, headline, option)

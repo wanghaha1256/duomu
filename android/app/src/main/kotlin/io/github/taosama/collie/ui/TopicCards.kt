@@ -5,9 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -60,29 +60,50 @@ internal fun TopicChip(card: TopicCard, selected: Boolean, tag: String, select: 
     }
 }
 
+// Keep the reading order stable across live snapshots. Refresh labels and counts in place.
+// Newly active topics remain discoverable even if they were in the folded group on open.
+internal fun drawerOrder(previous: List<String>, current: List<TopicCard>): List<TopicCard> {
+    val byName = current.associateBy { it.name }.toMutableMap()
+    return previous.mapNotNull { byName.remove(it) } + byName.values
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     fun choose(name: String?) { ws.topic = name; close() }
-    ModalBottomSheet(onDismissRequest = close, containerColor = collieColors.bg) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp).imePadding()) {
+    val sheet = rememberModalBottomSheetState()
+    val list = rememberLazyListState()
+    var order by remember { mutableStateOf(emptyList<String>()) }
+    val ordered = remember(ws.repo.cards, order) { drawerOrder(order, ws.repo.cards) }
+    SideEffect { order = ordered.map { it.name } }
+    // Once expanded, only the list owns vertical drag and fling. In particular its
+    // unconsumed velocity at the top must not pull the sheet back to half height.
+    ModalBottomSheet(
+        onDismissRequest = close, sheetState = sheet, containerColor = collieColors.bg,
+        sheetGesturesEnabled = sheet.currentValue != SheetValue.Expanded,
+    ) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).padding(horizontal = 18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("话题", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
                 TextButton(onClick = { choose(null) }) { Text("全部话题") }
                 TextButton(onClick = { choose("") }) { Text("其他提问") }
+                TextButton(onClick = close) { Text("关闭") }
             }
-            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+            OutlinedTextField(query, {
+                query = it
+                list.requestScrollToItem(0)
+            }, Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text("搜索话题或输入新话题") })
-            val cards = ws.repo.cards.filter { it.name.contains(query.trim(), true) }
+            val cards = remember(ordered, query) { ordered.filter { it.name.contains(query.trim(), true) } }
             if (query.isNotBlank() && cards.none { it.name == query.trim() }) {
                 TextButton(onClick = { choose(query.trim()) }) { Text("带新话题发送 · " + query.trim()) }
             }
             val (history, active) = cards.partition {
                 it.state == "done" && it.pending.isEmpty() && it.unread == 0
             }
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
+            LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("topic-list"), state = list) {
                 val visible = if (query.isNotBlank()) cards else active
                 fun androidx.compose.foundation.lazy.LazyListScope.topicRows(rows: List<TopicCard>) {
                     items(rows, key = { "topic:" + it.name }) { card ->

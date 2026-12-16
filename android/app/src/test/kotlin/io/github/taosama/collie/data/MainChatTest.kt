@@ -148,11 +148,4 @@ class MainChatTest {
         assertEquals(listOf("node2", "node1"), projectSessions(agents).map { it.machine })
     }
 
-    @Test fun railBounds() {
-        assertEquals(-1, railIndex(5f, 0, 3))
-        assertEquals(-1, railIndex(5f, 100, 0))
-        assertEquals(0, railIndex(-50f, 100, 7))
-        assertEquals(3, railIndex(50f, 100, 7))
-        assertEquals(6, railIndex(120f, 100, 7))
-    }
 }

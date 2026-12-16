@@ -45,6 +45,8 @@ internal data class ChatLine(
     val pane: String = "",
     val answer: Boolean = false,
     val automaticChoice: String? = null,
+    val tone: String = "",
+    val reminder: Boolean = false,
 ) {
     val number get() = id.drop(1).toLongOrNull() ?: 0L
     val canQuote get() = !decision && role != "event" && !removed
@@ -69,6 +71,8 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
             row.optJSONObject("re").string("worker").ifBlank { row.string("ref") },
             attachedFiles(row), row.strings("options"), row.optBoolean("check"), row.string("pane_id"),
             answer = row.optBoolean("answer"),
+            tone = row.string("tone"),
+            reminder = row.optJSONObject("inbox_reminder") != null,
             automaticChoice = row.optJSONObject("auto_pick")?.takeIf {
                 it.string("state") == "fired" && it.optJSONObject("correction") == null
             }?.string("choice")?.takeIf { it.isNotBlank() },

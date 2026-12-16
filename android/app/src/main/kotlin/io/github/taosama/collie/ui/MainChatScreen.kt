@@ -28,6 +28,7 @@ internal fun MainChatScreen(
     showTasks: () -> Unit,
 ) {
     val c = collieColors
+    val showProcess = rememberProcessSetting().value
     val repo = workspace.repo
     val topic = workspace.topic
     val owner = LocalLifecycleOwner.current
@@ -51,23 +52,21 @@ internal fun MainChatScreen(
         }
         HorizontalDivider(color = c.line)
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            TopicRail(repo.cards, { workspace.topic = it }, { menu = true }) {
-                key(topic, repo.revision) { ChatTimeline(workspace, navigate) }
-            }
+            key(topic, repo.revision, showProcess) { ChatTimeline(workspace, navigate, showProcess) }
         }
         MainChatComposer(workspace, data, showTasks)
     }
 }
 
 @Composable
-private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
+private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, showProcess: Boolean) {
     val repo = workspace.repo
     val topic = workspace.topic
     val scope = rememberCoroutineScope()
     val list = remember { LazyListState() }
-    val messages = remember(repo.lines, repo.history, topic, workspace.jump) {
-        val echoes = repo.history.values.mapNotNull { it.replyId }.toSet()
-        repo.lines.filter { (topic == null || it.topic == topic) && (it.id !in echoes || it.id == workspace.jump) }
+    val history = if (showProcess) repo.history else emptyMap()
+    val messages = remember(repo.lines, history, topic, showProcess) {
+        conversationRows(repo.lines, topic, showProcess, history)
     }
     val latest by rememberUpdatedState(messages)
     var initialized by remember { mutableStateOf(false) }
@@ -118,10 +117,14 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
             pageError = true
         } finally { loading = false }
         withFrameNanos { }
-        if (start != null && latest.any { it.id == start }) {
-            locate(ReadingPlace(start, if (target == null) saved?.offset ?: 0 else 0))
+        val anchor = readingAnchor(start, latest, target != null)
+        if (anchor != null) {
+            locate(ReadingPlace(anchor, if (target == null && anchor == start) saved?.offset ?: 0 else 0))
         } else {
-            if (target != null) unavailable = target
+            if (target != null) {
+                if (repo.lines.any { it.id == target }) workspace.open(NativePage(Section.MESSAGE, target))
+                else unavailable = target
+            }
             if (!initialized) bottom()
         }
         if (seen == 0L) seen = if (follow) latest.lastOrNull()?.number ?: 0 else repo.readThrough
@@ -194,7 +197,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit) {
                 val card = repo.cards.firstOrNull { it.name == line.topic }
                 val start = messages.getOrNull(index - 1)?.topic != line.topic
                 TopicMessage(workspace, line, card, start, highlight == line.id, navigate,
-                    end = messages.getOrNull(index + 1)?.topic != line.topic)
+                    end = messages.getOrNull(index + 1)?.topic != line.topic, showProcess = showProcess)
             }
         }
         unavailable?.let { id ->

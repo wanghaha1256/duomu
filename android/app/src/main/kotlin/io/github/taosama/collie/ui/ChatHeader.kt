@@ -122,8 +122,5 @@ internal fun ChatHeader(ws: ChatWorkspace, onOpen: () -> Unit) {
         IconButton(onClick = { ws.open(NativePage(Section.SEARCH)) }) {
             Icon(painterResource(R.drawable.ic_chat_search), "搜索", tint = c.fg)
         }
-        IconButton(onClick = { ws.open(NativePage(Section.MORE)) }) {
-            Icon(painterResource(R.drawable.ic_chat_more), "更多", tint = c.fg)
-        }
     }
 }

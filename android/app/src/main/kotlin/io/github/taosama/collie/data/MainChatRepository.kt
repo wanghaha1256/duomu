@@ -120,12 +120,15 @@ internal class MainChatRepository(
         reconnecting = false
     }
 
+    suspend fun refresh() {
+        snapshot(api.get(device(), "/api/super", mapOf("workers" to "summary", "startup" to "1")))
+    }
+
     suspend fun observe() {
         var wait = 1000L
         while (currentCoroutineContext().isActive) {
             try {
-                val data = api.get(device(), "/api/super", mapOf("workers" to "summary", "startup" to "1"))
-                snapshot(data)
+                refresh()
                 api.chatEvents(device()).collect { event ->
                     if (event.type == "super") {
                         snapshot(event.data)

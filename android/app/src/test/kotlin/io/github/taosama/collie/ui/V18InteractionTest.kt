@@ -51,6 +51,7 @@ class V18InteractionTest {
             {"id":"e1","role":"collie","topic":"设计","text":"方案","options":["继续","停止"]},
             {"id":"e2","role":"user","re":{"entry":"e1"},"text":"继续","answer":true}
         ],"pending":[]}"""))
+        controller.get().getSharedPreferences("chat_display", 0).edit().putBoolean("showProcess", true).apply()
         ws.draft(null).quote = ws.repo.lines.last()
         controller.get().setContent { CompanionTheme { MainChatScreen(ws, Dashboard(), ws::navigate, {}) } }
         compose.onNodeWithText("已选 · 继续", substring = true).assertIsDisplayed().assertHasClickAction()

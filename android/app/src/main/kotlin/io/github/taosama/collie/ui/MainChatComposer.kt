@@ -54,12 +54,25 @@ internal fun MainChatComposer(workspace: ChatWorkspace, data: Dashboard, showTas
     val blocked = data.activeBlocked.size
     val count = data.pending.size + blocked + pins.size
     var tray by remember { mutableStateOf(false) }
-    if (tray) ModalBottomSheet(onDismissRequest = { tray = false }) {
-        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            if (blocked + data.pending.size > 0) item {
-                TextButton(onClick = { tray = false; showTasks() }) {
-                    Text("待确认 ${data.pending.size} · 待回复 $blocked  ›")
+    if (tray) ModalBottomSheet(
+        onDismissRequest = { tray = false },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = c.bg,
+    ) {
+        val previews = rememberPreviews(data.pending, workspace.repo)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("待确认 · ${data.pending.size}", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = { tray = false; showTasks() }) {
+                Text(if (blocked > 0) "待办 · $blocked 待回复 ›" else "全部待办 ›")
+            }
+        }
+        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+            items(data.pending, key = { it.id }) { item ->
+                PendingPreviewRow(item.id, previews.getValue(item.id)) {
+                    tray = false
+                    workspace.open(NativePage(Section.DECISION, item.id))
                 }
+                HorizontalDivider(color = c.line)
             }
             if (pins.isNotEmpty()) item { Text("已钉住 · ${pins.size}", style = MaterialTheme.typography.titleMedium) }
             items(pins) { Text(it, Modifier.padding(vertical = 10.dp)) }

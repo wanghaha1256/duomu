@@ -66,7 +66,7 @@ import io.github.taosama.collie.sync.SyncStatus
 import io.github.taosama.collie.update.AppUpdateController
 import kotlin.math.abs
 
-private const val DIAGNOSTICS_SECTION_INDEX = 5
+private const val DIAGNOSTICS_SECTION_INDEX = 6
 
 @Composable
 internal fun CompanionSettings(
@@ -104,6 +104,7 @@ internal fun CompanionSettings(
             contentPadding = PaddingValues(horizontal = PagePadding, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            item("conversation") { ProcessSettingRow() }
             item("notifications") {
                 NotificationSection(
                     permissions = permissions,

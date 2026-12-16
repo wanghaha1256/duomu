@@ -88,7 +88,7 @@ class OptReplyUiRenderTest {
                                 now = now,
                                 onRoute = {},
                                 onAcknowledge = {},
-                                onChoose = {},
+                                onChoose = {}, initiallyExpanded = true,
                             )
                             CompanionDivider()
                             DecisionRow(
@@ -102,7 +102,7 @@ class OptReplyUiRenderTest {
                                 now = now,
                                 onRoute = {},
                                 onAcknowledge = {},
-                                onChoose = {},
+                                onChoose = {}, initiallyExpanded = true,
                             )
                             CompanionDivider()
                             DecisionRow(
@@ -117,7 +117,7 @@ class OptReplyUiRenderTest {
                                 now = now,
                                 onRoute = {},
                                 onAcknowledge = {},
-                                onChoose = {},
+                                onChoose = {}, initiallyExpanded = true,
                             )
                             CompanionDivider()
                             DecisionRow(
@@ -131,7 +131,7 @@ class OptReplyUiRenderTest {
                                 now = now,
                                 onRoute = {},
                                 onAcknowledge = {},
-                                onChoose = {},
+                                onChoose = {}, initiallyExpanded = true,
                             )
                         }
                     }
@@ -160,7 +160,7 @@ class OptReplyUiRenderTest {
                         now = now,
                         onRoute = {},
                         onAcknowledge = {},
-                        onChoose = {},
+                        onChoose = {}, initiallyExpanded = true,
                     )
                 }
             }
@@ -193,7 +193,7 @@ class OptReplyUiRenderTest {
                 onMeasured = { collectTextBounds(it, bounds) }) {
                 Column(Modifier.fillMaxWidth().height(780.dp).background(collieColors.bg)) {
                     Box(Modifier.weight(1f)) { MainChatScreen(ws, Dashboard(), {}, {}) }
-                    CompanionTabs(1) {}
+                    CompanionTabs(0) {}
                 }
             }
             val title = requireNotNull(bounds["全部话题 ▾"])

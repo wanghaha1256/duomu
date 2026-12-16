@@ -30,7 +30,7 @@ import org.json.JSONObject
 @Composable
 internal fun TopicMessage(
     ws: ChatWorkspace, line: ChatLine, card: TopicCard?, start: Boolean,
-    highlighted: Boolean, navigate: (String) -> Unit, end: Boolean = true,
+    highlighted: Boolean, navigate: (String) -> Unit, end: Boolean = true, showProcess: Boolean = true,
 ) {
     val draft = ws.draft(ws.topic)
     val tint = card?.let { topicTint(it.color, isSystemInDarkTheme()) }
@@ -67,10 +67,14 @@ internal fun TopicMessage(
                     HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
                 }
             }
-            MessageRow(ws, line, highlighted, !draft.sending,
+            MessageRow(ws, line, highlighted, !draft.sending, showReceipt = showProcess,
                 quote = { draft.quote = line },
                 detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
                     else ws.open(NativePage(Section.MESSAGE, line.id)) })
+            if (!showProcess) {
+                AttachmentLinks(ws, line, includeLinks = false)
+                return@Column
+            }
             if (line.decision && line.id !in ws.repo.pending) {
                 val record = ws.repo.history[line.id]
                 if (record != null) {

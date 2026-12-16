@@ -26,8 +26,8 @@ internal fun CompanionTabs(selected: Int, onClick: (Int) -> Unit) {
     Column(Modifier.background(colors.bg).navigationBarsPadding()) {
         HorizontalDivider(color = colors.line)
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp)) {
-            val icons = listOf(R.drawable.ic_home_inbox, R.drawable.ic_collie_mark, R.drawable.ic_settings_gear, R.drawable.ic_home_computer)
-            listOf("待办", "主会话", "设置", "更多").forEachIndexed { index, title ->
+            val icons = listOf(R.drawable.ic_collie_mark, R.drawable.ic_home_inbox, R.drawable.ic_settings_gear, R.drawable.ic_home_computer)
+            listOf("主会话", "待办", "设置", "更多").forEachIndexed { index, title ->
                 val active = selected == index
                 val color = if (active) colors.fg else colors.fg3
                 Column(

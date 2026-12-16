@@ -124,19 +124,19 @@ class MainActivity : ComponentActivity() {
             }
             runtime.nativeDestination.compareAndSet(target, null)
         }
-        BackHandler(enabled = !settingsOpen && workspace?.chatOpen == true) { workspace?.chatOpen = false }
+        BackHandler(enabled = !settingsOpen && workspace?.chatOpen == false) { workspace?.chatOpen = true }
         BackHandler(enabled = settingsOpen && state.origin != null, onBack = closeSettings)
         BackHandler(enabled = workspace?.page != null) { workspace?.back() }
         val colors = collieColors
         Scaffold(
             bottomBar = {
                 if (workspace != null && state.origin != null && !WindowInsets.isImeVisible) {
-                    CompanionTabs(if (workspace.page != null) 3 else if (settingsOpen) 2 else if (workspace.chatOpen) 1 else 0) { index ->
+                    CompanionTabs(if (workspace.page != null) 3 else if (settingsOpen) 2 else if (workspace.chatOpen) 0 else 1) { index ->
                         workspace.navigation.clear()
                         diagnosticsOpen = false
                         settingsOpen = index == 2
                         if (index == 3) workspace.open(NativePage(Section.MORE))
-                        else if (!settingsOpen) workspace.chatOpen = index == 1
+                        else if (!settingsOpen) workspace.chatOpen = index == 0
                     }
                 }
             },

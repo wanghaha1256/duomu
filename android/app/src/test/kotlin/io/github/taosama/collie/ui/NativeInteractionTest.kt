@@ -2,8 +2,6 @@ package io.github.taosama.collie.ui
 
 import android.app.Application
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -49,11 +47,15 @@ class NativeInteractionTest {
                 )
             }
         }
+        compose.onNodeWithTag("options:e1").performScrollTo().performClick()
         compose.onNodeWithText("自己写").performScrollTo().performClick()
         compose.onNode(hasSetTextAction()).performTextInput("先看草稿")
         compose.onNodeWithText("保留草稿").performScrollTo().performClick()
         compose.onNodeWithText("待回复").performClick()
         compose.onNodeWithText("暂无待回复会话").assertIsDisplayed()
+        compose.onNodeWithText("待确认").performClick()
+        compose.onNodeWithTag("pending:e1").assertIsDisplayed()
+        compose.onNodeWithTag("options:e1").assertDoesNotExist()
         compose.onNodeWithText("待确认").performClick()
         compose.onNodeWithText("自己写").performScrollTo().performClick()
         compose.onNodeWithText("先看草稿").assertExists()
@@ -225,26 +227,6 @@ class NativeInteractionTest {
         }
     }
 
-    @Test fun railHoldsCandidatesUntilReleaseAndCancelsWithoutSelecting() {
-        fun card(name: String) = TopicCard(name, 1, "doing", 1, 0, emptyList(), "", "")
-        val initial = (1..8).map { card("话题$it") }
-        val cards = androidx.compose.runtime.mutableStateOf(initial)
-        val picked = mutableListOf<String>()
-        controller.get().setContent {
-            CompanionTheme { TopicRail(cards.value, { picked.add(it) }, { error("drag must not open menu") }) }
-        }
-        val rail = compose.onNodeWithTag("topic-rail")
-        rail.performTouchInput { down(topCenter); moveTo(center); cancel() }
-        compose.runOnIdle { assertTrue(picked.isEmpty()) }
-        rail.performTouchInput { down(topCenter); moveTo(center) }
-        compose.runOnIdle {
-            assertTrue(picked.isEmpty())
-            cards.value = initial.reversed()
-        }
-        rail.performTouchInput { moveTo(bottomCenter); up() }
-        compose.runOnIdle { assertEquals(listOf("话题8"), picked) }
-    }
-
     @Test fun inboxSearchHidesSecondaryActionsAndKeepsUnreadCount() {
         val ws = ChatWorkspace("test", MainChatRepository(HubApi()) { null })
         val dashboard = Dashboard(inbox = listOf(InboxItem("a", name = "讨论组", unread = 3)))
@@ -296,7 +278,8 @@ class NativeInteractionTest {
         compose.runOnIdle { assertNull(ws.topic); assertEquals("e1", draft.quote?.id) }
         compose.onNodeWithText("未发出").assertExists()
         compose.onNodeWithText("移除").assertExists()
-        compose.onNodeWithTag("topic-rail").assertWidthIsEqualTo(44.dp)
+        compose.onNodeWithTag("topic-rail").assertDoesNotExist()
+        compose.onNodeWithContentDescription("更多").assertDoesNotExist()
         compose.runOnIdle { ws.close() }
     }
 
@@ -334,24 +317,4 @@ class NativeInteractionTest {
         assertTrue("Long choice must have its own row: $first, $last", last.top > first.bottom)
     }
 
-    @Test fun transparentRailAllowsHorizontalScrollingAndButtonTaps() {
-        val picked = mutableListOf<String>()
-        val cards = (1..8).map { TopicCard("话题$it", it, "doing", 1, 0, emptyList(), "", "") }
-        val scroll = androidx.compose.foundation.ScrollState(0)
-        var tapped = false
-        controller.get().setContent {
-            CompanionTheme {
-                TopicRail(cards, { picked.add(it) }, { error("Should not open topic drawer") }) {
-                    Box(Modifier.fillMaxSize().horizontalScroll(scroll)) {
-                        Box(Modifier.width(1000.dp).fillMaxHeight().clickable { tapped = true })
-                    }
-                }
-            }
-        }
-        val rail = compose.onNodeWithTag("topic-rail")
-        rail.performTouchInput { click(center) }
-        compose.runOnIdle { assertTrue(tapped) }
-        rail.performTouchInput { swipe(center, center.copy(x = center.x - 180.dp.toPx())) }
-        compose.runOnIdle { assertTrue(scroll.value > 0); assertTrue(picked.isEmpty()) }
-    }
 }
