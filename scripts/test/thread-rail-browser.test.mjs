@@ -38,8 +38,8 @@ test("conversation rails work on desktop, mobile, dark mode, and both session vi
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile });
     const errors = [];
     context.addInitScript((value) => {
-      localStorage.setItem("collie.theme", JSON.stringify(value));
-      localStorage.setItem("collie.lang", JSON.stringify("zh"));
+      localStorage.setItem("duomu.theme", JSON.stringify(value));
+      localStorage.setItem("duomu.lang", JSON.stringify("zh"));
     }, theme);
     const page = await context.newPage();
     page.on("pageerror", (err) => errors.push(err.message));
@@ -85,7 +85,7 @@ test("conversation rails work on desktop, mobile, dark mode, and both session vi
     await shot(page, "desktop-search-1440.png");
     await page.keyboard.press("Escape"); await hidden(page, "#collie-rail-tip");
     await page.locator("#task-btn").click(); await page.locator("[data-task-control=\"pin\"]").click();
-    await visible(page, "#v-collie[data-task-docked] #task-panel");
+    await visible(page, "#v-duomu[data-task-docked] #task-panel");
     const gap = await page.evaluate(() => {
       const rail = document.querySelector("#collie-rail").getBoundingClientRect(), panel = document.querySelector("#task-panel").getBoundingClientRect();
       return panel.left - rail.right;

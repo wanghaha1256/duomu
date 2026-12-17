@@ -1,9 +1,9 @@
-// Reading Collie's task files (memory/tasks/<slug>.md) for the task panel.
-// Collie writes them loosely: "# slug" or "# slug · title (t123)", a 目标
+// Reading Duomu's task files (memory/tasks/<slug>.md) for the task panel.
+// Duomu writes them loosely: "# slug" or "# slug · title (t123)", a 目标
 // line, a 下一步 line and timestamped "- HH:MM …" entries, newest last.
 // Only what a file says plainly is read out of it; the rest stays unsaid.
 (() => {
-  const tx = (k, zh, v) => globalThis.CollieI18n ? globalThis.CollieI18n.t(k, v, zh)
+  const tx = (k, zh, v) => globalThis.DuomuI18n ? globalThis.DuomuI18n.t(k, v, zh)
     : v ? zh.replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh;
   // A trigger or event id in brackets, or bare: (t2609), （#t4109 实际已送达）.
   const REF_RE = /[（(][^（）()]*#?\bt\d+\b[^（）()]*[）)]|#t\d+\b/g;
@@ -63,8 +63,8 @@
   const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const compareLex = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const fallbackMs = (value) => { const ms = Date.parse(value || ""); return Number.isFinite(ms) && ms > 0 ? ms : 0; };
-  const parseExactTime = (value) => window.collieTime ? window.collieTime.parseExact(value) : (fallbackMs(value) || null);
-  const compareExactTime = (a, b) => window.collieTime ? window.collieTime.compareExact(a, b) : (fallbackMs(a) - fallbackMs(b));
+  const parseExactTime = (value) => window.duomuTime ? window.duomuTime.parseExact(value) : (fallbackMs(value) || null);
+  const compareExactTime = (a, b) => window.duomuTime ? window.duomuTime.compareExact(a, b) : (fallbackMs(a) - fallbackMs(b));
   function activeTaskDecision(followup, pendingIds, pendingAuthoritative) {
     const raw = followup?.decision || "";
     if (!raw) return "";
@@ -137,25 +137,32 @@
 
   // goals: the 目标 tab's count, always shown first.
   // topics: the 话题 tab's count between 目标 and 进行中; pass null/false to omit when disabled.
-  function tabsHTML(tab, activeCount, doneCount, goals, topics) {
+  // bookmarks: optional 5th tab (书签) after 今日完成; wraps the tab row in .inbox-filter-rail for overflow arrows & edge fade.
+  function tabsHTML(tab, activeCount, doneCount, goals, topics, bookmarks) {
     const showTopics = topics !== false && topics !== null;
-    const selectedTab = tab === "topics" && !showTopics ? "active" : tab;
+    const showBookmarks = bookmarks !== undefined && bookmarks !== false && bookmarks !== null;
+    const selectedTab = (tab === "topics" && !showTopics) || (tab === "bookmarks" && !showBookmarks) ? "active" : tab;
     const tabs = [
       ["goals", tx("task.tabGoals", "目标"), goals?.count ?? null],
       ...(showTopics ? [["topics", tx("task.tabTopics", "话题"), topics?.count ?? null]] : []),
       ["active", tx("task.tabActive", "进行中"), activeCount],
       ["done", tx("task.tabDone", "今日完成"), doneCount],
+      ...(showBookmarks ? [["bookmarks", tx("bm.tab", "书签"), bookmarks?.count ?? null]] : []),
     ];
-    return `<div class="tp-tabs"><div class="seg" role="tablist" aria-label="${tx("task.tabsAria", "任务视图")}">
+    const seg = `<div class="seg" role="tablist" aria-label="${tx("task.tabsAria", "任务视图")}">
       ${tabs.map(([key, label, count]) => {
         const selected = selectedTab === key;
         return `<button type="button" id="tp-tab-${key}" data-task-tab="${key}" role="tab" aria-controls="tp-content" aria-selected="${selected}" tabindex="${selected ? 0 : -1}"${selected ? ' class="on"' : ""}>${label}${count == null ? "" : " " + count}</button>`;
       }).join("")}
-    </div></div>`;
+    </div>`;
+    if (!showBookmarks) return `<div class="tp-tabs">${seg}</div>`;
+    const ico = (name) => window.duomuIcons?.svg(name) || "";
+    const arrow = (dir, key, fallback, iconName) => `<button type="button" class="inbox-filter-arrow" data-bm-tabs-arrow="${dir}" aria-label="${tx(key, fallback)}" aria-disabled="true">${ico(iconName)}</button>`;
+    return `<div class="tp-tabs"><div class="inbox-filter-rail bm-tab-rail">${arrow(-1, "bm.tabsBack", "向左滚动页签", "chevron-left")}${seg}${arrow(1, "bm.tabsForward", "向右滚动页签", "chevron-right")}</div></div>`;
   }
 
   function memoryAction(path, esc, title) {
-    const icon = window.collieIcons?.svg("file-text") || "";
+    const icon = window.duomuIcons?.svg("file-text") || "";
     const label = esc(tx("task.viewMemory", "查看记忆"));
     const tip = title ? ` title="${esc(title)}"` : "";
     return `<button type="button" class="tp-mem" data-task-memory="${esc(path)}"${tip}>${icon}<span>${label}</span></button>`;
@@ -173,9 +180,20 @@
   // Start/end use the same browser-local calendar as the Workbench agenda.
   // In particular the next midnight is computed on the calendar, so DST days
   // may be shorter or longer than 24 hours.
+  function localDayBounds(now = new Date()) {
+    return {
+      start: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
+      end: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1),
+    };
+  }
+  function inLocalDay(at, now = new Date()) {
+    if (!parseExactTime(at)) return false;
+    const { start, end } = localDayBounds(now);
+    return compareExactTime(at, start.toISOString()) >= 0 && compareExactTime(at, end.toISOString()) < 0;
+  }
+
   function completionSource(api, maxAge, onChange) {
     let day = "", snapshot = null, at = -Infinity, request = null;
-    const midnight = (now, offset = 0) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
     function clear() {
       request?.abort();
       request = snapshot = null;
@@ -184,13 +202,13 @@
     }
     function invalidate() { at = -Infinity; }
     async function refresh(force = false) {
-      const now = new Date(), start = midnight(now).toISOString();
-      if (day !== start) { clear(); day = start; }
+      const now = new Date(), { start, end } = localDayBounds(now), dayKey = start.toISOString();
+      if (day !== dayKey) { clear(); day = dayKey; }
       if (!force && (request || now.getTime() - at < maxAge)) return;
       if (force) request?.abort();
       const controller = request = new AbortController();
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(maxAge)]);
-      const params = new URLSearchParams({ from: start, to: midnight(now, 1).toISOString() });
+      const params = new URLSearchParams({ from: dayKey, to: end.toISOString() });
       try {
         const r = await api("/api/super/tasks/completed?" + params, { signal, hub: false });
         if (request !== controller) return;
@@ -204,8 +222,8 @@
       at = Date.now();
       onChange();
     }
-    return { clear, invalidate, refresh, snapshot: () => midnight(new Date()).toISOString() === day ? snapshot : null };
+    return { clear, invalidate, refresh, snapshot: () => localDayBounds(new Date()).start.toISOString() === day ? snapshot : null };
   }
 
-  window.collieTasks = { parse, parseCache, donePath, activeTaskDecision, boundTaskWorkers, compareActiveTasks, compareCompletedTasks, projectLabels, groupsHTML, tabsHTML, memoryAction, doneRow, completionSource };
+  window.duomuTasks = { parse, parseCache, donePath, activeTaskDecision, boundTaskWorkers, compareActiveTasks, compareCompletedTasks, projectLabels, groupsHTML, tabsHTML, memoryAction, doneRow, localDayBounds, inLocalDay, completionSource };
 })();

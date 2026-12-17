@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get renderKBRules() { return renderSections; },
@@ -123,9 +123,11 @@ collieApp.register(function* (shared) {
   async function redrawRulesMount() {
     const mount = shared.$("#kb-rules-mount");
     if (!mount) return;
+    const restore = globalThis.duomuViewState?.captureViewState(mount, { focusAttrs: ["#id", ["data-kb-layer", "data-dir"]] });
     mount.innerHTML = await renderSections();
-    globalThis.CollieI18n?.applyDOM(mount);
+    globalThis.DuomuI18n?.applyDOM(mount);
     if (isDraftDirty()) markDirty();
+    restore?.();
   }
 
   function markDirty() {
@@ -139,7 +141,7 @@ collieApp.register(function* (shared) {
     if (!mount) return;
     try {
       mount.innerHTML = await renderSections();
-      globalThis.CollieI18n?.applyDOM(mount);
+      globalThis.DuomuI18n?.applyDOM(mount);
       bindDelegated();
       if (isDraftDirty()) markDirty();
     } catch (err) {

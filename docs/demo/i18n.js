@@ -1,9 +1,10 @@
-/* Collie — Lightweight zero-dependency bilingual i18n (zh / en, auto system detection).
-   Loaded before all app modules; dictionaries register via CollieI18n.add(pairs). */
+/* Duomu — Lightweight zero-dependency bilingual i18n (zh / en, auto system detection).
+   Loaded before all app modules; dictionaries register via DuomuI18n.add(pairs). */
 (() => {
   "use strict";
 
-  const STORAGE_KEY = "collie.lang";
+  const STORAGE_KEY = "duomu.lang";
+  const LEGACY_STORAGE_KEY = "collie.lang";
   const VALID_PREFS = new Set(["auto", "zh", "en"]);
   const ZH_LOCALE_RE = /^zh(?:[-_]|$)/i;
 
@@ -45,7 +46,17 @@
 
   function readPref() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      let raw = localStorage.getItem(STORAGE_KEY);
+      if (raw == null || raw === "") {
+        const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+        if (legacy != null && legacy !== "") {
+          raw = legacy;
+          try {
+            localStorage.setItem(STORAGE_KEY, legacy);
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+          } catch {}
+        }
+      }
       if (raw == null || raw === "") return "auto";
       try {
         return normalizePref(JSON.parse(raw));
@@ -208,13 +219,13 @@
       const v = k ? tr(k) : null;
       if (v !== null) setLeadingText(el, v);
     });
-    const forceRestartBtn = doc.querySelector?.('#collie-menu [data-act="router-restart"]');
+    const forceRestartBtn = doc.querySelector?.('#duomu-menu [data-act="router-restart"]');
     if (forceRestartBtn) forceRestartBtn.textContent = t("collie.menuForceRestart");
     const demoBadge = doc.querySelector?.(".demo-badge");
     if (demoBadge) demoBadge.textContent = t("demo.badge", null, "演示 · 数据是虚构的 · 返回主页");
     syncLoginLang(doc);
     if (typeof document !== "undefined" && doc === document && typeof document.title === "string") {
-      if (typeof window !== "undefined" && window.__collieDemo) document.title = t("demo.title", null, "Duomu 演示");
+      if (typeof window !== "undefined" && window.__duomuDemo) document.title = t("demo.title", null, "Duomu 演示");
       else if (!document.title || document.title === "Duomu" || document.title === "Duomu 演示" || document.title === "Duomu Demo") {
         document.title = t("app.title", null, "Duomu");
       }
@@ -225,15 +236,15 @@
     const detail = { pref: curPref, lang: curLang };
     for (const fn of listeners) {
       try { fn(detail); } catch (err) {
-        try { console.error("CollieI18n listener failed:", err); } catch {}
+        try { console.error("DuomuI18n listener failed:", err); } catch {}
       }
     }
     try {
       if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
-        window.dispatchEvent(new CustomEvent("collie:lang", { detail }));
+        window.dispatchEvent(new CustomEvent("duomu:lang", { detail }));
       }
     } catch (err) {
-      try { console.error("CollieI18n event dispatch failed:", err); } catch {}
+      try { console.error("DuomuI18n event dispatch failed:", err); } catch {}
     }
   }
 
@@ -306,6 +317,6 @@
     },
   };
 
-  if (typeof window !== "undefined") window.CollieI18n = api;
-  if (typeof globalThis !== "undefined") globalThis.CollieI18n = api;
+  if (typeof window !== "undefined") window.DuomuI18n = api;
+  if (typeof globalThis !== "undefined") globalThis.DuomuI18n = api;
 })();

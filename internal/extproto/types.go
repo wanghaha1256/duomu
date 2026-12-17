@@ -42,6 +42,7 @@ const (
 	MSecretsSave     = "connector.secrets.save"
 	MSecretsDelete   = "connector.secrets.delete"
 	MChannelReceive  = "channel.receive"
+	MChannelReaction = "channel.reaction"
 	MDecisionRespond = "channel.decision.respond"
 	EChanged         = "connector.changed"
 	EDelivery        = "channel.delivery" // legacy notification
@@ -57,8 +58,8 @@ type InitializeParams struct {
 }
 
 type HostInfo struct {
-	Name         string   `json:"name"`    // "collie"
-	Version      string   `json:"version"` // Collie's version
+	Name         string   `json:"name"`    // "duomu"
+	Version      string   `json:"version"` // Duomu's version
 	Capabilities []string `json:"capabilities,omitempty"`
 }
 
@@ -210,11 +211,13 @@ const (
 	LoginSecret = "secret"
 )
 
-// Blob is a picture or file, base64.
+// Blob is a picture or file, base64, or a cached file path on the extension's host.
 type Blob struct {
 	Name string `json:"name,omitempty"`
 	Mime string `json:"mime"`
-	Data string `json:"data"`
+	Data string `json:"data,omitempty"`
+	Path string `json:"path,omitempty"`
+	Size int64  `json:"size,omitempty"`
 }
 
 // MessageMention locates a structured @-mention in Message.Text. Start and End
@@ -235,9 +238,10 @@ type Message struct {
 	ChatKind   string `json:"chat_kind,omitempty"` // dm | group | self | doc (a document's comments)
 	Sender     string `json:"sender,omitempty"`
 	SenderName string `json:"sender_name,omitempty"`
-	Owner      *bool  `json:"owner,omitempty"`  // sent by the signed-in person
-	Muted      *bool  `json:"muted,omitempty"`  // the chat is muted in the chat app (nil: not known)
-	Folded     *bool  `json:"folded,omitempty"` // folded away in the chat app's list (nil: not known)
+	Owner      *bool  `json:"owner,omitempty"`       // sent by the signed-in person
+	Muted      *bool  `json:"muted,omitempty"`       // the chat is muted in the chat app (nil: not known)
+	Folded     *bool  `json:"folded,omitempty"`      // folded away in the chat app's list (nil: not known)
+	TopicGroup *bool  `json:"topic_group,omitempty"` // group chat uses topic/thread mode (nil: not known)
 	// ChatTags: what the chat is besides its kind, for the 收件箱 rules
 	// (x-hide "tag:<tag>"), e.g. a group a project tool opened for one issue.
 	ChatTags []string `json:"chat_tags,omitempty"`
@@ -294,6 +298,10 @@ type MessageView struct {
 	Sig      string        `json:"sig,omitempty"`      // hub HMAC signature authorizing POST /api/inbox/action
 	Nodes    []MessageNode `json:"nodes,omitempty"`
 	Forward  *LarkForward  `json:"forward,omitempty"`
+	// Original: a recalled message's content as the extension kept it
+	// locally before the recall. It only rides on history responses; the hub
+	// stores the recalled placeholder without it.
+	Original *MessageView `json:"original,omitempty"`
 }
 
 type MessageNode struct {
@@ -385,9 +393,10 @@ type InboxRecentResult struct {
 }
 
 type InboxMediaRequest struct {
-	ChatID    string `json:"chat_id"`
-	MessageID string `json:"message_id"`
-	Key       string `json:"key"`
+	ChatID     string `json:"chat_id"`
+	MessageID  string `json:"message_id"`
+	Key        string `json:"key"`
+	PreferPath bool   `json:"prefer_path,omitempty"`
 }
 
 type InboxActionRequest struct {
@@ -593,6 +602,61 @@ type ChannelSettings struct {
 	// Ignored: 来源策略 ignores this extension's requests, so none is taken
 	// and none may be marked as being worked on.
 	Ignored bool `json:"ignored,omitempty"`
+	// WatchReactions lists emoji keys watched by active reaction-count rules
+	// and the minimum count required to forward an event to the hub. Empty or
+	// omitted disables reaction event forwarding.
+	WatchReactions map[string]int `json:"watch_reactions,omitempty"`
+	// WatchReactionScope is a conservative chat-scope union of active
+	// reaction-count rules so the extension can skip detail pulls for
+	// chats that no rule could possibly match.
+	WatchReactionScope *ReactionWatchScope `json:"watch_reaction_scope,omitempty"`
+}
+
+// ReactionWatchScope summarizes which chats active reaction-count rules care about.
+type ReactionWatchScope struct {
+	DM                 bool     `json:"dm,omitempty"`
+	AllGroups          bool     `json:"all_groups,omitempty"`
+	Chats              []string `json:"chats,omitempty"`
+	IncludeMuted       bool     `json:"include_muted,omitempty"`
+	IncludeFolded      bool     `json:"include_folded,omitempty"`
+	IncludeTopicGroups bool     `json:"include_topic_groups,omitempty"`
+}
+
+// ReactionActor identifies one person who added a reaction.
+type ReactionActor struct {
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// ReactionEvent is one message's reaction snapshot pushed by an extension.
+type ReactionEvent struct {
+	ChatID       string          `json:"chat_id"`
+	Chat         string          `json:"chat,omitempty"`
+	ChatKind     string          `json:"chat_kind,omitempty"`
+	Muted        *bool           `json:"muted,omitempty"`
+	Folded       *bool           `json:"folded,omitempty"`
+	TopicGroup   *bool           `json:"topic_group,omitempty"`
+	ChatTags     []string        `json:"chat_tags,omitempty"`
+	MessageID    string          `json:"message_id"`
+	Thread       string          `json:"thread,omitempty"`
+	RootID       string          `json:"root_id,omitempty"`
+	Sender       string          `json:"sender,omitempty"`
+	SenderName   string          `json:"sender_name,omitempty"`
+	MessageOwner bool            `json:"message_owner,omitempty"`
+	Preview      string          `json:"preview,omitempty"`
+	MessageAt    string          `json:"message_at,omitempty"`
+	At           string          `json:"at,omitempty"`
+	Key          string          `json:"key"`
+	Count        int             `json:"count"`
+	Mine         bool            `json:"mine,omitempty"`
+	ActorID      string          `json:"actor_id,omitempty"`
+	Reactors     []ReactionActor `json:"reactors,omitempty"`
+}
+
+// ChannelReaction is channel.reaction's params.
+type ChannelReaction struct {
+	Contribution string        `json:"contribution"`
+	Event        ReactionEvent `json:"event"`
 }
 
 // MChannelInterest tells the extension which chats wait for results.
@@ -647,6 +711,12 @@ type ChatRead struct {
 	Name string `json:"name,omitempty"`
 	// Tags: as chat_tags, so a chat that has been there all along gets them (nil: not known).
 	Tags []string `json:"tags,omitempty"`
+	// Muted: the chat is muted in the chat app (nil: not known).
+	Muted *bool `json:"muted,omitempty"`
+	// Folded: folded away in the chat app's list (nil: not known).
+	Folded *bool `json:"folded,omitempty"`
+	// TopicGroup: group chat uses topic/thread mode (nil: not known).
+	TopicGroup *bool `json:"topic_group,omitempty"`
 }
 
 // ReadMarked is connector.read.mark's result: the chats marked, and why the others weren't.

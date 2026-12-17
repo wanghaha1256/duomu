@@ -9,16 +9,16 @@ const context = vm.createContext({ window: {}, URL });
 for (const file of ["icons.js", "markdown.js", "rich-content.js", "highlight.js"]) {
   vm.runInContext(readFileSync(new URL(`../../web/${file}`, import.meta.url), "utf8"), context);
 }
-const { createRenderer, esc } = context.window.collieMarkdown;
+const { createRenderer, esc } = context.window.duomuMarkdown;
 const md = createRenderer({
   fileLinkAttrs: (path, escaped) => `href="#" data-path="${escaped}"${/\.png$/.test(path) ? ' class="img-link"' : ""}`,
   filePattern: /(?!)/g, imagePattern: /\.(png|jpg)$/, thumbnailURL: () => "",
-  ...context.window.collieHighlight.createHighlighter(esc),
+  ...context.window.duomuHighlight.createHighlighter(esc),
 });
 const reply = (src) => md(src, { session: true });
 
 test("bare URL spans round-trip the original composer text", () => {
-  const { replaceBareURLs, unesc } = context.window.collieMarkdown;
+  const { replaceBareURLs, unesc } = context.window.duomuMarkdown;
   for (const [src, links] of [
     ["网址（https://example.com/a(b)?x=1&y=2）。\n下一行 🐈", ["https://example.com/a(b)?x=1&y=2"]],
     ["<span>https://example.com/\"<img src=x> &amp; &#39;</span>", ["https://example.com/"]],
@@ -225,7 +225,7 @@ test("renders relative file links only in file previews", () => {
   const render = createRenderer({
     fileLinkAttrs: (_raw, escaped) => `href="#" data-path="${escaped}"`,
     imagePattern: /\.png$/,
-    ...context.window.collieHighlight.createHighlighter(esc),
+    ...context.window.duomuHighlight.createHighlighter(esc),
   });
   const src = '[sibling](other.md) [dot](./x.md) [parent](../a%20b.md#section) '
     + '[absolute](/tmp/report.md) [site](https://example.com) [anchor](#section) [mail](mailto:hello@example.com)';
@@ -310,7 +310,7 @@ test("an HTML image in a Markdown link uses its alt text as the link label", () 
 });
 
 test("renders validated inbox links in the current app tab", () => {
-  const { inboxLink } = context.window.collieMarkdown;
+  const { inboxLink } = context.window.duomuMarkdown;
   const href = "#/inbox/github/owner%2Frepo%23412?draft=e12";
   assert.equal(inboxLink(href).id, "owner/repo#412");
   assert.equal(inboxLink(href).draft, "e12");
@@ -325,7 +325,7 @@ test("renders validated inbox links in the current app tab", () => {
 });
 
 test("app inbox routes accept other extensions without expanding Markdown or reminder links", () => {
-  const { inboxLink } = context.window.collieMarkdown;
+  const { inboxLink } = context.window.duomuMarkdown;
   const href = "#/inbox/example-addon/team%2Fnotes";
   assert.equal(inboxLink(href, { extension: true }).id, "team/notes");
   assert.equal(inboxLink(href, { extension: true }).channel, "example-addon");
@@ -339,7 +339,7 @@ test("Today reaches the exact extension conversation when its ID contains reserv
   const start = source.indexOf("  function workbenchInboxAttention(");
   const end = source.indexOf("  function workbenchAgenda(", start);
   assert.ok(start >= 0 && end > start);
-  const { inboxLink } = context.window.collieMarkdown;
+  const { inboxLink } = context.window.duomuMarkdown;
   const chat = "team/project(a)!";
   const conv = { id: "example-addon:" + chat, chat, ext: "example-addon", kind: "dm", name: "记录" };
   const ctx = vm.createContext({
@@ -354,7 +354,7 @@ test("Today reaches the exact extension conversation when its ID contains reserv
 });
 
 test("Feishu topic links carry the root message in their own segment", () => {
-  const { inboxLink } = context.window.collieMarkdown;
+  const { inboxLink } = context.window.duomuMarkdown;
   const href = "#/inbox/larkx/oc_1/om_root?draft=e12";
   assert.equal(inboxLink(href).topic, "om_root");
   assert.equal(inboxLink(href).draft, "e12");
@@ -394,16 +394,16 @@ test("markdown render cache invalidates when the dictionary generation changes",
   }
   let dictVer = 0;
   let blockLabel = "出图";
-  c.CollieI18n = {
+  c.DuomuI18n = {
     getLang: () => "en",
     dictVersion: () => dictVer,
     // Only the block-export label varies with the (lazy) dictionary generation.
     t: (key, _vars, fallback) => (key === "shareCard.blockExport" ? blockLabel : (fallback ?? key)),
   };
-  const localMd = c.window.collieMarkdown.createRenderer({
+  const localMd = c.window.duomuMarkdown.createRenderer({
     fileLinkAttrs: (p, e) => `href="#" data-path="${e}"`,
     filePattern: /(?!)/g, imagePattern: /\.(png|jpg)$/, thumbnailURL: () => "",
-    ...c.window.collieHighlight.createHighlighter(c.window.collieMarkdown.esc),
+    ...c.window.duomuHighlight.createHighlighter(c.window.duomuMarkdown.esc),
   });
   const src = "```go\npackage main\n```";
   const before = localMd(src, { copyCode: true, shareBlocks: true });
@@ -418,4 +418,36 @@ test("markdown render cache invalidates when the dictionary generation changes",
 
   // Unchanged generation reuses the cached HTML.
   assert.equal(localMd(src, { copyCode: true, shareBlocks: true }), after);
+});
+
+test("bare URLs in messages keep their scheme so http and https stay distinguishable", () => {
+  for (const [src, href, label] of [
+    ["表格 https://example.larkoffice.com/sheets/abc?sheet=1 见", "https://example.larkoffice.com/sheets/abc?sheet=1", "https://example.larkoffice.com/sheets/abc?sheet=1"],
+    ["旧站 http://example.com/docs/ 别用", "http://example.com/docs/", "http://example.com/docs"],
+  ]) {
+    const html = md(src);
+    const link = html.match(/<a class="url" href="([^"]+)"[^>]*title="([^"]+)"[^>]*>([^<]+)<\/a>/);
+    assert.ok(link, html);
+    assert.equal(link[1], href);
+    assert.equal(link[2], href);
+    assert.equal(link[3], label);
+  }
+  const { replaceBareLinks } = context.window.duomuMarkdown;
+  const verbatim = replaceBareLinks(esc("旧站 http://example.com/docs/ 别用"), (html) => html, true);
+  assert.match(verbatim, />http:\/\/example\.com\/docs\/<\/a>/);
+});
+
+test("inline dollar math rejects currency pairs while keeping genuine formulas", () => {
+  const currency = reply([
+    "- Opus 5.5：约 $452，表里写的约 400$，高 13%",
+    "- Sol：约 $226，表里写的约 240$，低 6%",
+  ].join("\n"));
+  assert.doesNotMatch(currency, /md-math/);
+  assert.match(currency, /约 \$452，表里写的约 400\$，高 13%/);
+  assert.match(currency, /约 \$226，表里写的约 240\$，低 6%/);
+
+  const mixed = reply("约 $452，表里写的约 400$，公式 $x^2$ 与 $\\alpha + \\beta$ 和 $2^n + 1$\n\n$$a^2 + b^2 = c^2$$");
+  assert.match(mixed, /约 \$452，表里写的约 400\$/);
+  assert.equal((mixed.match(/<span class="md-math(?:\s|")/g) || []).length, 3);
+  assert.match(mixed, /<div class="md-math-block\b/);
 });

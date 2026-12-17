@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get withFiles() { return withFiles; },
@@ -43,7 +43,7 @@ collieApp.register(function* (shared) {
   async function withFiles(fileBox, files, text, owner, preserve = false) {
     if (!files.length) return text;
     await fileBox.ready(files, owner);
-    if (files.some((f) => f.err)) throw new Error(globalThis.CollieI18n?.t("pane.filesFailed") ?? "有文件没传上去，点 ↻ 重传或移除后再发");
+    if (files.some((f) => f.err)) throw new Error(globalThis.DuomuI18n?.t("pane.filesFailed") ?? "有文件没传上去，点 ↻ 重传或移除后再发");
     return attachText(text, files.map((f) => f.path), preserve);
   }
   // Bare image paths also get thumbnails. Markdown links keep their own
@@ -63,7 +63,7 @@ collieApp.register(function* (shared) {
       // Keep generated anchors out of file and image matching. Escaped text cannot contain HTML comments.
       const links = [];
       const escaped = (0, shared.replaceBareLinks)((0, shared.esc)(value), (html) => `<!--${links.push(html) - 1}-->`, true);
-    const files = escaped.replace(shared.FILE_RE, (_, pre, p) => `${pre}<a ${(0, shared.fileLinkAttrs)((0, shared.unesc)(p), p, globalThis.CollieI18n?.t("pane.openFileTitle") ?? "打开这个文件")}>${p}</a>`);
+    const files = escaped.replace(shared.FILE_RE, (_, pre, p) => `${pre}<a ${(0, shared.fileLinkAttrs)((0, shared.unesc)(p), p, globalThis.DuomuI18n?.t("pane.openFileTitle") ?? "打开这个文件")}>${p}</a>`);
       return (0, shared.withImages)(files).replace(/<!--(\d+)-->/g, (_, i) => links[i]);
     };
     return mentionRefs !== null && typeof shared.mentionRenderText === "function" ? (0, shared.mentionRenderText)(text, plain, mentionRefs) : plain(text);
@@ -95,7 +95,7 @@ collieApp.register(function* (shared) {
       + (rest.length ? `<span class="att">${rest.map((p) => `<a ${(0, shared.fileLinkAttrs)(p, (0, shared.esc)(p), (0, shared.esc)(p))}>📎 ${(0, shared.esc)(name(p))}</a>`).join("")}</span>` : "");
   }
 
-  const draftStorage = collieShareStorage;
+  const draftStorage = duomuShareStorage;
   // Only the submit's restore wait is bounded; logout cleanup and draft writes keep their own lifetime.
   const DRAFT_RESTORE_WAIT = 5000;
   const openDraftSession = () => draftStorage.epoch().catch((err) => { console.warn("opening local drafts:", err); return null; });
@@ -110,7 +110,7 @@ collieApp.register(function* (shared) {
   async function migrateDraftText() {
     const session = await draftSession;
     if (session == null) return;
-    const prefix = "collie.draft.";
+    const prefix = "duomu.draft.";
     for (const name of Object.keys(localStorage)) {
       if (!name.startsWith(prefix)) continue;
       const oldKey = name.slice(prefix.length), key = draftStorage.draftKey(...JSON.parse(oldKey));
@@ -185,7 +185,7 @@ collieApp.register(function* (shared) {
 
   const draftFilesDiffer = (before, after) => before.length !== after.length ||
     after.some((f, i) => f.id !== before[i]?.id || f.stamp !== before[i]?.stamp);
-  const sameDraftReply = (a, b) => a?.entry === b?.entry && a?.who === b?.who && a?.text === b?.text;
+  const sameDraftReply = (a, b) => a?.entry === b?.entry && a?.who === b?.who && a?.label === b?.label && a?.text === b?.text;
 
   function bindComposer(form, input, send, machine, onEmpty, slashOf, scope = () => "", onSelect) {
     const drafts = new Map();
@@ -327,14 +327,14 @@ collieApp.register(function* (shared) {
     });
     const quoteBox = shared.fileQuotes.bindDraft(form, input, activeDraft, {
       narrowMQ: shared.narrowMQ,
-      name: () => (0, shared.describeFeedback)((0, shared.feedbackContext)(form))?.name || (globalThis.CollieI18n?.t("pane.currentSession") ?? "当前会话"),
+      name: () => (0, shared.describeFeedback)((0, shared.feedbackContext)(form))?.name || (globalThis.DuomuI18n?.t("pane.currentSession") ?? "当前会话"),
       changed: () => {
         (0, shared.drawFeedback)();
         if (form.id === "super-composer") shared.syncComposerTopic?.(activeDraft());
       },
       save: saveAny, toast:shared.toast, open: (q) => (0, shared.openFile)(q.path, false, { machine: q.machine, origin: (0, shared.feedbackContext)(form) }),
     });
-    const pasteBox = globalThis.colliePasteCards?.bindDraft(form, input, selectDraft, {
+    const pasteBox = globalThis.duomuPasteCards?.bindDraft(form, input, selectDraft, {
       save,
       grow: shared.grow,
       newID: () => draftStorage.newID(),
@@ -379,7 +379,7 @@ collieApp.register(function* (shared) {
       await draft.writing;
       const session = await draftSession;
       if (draft.revoked || draftsSignedOut || draft.machine !== node ||
-          (session != null && session !== await draftStorage.epoch())) throw new Error(globalThis.CollieI18n?.t("pane.shareChanged") ?? "分享会话已变更");
+          (session != null && session !== await draftStorage.epoch())) throw new Error(globalThis.DuomuI18n?.t("pane.shareChanged") ?? "分享会话已变更");
       const before = draft.text, submits = draft.submits;
       const suffix = text ? (before ? "\n\n" : "") + text : "";
       const setText = (value) => { draft.text = value; draw(draft); };
@@ -389,7 +389,7 @@ collieApp.register(function* (shared) {
       const undo = async () => {
         if (draft.revoked || draft.submits !== submits) return false;
         const value = draft === active ? input.value : draft.text;
-        const at = suffix ? collieShare.undoPosition(value, before.length, suffix) : -1;
+        const at = suffix ? duomuShare.undoPosition(value, before.length, suffix) : -1;
         const removed = draft.files.filter((f) => ids.has(f.id));
         if (at < 0 && !removed.length) return false;
         if (at >= 0) setText(value.slice(0, at) + value.slice(at + suffix.length));
@@ -410,20 +410,17 @@ collieApp.register(function* (shared) {
           shownText: message,
           ready: message,
           hasFiles: false,
-          machine: undefined,
           finish() {},
         };
       }
       for (const f of files) inflightFiles.add(f);
       const shown = withLocalFiles(message, files, false);
       const ready = withFiles(fileBox, files, message, owner, false);
-      const attachMachine = files[0]?.machine || owner?.machine || "local";
       let done = false;
       return {
         shownText: shown.text,
         ready,
         hasFiles: true,
-        machine: attachMachine,
         finish(keepFiles = false) {
           if (done) return;
           done = true;
@@ -474,7 +471,7 @@ collieApp.register(function* (shared) {
     const queue = (owner, text, files, restore, quotes = [], pastes = []) => {
       for (const f of files) inflightFiles.add(f);
       const hasPastes = pastes.length > 0;
-      const bodyText = globalThis.colliePasteCards ? globalThis.colliePasteCards.format(pastes, text) : text;
+      const bodyText = globalThis.duomuPasteCards ? globalThis.duomuPasteCards.format(pastes, text) : text;
       const message = shared.fileQuotes.format(quotes, bodyText, { preserveExtra: hasPastes });
       const ready = owner.last.then(() => withFiles(fileBox, files, message, owner, hasPastes));
       const shown = withLocalFiles(message, files, hasPastes);
@@ -531,7 +528,7 @@ collieApp.register(function* (shared) {
         if (text !== input.value || draftFilesDiffer(before.files, owner.files) ||
             !sameDraftReply(before.reply, owner.reply) || draftStorage.draftQuotesDiffer(before.quotes, owner.quotes) ||
             draftStorage.draftPastesDiffer(before.pastes || [], owner.pastes || [])) {
-          (0, shared.toast)(globalThis.CollieI18n?.t("pane.draftUpdated") ?? "草稿已更新，请确认后再发");
+          (0, shared.toast)(globalThis.DuomuI18n?.t("pane.draftUpdated") ?? "草稿已更新，请确认后再发");
           return;
         }
       }
@@ -557,7 +554,7 @@ collieApp.register(function* (shared) {
 
   bindComposer((0, shared.$)("#composer"), (0, shared.$)("#input"), async (draft, ready, owner) => {
     const id = shared.current;
-    if (!id) throw new Error(globalThis.CollieI18n?.t("pane.noSession") ?? "没有选中会话");
+    if (!id) throw new Error(globalThis.DuomuI18n?.t("pane.noSession") ?? "没有选中会话");
     // What the page shows now, not when the attachments finish uploading.
     const expect = (0, shared.paneExpect)(id);
     const re = owner?.reply;
@@ -571,7 +568,7 @@ collieApp.register(function* (shared) {
         } catch (err) {
           const changed = (0, shared.paneChangedError)(err, id, "draft");
           if (changed) throw changed;
-          throw new Error(err.message.includes("blocked") ? (globalThis.CollieI18n?.t("pane.agentBlocked") ?? "agent 正在等你确认，先处理上面的确认卡片") : err.message);
+          throw new Error(err.message.includes("blocked") ? (globalThis.DuomuI18n?.t("pane.agentBlocked") ?? "agent 正在等你确认，先处理上面的确认卡片") : err.message);
         }
       });
     } catch (err) {

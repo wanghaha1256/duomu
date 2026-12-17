@@ -21,7 +21,7 @@ import peer
 import actions
 import doc_comments
 
-AI_FOOTER = "AI 代发（Collie）"
+AI_FOOTER = "AI 代发（Duomu）"
 DOWNLOAD_DIR = "downloads"
 log = logging.getLogger("larkx")
 REPLY_MODES = ("quote", "comment", "create_topic", "publish")
@@ -177,7 +177,7 @@ def _safe_download_name(name, mid, key, mime):
     return "media-%s-%s%s" % (safe_mid, safe_key, _mime_ext(mime))
 
 def _atomic_write_0600(path, content):
-    fd, tmp = tempfile.mkstemp(prefix=".collie-tmp-", dir=os.path.dirname(path))
+    fd, tmp = tempfile.mkstemp(prefix=".duomu-tmp-", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)

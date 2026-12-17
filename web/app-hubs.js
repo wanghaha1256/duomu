@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get hubsLoaded() { return hubsLoaded; }, set hubsLoaded(value) { hubsLoaded = value; },
@@ -59,11 +59,11 @@ collieApp.register(function* (shared) {
       });
     } catch (err) {
       if (err?.name === "AbortError") throw err;
-      globalThis.collieFeedbackDiagnostics?.recordAPI(path, method, 0, now() - started);
+      globalThis.duomuFeedbackDiagnostics?.recordAPI(path, method, 0, now() - started);
       throw err;
     }
-    if (!res.ok) globalThis.collieFeedbackDiagnostics?.recordAPI(path, method, res.status, now() - started);
-    if (!r.hub) (0, shared.noteBuild)(res.headers.get("X-Collie-Web"));
+    if (!res.ok) globalThis.duomuFeedbackDiagnostics?.recordAPI(path, method, res.status, now() - started);
+    if (!r.hub) (0, shared.noteBuild)(res.headers.get("X-Duomu-Web") || res.headers.get("X-Collie-Web"));
     let data = {};
     let badJSON = false;
     if (res.ok && opts.progress && res.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
@@ -75,18 +75,19 @@ collieApp.register(function* (shared) {
       const currentAuthVersion = typeof shared.signOutVersion === "number" ? shared.signOutVersion : 0;
       // Only the session that started this request may trigger the login transition.
       if (!r.hub && authVersion === currentAuthVersion) (0, shared.showLogin)();
-      throw Object.assign(new Error(r.hub ? (globalThis.CollieI18n?.t("hub.unrecognized", { name: r.hub.name }) ?? `${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`) : "unauthorized"), { status: res.status });
+      throw Object.assign(new Error(r.hub ? (globalThis.DuomuI18n?.t("hub.unrecognized", { name: r.hub.name }) ?? `${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`) : "unauthorized"), { status: res.status });
     }
     if (!res.ok) {
       const missingRoute = !res.headers.get("Content-Type")?.startsWith("application/json") &&
         (res.status === 404 || res.status === 405);
-      throw Object.assign(new Error(data.error || (missingRoute && opts.missingRouteMessage) || res.statusText),
+      // HTTP/2 has no status text: a gateway's bare 502 still says what failed.
+      throw Object.assign(new Error(data.error || (missingRoute && opts.missingRouteMessage) || res.statusText || `HTTP ${res.status}`),
         { status: res.status, code: data.code || data.error_code, data });
     }
     if (badJSON) throw Object.assign(new Error("invalid JSON response"), { status: res.status });
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
-  async function readProgressFrames(body, progress, incomplete = globalThis.CollieI18n?.t("hub.incompleteHistory") ?? "会话记录没有读完，请重试") {
+  async function readProgressFrames(body, progress, incomplete = globalThis.DuomuI18n?.t("hub.incompleteHistory") ?? "会话记录没有读完，请重试") {
     const reader = body.pipeThrough(new TextDecoderStream()).getReader();
     let pending = "";
     try {

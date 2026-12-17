@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get eventsSegHTML() { return activityLogsSegHTML; },
@@ -19,6 +19,7 @@ collieApp.register(function* (shared) {
   const activityLogT = (key, zh, vars) => (0, shared.tx)(key, zh, vars);
   const activityLogEsc = (value) => (0, shared.esc)(value);
   const activityLogKinds = ["res_warn", "res_crit", "res_ok", "worker_rss", "node_offline", "node_reconnect",
+    "small_model_fail", "small_model_ok",
     "quiet_ask", "auto_approve", "auto_trust", "auto_skip", "silent_ack", "task_done", "worker_gc",
     "worker_resume", "worker_compact", "auto_archive"];
 
@@ -150,11 +151,11 @@ collieApp.register(function* (shared) {
       seen.add(id);
       rows.push({ id, name: id, online: false });
     }
-    const choices = window.collieMachines.choices(rows, {
+    const choices = window.duomuMachines.choices(rows, {
       keep: activityLogState.machine,
       isUp: (machine) => !!(machine.local || machine.online || loggedMachines.has(machine.id)),
     });
-    return `<option value="">${activityLogEsc(activityLogT("log.allMachines", "全部电脑"))}</option>` + window.collieMachines.options(choices, { cur: activityLogState.machine });
+    return `<option value="">${activityLogEsc(activityLogT("log.allMachines", "全部电脑"))}</option>` + window.duomuMachines.options(choices, { cur: activityLogState.machine });
   }
 
   function activityLogKindLabel(kind) {
@@ -231,18 +232,26 @@ collieApp.register(function* (shared) {
       activityLogState.cat, activityLogState.machine, activityLogState.q, activityLogState.days,
       activityLogState.items, activityLogState.counts, activityLogState.machines, activityLogState.next,
       [...activityLogState.open].sort(), activityLogState.loaded, activityLogState.loading, activityLogState.error,
-      shared.state.machines, shared.sup.workers, globalThis.CollieI18n?.getLang?.() || "zh", new Date().toDateString(),
+      shared.state.machines, shared.sup.workers, globalThis.DuomuI18n?.getLang?.() || "zh", new Date().toDateString(),
     ]);
     if (body._sig === signature) {
       if (restore) (0, shared.restoreSimpleScroll)(body, restore);
       return;
     }
-    const active = document.activeElement;
-    const keepSearch = active?.matches?.("[data-log-search]");
-    const selection = keepSearch ? [active.selectionStart, active.selectionEnd] : null;
-    const keepLog = active?.closest?.("[data-log-id]")?.dataset.logId;
+    const restoreView = globalThis.duomuViewState?.captureViewState(body, {
+      focusAttrs: [
+        "data-log-search", "data-events-sub", "data-log-cat", "data-log-machine", "data-log-more", "data-log-reset",
+        (el) => {
+          const id = el.closest?.("[data-log-id]")?.dataset.logId;
+          if (!id) return "";
+          const href = el.matches?.("a[href]") ? el.getAttribute("href") : "";
+          return href ? `[data-log-id="${CSS.escape(id)}"] a[href="${CSS.escape(href)}"]` : `[data-log-toggle="${CSS.escape(id)}"]`;
+        },
+      ],
+      preserveSelection: true,
+    });
     const cats = [["all", "scroll-text", "全部"], ["alert", "triangle-alert", "机器报警"], ["saved", "shield-check", "节省时间"], ["auto", "cpu", "其他自动记录"]];
-    body.innerHTML = activityLogsSegHTML() + `<p class="panel-intro">${activityLogEsc(activityLogT("log.intro", "机器报警、Collie 帮你省下的确认与打扰，以及不需要 Collie 处理的自动记录，都安静留在这里，不打断主会话。点击任意一行可展开原始依据。"))}</p>
+    body.innerHTML = activityLogsSegHTML() + `<p class="panel-intro">${activityLogEsc(activityLogT("log.intro", "机器报警、Duomu 帮你省下的确认与打扰，以及不需要 Duomu 处理的自动记录，都安静留在这里，不打断主会话。点击任意一行可展开原始依据。"))}</p>
       <div class="log-bar"><div class="log-chips" role="group" aria-label="${activityLogEsc(activityLogT("log.categories", "记录分类"))}">${cats.map(([id, icon, label]) => `<button type="button" class="log-chip${activityLogState.cat === id ? " on" : ""}" data-log-cat="${id}" aria-pressed="${activityLogState.cat === id}">${shared.ico(icon)}<span>${activityLogEsc(activityLogT("log.cat." + id, label))}</span>${activityLogState.counts[id] > 0 ? `<span class="chip-n">${activityLogState.counts[id]}</span>` : ""}</button>`).join("")}</div>
         <div class="log-controls"><div class="log-machine-wrap"><select class="log-machine" aria-label="${activityLogEsc(activityLogT("log.machineFilter", "按电脑筛选"))}" data-log-machine>${activityLogMachineOptions()}</select></div>
           <div class="log-search-wrap">${shared.ico("search")}<input type="search" value="${activityLogEsc(activityLogState.q)}" placeholder="${activityLogEsc(activityLogT("log.searchPh", "搜索电脑、会话或内容…"))}" aria-label="${activityLogEsc(activityLogT("log.searchAria", "搜索日志记录"))}" data-log-search>
@@ -251,11 +260,7 @@ collieApp.register(function* (shared) {
       <div class="card${activityLogState.loading && activityLogState.loaded ? " log-refreshing" : ""}">${activityLogListHTML()}</div>`;
     body._sig = signature;
     if (restore) (0, shared.restoreSimpleScroll)(body, restore);
-    if (keepSearch) {
-      const input = body.querySelector("[data-log-search]");
-      input?.focus({ preventScroll: true });
-      if (selection) input?.setSelectionRange(...selection);
-    } else if (keepLog) body.querySelector(`[data-log-toggle="${CSS.escape(keepLog)}"]`)?.focus({ preventScroll: true });
+    restoreView?.();
   }
 
   const activityLogBody = (0, shared.$)("#auto-body");

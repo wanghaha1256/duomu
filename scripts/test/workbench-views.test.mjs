@@ -49,7 +49,7 @@ test("a palette action only executes after confirmation and announces the result
   vm.runInNewContext(readFileSync(new URL("../../web/workbench-views.js", import.meta.url), "utf8"), viewCtx);
 
   const renders = [], operations = [];
-  const views = viewCtx.window.collieWorkbenchViews.mount({
+  const views = viewCtx.window.duomuWorkbenchViews.mount({
     esc: (x) => String(x ?? ""),
     api(path, opt) {
       assert.match(path, /^\/api\/wb\/example%3Apanel\//);
@@ -133,7 +133,7 @@ test("extension view consumes one prefetch and only reuses fresh, non-sensitive 
   };
   vm.runInNewContext(readFileSync(new URL("../../web/workbench-views.js", import.meta.url), "utf8"), viewCtx);
   const main = { innerHTML: "", contains: () => false };
-  const views = viewCtx.window.collieWorkbenchViews.mount({
+  const views = viewCtx.window.duomuWorkbenchViews.mount({
     esc: (x) => String(x ?? ""),
     async api() {
       requestCount++;
@@ -181,7 +181,7 @@ test("extension trend refreshes reuse the default two-digit number formatter", a
     } },
   };
   vm.runInNewContext(readFileSync(new URL("../../web/workbench-views.js", import.meta.url), "utf8"), viewCtx);
-  const views = viewCtx.window.collieWorkbenchViews.mount({
+  const views = viewCtx.window.duomuWorkbenchViews.mount({
     esc: (value) => String(value ?? ""),
     async api() { return { state: "ready", view: { sections: [{ rows: [{ trend: values }] }] } }; },
   });
@@ -200,9 +200,12 @@ test("an anonymous embed probe is diagnostic and cannot permanently hide a signe
   const listeners = {}, frameListeners = {};
   const details = {}, show = { hidden: true, hasAttribute: () => false };
   const loading = {};
+  const exit = { hidden: true, focus() {} };
+  const classes = new Set();
+  let pressed = "false", overlay, menuOpen = true;
   const fallback = { hidden: true, contains: () => false, querySelector: (selector) => selector === "p" ? details : show };
   const frame = {
-    parentElement: { clientWidth: 800, clientHeight: 600 },
+    parentElement: { clientWidth: 800, clientHeight: 600 }, style: {},
     hasAttribute: (name) => name === "src" && !!frame.src,
     addEventListener: (type, listener) => { frameListeners[type] = listener; },
     focus() {},
@@ -210,7 +213,8 @@ test("an anonymous embed probe is diagnostic and cannot permanently hide a signe
   const page = {
     isConnected: true,
     dataset: {},
-    querySelector: (selector) => ({ iframe: frame, ".wb-frame-loading": loading, ".wb-frame-fallback": fallback })[selector] || {},
+    classList: { contains: (name) => classes.has(name), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) },
+    querySelector: (selector) => ({ iframe: frame, ".wb-frame-loading": loading, ".wb-frame-fallback": fallback, ".wb-frame-exit": exit })[selector] || {},
     addEventListener: (type, listener) => { listeners[type] = listener; },
   };
   let timeout, probes = 0;
@@ -222,7 +226,7 @@ test("an anonymous embed probe is diagnostic and cannot permanently hide a signe
     clearTimeout() { timeout = undefined; },
   };
   vm.runInNewContext(readFileSync(new URL("../../web/workbench-views.js", import.meta.url), "utf8"), viewCtx);
-  const views = viewCtx.window.collieWorkbenchViews.mount({
+  const views = viewCtx.window.duomuWorkbenchViews.mount({
     async api(path) {
       probes++;
       assert.equal(path, "/api/wb/probe");
@@ -230,7 +234,19 @@ test("an anonymous embed probe is diagnostic and cannot permanently hide a signe
     },
   });
   const url = "https://example.test/signed-in";
-  const mounted = views.mountFrame({ querySelector: () => page }, { url });
+  const mounted = views.mountFrame({ querySelector: () => page }, { url }, null, {
+    fitButton: () => ({ setAttribute: (_, value) => { pressed = value; } }),
+    menuButton: () => ({
+      focus() {},
+      getAttribute: () => String(menuOpen),
+      click: () => { menuOpen = false; },
+    }),
+    trackOverlay(key, show, hide) {
+      assert.equal(menuOpen, false);
+      overlay = { key, show, hide };
+    },
+    untrackOverlay() { overlay = null; },
+  });
   const click = (button) => listeners.click({ target: { closest: () => button } });
   try {
     assert.equal(page.dataset.state, "loading");
@@ -245,7 +261,21 @@ test("an anonymous embed probe is diagnostic and cannot permanently hide a signe
     assert.equal(loading.hidden, true);
     assert.equal(page.dataset.state, "ready");
 
-    click({ hasAttribute: (attr) => attr === "data-wb-frame-help" });
+    mounted.fit();
+    assert.equal(pressed, "true");
+    assert.equal(frame.style.width, "960px");
+    mounted.fullscreen();
+    assert.equal(exit.hidden, false);
+    assert.equal(overlay.key, page);
+    overlay.hide();
+    assert.equal(exit.hidden, true);
+    overlay.show();
+    assert.equal(exit.hidden, false);
+    mounted.fullscreen();
+    assert.equal(exit.hidden, true);
+    assert.equal(overlay, null);
+
+    mounted.help();
     await new Promise(setImmediate);
     assert.match(details.textContent, /匿名检测.*X-Frame-Options/);
     assert.equal(probes, 1);

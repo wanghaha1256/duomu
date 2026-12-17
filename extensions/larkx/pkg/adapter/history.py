@@ -1,7 +1,10 @@
 """Read a small inbox window and its attachments through the signed-in client."""
 import base64
 import collections
+import hashlib
 import logging
+import os
+import tempfile
 import threading
 import time
 import uuid
@@ -20,6 +23,9 @@ RECENT_TTL = 30
 OLDER_PREVIEW_TTL = 65
 RECENT_CHATS = 16
 MEDIA_MOST = 20 << 20
+MEDIA_CACHE_MOST = 100 << 20
+MEDIA_CACHE_TTL = 24 * 3600
+MEDIA_CACHE_DIR = "media-cache"
 CHANNEL_CHAT = 1
 RECALLED_TEXT = "撤回了一条消息"
 
@@ -85,6 +91,26 @@ def _recalled_view():
     return dict(kind="recalled", nodes=[message_view.node("text", RECALLED_TEXT)])
 
 
+def original_view(view, text):
+    """What a message shows, as the recall cache keeps it: plain text has no view of its own."""
+    return view or dict(kind="post", nodes=[message_view.node("text", text)])
+
+
+def remember(adapter, mid, view, text):
+    if (cache := adapter.recall_cache) is not None and adapter.me and (view or text):
+        cache.put(adapter.me, mid, original_view(view, text))
+
+
+def recalled_view(adapter, mid):
+    """The recalled placeholder, carrying the cached original when the switch is on.
+    The original only rides in this response; the hub keeps the placeholder."""
+    view = _recalled_view()
+    if (adapter.show_recalled and (cache := adapter.recall_cache) is not None and adapter.me
+            and (original := cache.get(adapter.me, mid))):
+        view["original"] = original
+    return view
+
+
 class History:
     message_at = staticmethod(message_at)
     read_boundary = staticmethod(read_boundary)
@@ -113,7 +139,8 @@ class History:
                 # Replies from the push stream may be absent from the chat's positions.
                 for index, (_, entry) in enumerate(replies):
                     if entry["id"] == recalled_id:
-                        replies[index] = (None, dict(entry, text=RECALLED_TEXT, preview=RECALLED_TEXT, view=_recalled_view()))
+                        replies[index] = (None, dict(entry, text=RECALLED_TEXT, preview=RECALLED_TEXT,
+                                                     view=recalled_view(self.adapter, recalled_id)))
             self.cache.pop(chat, None)
             self.active.pop(chat, None)
             if recalled_id:
@@ -375,6 +402,7 @@ class History:
         messages = []
         authors = []
         cal_pairs = []
+        seen = []  # kept for 显示已撤回的消息 once authors and events are filled in
         forwards = {}
         links = {}
         for raw in raws:
@@ -383,15 +411,17 @@ class History:
                 continue
             sender = str(msg["from_id"] or "")
             recalled = raw.get("status") == adapter.U.L.entities.Message.DELETED
+            is_system = msg["msg_type"] == message_view.SYSTEM
             if recalled:
                 text = preview = RECALLED_TEXT
-                view = _recalled_view()
+                view = recalled_view(adapter, str(msg["msg_id"]))
             else:
                 view, preview = adapter.describe_message(msg, forwards)
                 text = preview
                 if msg["msg_type"] in (message_view.TEXT, message_view.POST):
                     text = adapter._written(sender, msg["content_data"] or {})[0]
-            is_system = msg["msg_type"] == message_view.SYSTEM
+                if not is_system:
+                    seen.append((str(msg["msg_id"]), view, text))
             entry = dict(id=str(msg["msg_id"]), chat_id=chat, sender=sender, text=text, preview=preview,
                          sender_name="",
                          owner=not is_system and bool(adapter.me) and sender == adapter.me,
@@ -439,17 +469,23 @@ class History:
             calendars.result()
         if topics is not None:
             topics.result()
+        for mid, view, text in seen:
+            remember(adapter, mid, view, text)
         return messages
 
     def media(self, chat, mid, key, max_bytes=MEDIA_MOST):
         if not chat.isdigit() or not mid.isdigit() or not message_view.media_key(key):
             raise ValueError("无效的飞书附件")
         adapter = self.adapter
-        auth, media = adapter.client.auth, adapter.U.media
+        auth, media = require_client(adapter).auth, adapter.U.media
         url = media.message_resource_url(mid, key, chat, host=auth.region.file_host)
 
         try:
             buf, mime = media.download(auth, url, max_bytes=max_bytes)
+        except ValueError as exc:
+            if "过大" in str(exc):
+                raise Error("media_too_large", "飞书附件超过当前大小上限") from exc
+            raise
         except HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status in (401, 403):
@@ -458,3 +494,77 @@ class History:
                 raise Error("media_unavailable", "飞书资源已失效或已被移除") from exc
             raise
         return {"mime": (mime or "application/octet-stream").split(";")[0], "data": base64.b64encode(buf).decode()}
+
+    def media_to_file(self, chat, mid, key, data_dir, max_bytes=MEDIA_CACHE_MOST):
+        """Stream a Feishu resource directly to the extension's private media cache."""
+        if not chat.isdigit() or not mid.isdigit() or not message_view.media_key(key):
+            raise ValueError("无效的飞书附件")
+        base_dir = os.path.abspath(data_dir or ".")
+        cache_dir = os.path.abspath(os.path.join(base_dir, MEDIA_CACHE_DIR))
+        if os.path.commonpath((base_dir, cache_dir)) != base_dir:
+            raise ValueError("缓存目录越界")
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        digest = hashlib.sha256(f"{chat}\n{mid}\n{key}".encode()).hexdigest()
+        target = os.path.join(cache_dir, digest)
+        now = time.time()
+        try:
+            st = os.stat(target)
+            if st.st_size > 0 and st.st_size <= max_bytes and now - st.st_mtime < MEDIA_CACHE_TTL:
+                return {"mime": "application/octet-stream", "path": target, "size": st.st_size}
+        except OSError:
+            pass
+
+        adapter = self.adapter
+        auth, media = require_client(adapter).auth, adapter.U.media
+        url = media.message_resource_url(mid, key, chat, host=auth.region.file_host)
+        fd, tmp = tempfile.mkstemp(prefix=".media-", dir=cache_dir)
+        os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+            _, mime, size = media.download(auth, url, out_path=tmp, max_bytes=max_bytes)
+            if not size or size > max_bytes:
+                raise ValueError("飞书附件内容无效")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except ValueError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            if "过大" in str(exc):
+                raise Error("media_too_large", "飞书附件超过 100 MB 大小上限") from exc
+            raise
+        except HTTPError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (401, 403):
+                raise Error("media_forbidden", "当前飞书账号没有此资源的访问权限") from exc
+            if status in (404, 410):
+                raise Error("media_unavailable", "飞书资源已失效或已被移除") from exc
+            raise
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+        self._prune_media_cache(cache_dir, now)
+        return {"mime": (mime or "application/octet-stream").split(";")[0], "path": target, "size": int(size)}
+
+    @staticmethod
+    def _prune_media_cache(cache_dir, now):
+        try:
+            for entry in os.scandir(cache_dir):
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if now - entry.stat().st_mtime > MEDIA_CACHE_TTL:
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+        except OSError:
+            pass

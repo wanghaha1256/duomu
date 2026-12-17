@@ -1,4 +1,4 @@
-/* Collie's service worker: keeps the app shell so an installed app opens
+/* Duomu's service worker: keeps the app shell so an installed app opens
    without waiting on the network. The hub stamps BUILD and SHELL when it
    serves this file (serviceWorker in server.go), so every release is a new
    script: the browser installs it with a fresh copy of the shell and drops the
@@ -9,7 +9,8 @@
 importScripts("/share-storage.js");
 const BUILD = "__BUILD__";
 const SHELL = ["__SHELL__"];
-const PREFIX = "collie-shell-";
+const PREFIX = "duomu-shell-";
+const LEGACY_PREFIX = "collie-shell-";
 const CACHE = PREFIX + BUILD;
 const MANIFEST = "/manifest.webmanifest";
 const VERSIONED_ICONS = ["/icon.svg", "/icon-dark.svg", "/icon-512.png"];
@@ -25,7 +26,7 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(caches.keys()
-    .then((ks) => Promise.all(ks.filter((k) => k.startsWith(PREFIX) && k !== CACHE).map((k) => caches.delete(k))))
+    .then((ks) => Promise.all(ks.filter((k) => (k.startsWith(PREFIX) || k.startsWith(LEGACY_PREFIX) || k === "collie-img") && k !== CACHE).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
@@ -57,7 +58,7 @@ self.addEventListener("fetch", (e) => {
 });
 
 async function receiveShare(req) {
-  const { shareItems, prune, putShare, epoch, LIFETIME } = collieShareStorage;
+  const { shareItems, prune, putShare, epoch, LIFETIME } = duomuShareStorage;
   try {
     const site = req.headers.get("Sec-Fetch-Site");
     // Fetch Metadata can be added after the worker has received the request.

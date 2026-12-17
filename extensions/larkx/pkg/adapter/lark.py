@@ -21,8 +21,8 @@ import peer
 import request_context
 import richtext
 from lark_conversations import (
-    CHAT_P2P, CHAT_TOPICS, CHATTER_USER, MSG_FILE, MSG_IMAGE, MSG_SYSTEM, MSG_TEXT, READ_BATCH, RECENT_MOST,
-    WORKING_REACTION, FeishuConversations, NotSent, Unsure, is_request, picture_url, unread_of,
+    CHAT_P2P, CHAT_STATE_TTL, CHAT_TOPICS, CHATTER_USER, MSG_FILE, MSG_IMAGE, MSG_SYSTEM, MSG_TEXT, READ_BATCH,
+    RECENT_MOST, WORKING_REACTION, FeishuConversations, NotSent, Unsure, is_request, picture_url, unread_of,
 )
 from lark_ws import PushStream
 from link_preview_fetch import LinkPreviews
@@ -92,7 +92,7 @@ def load_upstream(root, data_dir, region):
 
 
 def chat_tags(info):
-    """What a group is besides a group, for Collie's 收件箱 rules: meego-story, meego-issue."""
+    """What a group is besides a group, for Duomu's 收件箱 rules: meego-story, meego-issue."""
     link = MEEGO_LINK.fullmatch((info.get("description") or "").strip())
     name = info.get("name") or ""
     return ["meego-" + kind for kind, tag in MEEGO_NAME.items() if link and link.group(1) == kind or tag in name]
@@ -125,16 +125,25 @@ def dump(auth):
 
 
 class _Names:
-    """Looked-up names, kept an hour."""
+    """Looked-up names and chat state, kept in memory with per-prefix TTL."""
 
     def __init__(self):
         self._m = {}
         self._mu = threading.Lock()
 
-    def get(self, key, look):
+    @staticmethod
+    def _ttl_for(key, ttl):
+        if ttl is not None:
+            return ttl
+        if key.startswith(("chatinfo:", "feedcard:")):
+            return CHAT_STATE_TTL
+        return NAME_TTL
+
+    def get(self, key, look, ttl=None):
+        ttl = self._ttl_for(key, ttl)
         with self._mu:
             hit = self._m.get(key)
-        if hit and time.time() - hit[1] < NAME_TTL:
+        if hit and time.time() - hit[1] < ttl:
             return hit[0]
         try:
             name = look() or ""
@@ -151,14 +160,18 @@ class _Names:
                 old = time.time() - NAME_TTL
                 self._m = {k: v for k, v in self._m.items() if v[1] > old}
 
-    def peek(self, key):
+    def peek(self, key, ttl=None):
         """What is kept for key, still fresh; None when nothing is."""
+        ttl = self._ttl_for(key, ttl)
         with self._mu:
             hit = self._m.get(key)
-        return hit[0] if hit and time.time() - hit[1] < NAME_TTL else None
+        return hit[0] if hit and time.time() - hit[1] < ttl else None
 
 
 class Feishu(FeishuConversations, FeishuSending):
+    recall_cache = None  # recall_cache.RecallCache: what messages showed before a recall
+    show_recalled = False  # 「显示已撤回的消息」: recalled messages carry their cached original
+
     def __init__(self, U, region, on_save):
         self.U = U
         self.region = region
@@ -175,9 +188,18 @@ class Feishu(FeishuConversations, FeishuSending):
         self._set_client(None)
         self._pushes = PushStream(U, self._mu, lambda: self.client, self._deliver, self._deliver_doc_comments,
                                   self.signed_out, on_calendar_change=lambda: self.history.invalidate_calendars(),
-                                  on_read_change=lambda pairs: self.history.changed_receipts(pairs))
+                                  on_read_change=lambda pairs: self.history.changed_receipts(pairs),
+                                  on_reactions=self._on_reactions)
         self._react_pool = ThreadPoolExecutor(max_workers=2)  # reactions never wait behind a push
-        self.trigger = ""  # Collie's trigger word (channel.settings): your own request is marked at once
+        self._reaction_event_pool = ThreadPoolExecutor(max_workers=2)
+        self._reaction_slots = threading.BoundedSemaphore(64)
+        self._reaction_seen = collections.OrderedDict()  # (mid, key) -> push signature (count, actor_id, sorted_push_ids)
+        self._reaction_emitted = collections.OrderedDict()  # (mid, key) -> emitted snapshot (count, sorted_ids, mine)
+        self._reaction_seen_cfg = None
+        self.on_reaction = None
+        self.watch_reactions = {}  # emoji key -> min count threshold from channel.settings
+        self.watch_reaction_scope = None  # optional conservative chat-scope pre-filter from channel.settings
+        self.trigger = ""  # Duomu's trigger word (channel.settings): your own request is marked at once
         self.working_reaction = ""  # empty keeps WORKING_REACTION
         self.other_trigger_enabled = False
         self.other_trigger = ""
@@ -187,6 +209,7 @@ class Feishu(FeishuConversations, FeishuSending):
         self.group_topics = True  # 群话题各开对话: each group topic is a conversation of its own
         self.marked = collections.OrderedDict()  # message ids already marked as being worked on
         self.msg_chat = collections.OrderedDict()  # message id -> its chat, for the unread @ list
+        self.msg_meta = collections.OrderedDict()  # message id -> lightweight metadata for reaction pushes
         self._primary_cal = None  # cached primary calendar id
 
     # Signing in.
@@ -266,6 +289,323 @@ class Feishu(FeishuConversations, FeishuSending):
     def listen(self, on_message, on_link, stop):
         self._pushes.listen(on_message, on_link, stop)
 
+    def _remember_meta(self, mid, meta):
+        if not mid or not meta or not meta.get("chat_id"):
+            return
+        with self._mu:
+            self.msg_chat[mid] = meta["chat_id"]
+            self.msg_chat.move_to_end(mid)
+            while len(self.msg_chat) > RECENT_MOST:
+                self.msg_chat.popitem(last=False)
+            self.msg_meta[mid] = meta
+            self.msg_meta.move_to_end(mid)
+            while len(self.msg_meta) > RECENT_MOST:
+                self.msg_meta.popitem(last=False)
+
+    def _reaction_cfg_sig(self, watched, scope):
+        w_sig = tuple(sorted(watched.items()))
+        if not scope:
+            return (w_sig, None)
+        s_sig = (
+            bool(scope.get("dm")),
+            bool(scope.get("all_groups")),
+            tuple(sorted(str(c) for c in (scope.get("chats") or []))),
+            bool(scope.get("include_muted")),
+            bool(scope.get("include_folded")),
+            bool(scope.get("include_topic_groups")),
+        )
+        return (w_sig, s_sig)
+
+    def _sync_reaction_seen_locked(self, watched, scope):
+        sig = self._reaction_cfg_sig(watched, scope)
+        if sig != self._reaction_seen_cfg:
+            self._reaction_seen.clear()
+            self._reaction_emitted.clear()
+            self._reaction_seen_cfg = sig
+
+    def _chat_in_reaction_scope(self, chat, p2p, info, scope):
+        if not scope:
+            return True
+        info = info or {}
+        if not scope.get("include_muted") and "isRemind" in info and not info["isRemind"]:
+            return False
+        chats = scope.get("chats") or []
+        if p2p is True:
+            if scope.get("dm"):
+                return True
+            return bool(chats) and (chat in chats or ("larkx:" + chat) in chats)
+        if p2p is False:
+            if scope.get("all_groups"):
+                if not scope.get("include_topic_groups") and info and ("chatMode" in info or "type" in info):
+                    if self.U.decoders.is_thread_chat(info):
+                        return False
+                if not scope.get("include_folded"):
+                    if self.names.peek("feedcard:" + chat, ttl=CHAT_STATE_TTL) == "folded":
+                        return False
+                return True
+            if not chats:
+                return False
+            if chat in chats or ("larkx:" + chat) in chats:
+                return True
+            name = (info.get("name") or "").strip().lower()
+            if not name:
+                return True
+            return name in {str(c).strip().lower() for c in chats}
+        return True
+
+    def _on_reactions(self, data):
+        if not isinstance(data, dict):
+            return
+        watched = dict(self.watch_reactions) if self.watch_reactions else {}
+        scope = dict(self.watch_reaction_scope) if isinstance(self.watch_reaction_scope, dict) else None
+        on_reaction = self.on_reaction
+        if not watched or on_reaction is None:
+            return
+        with self._mu:
+            me = self.me
+            self._sync_reaction_seen_locked(watched, scope)
+        extra_map = data.get("reactionExtraInfos") or {}
+        for entry in data.get("messageReactions") or []:
+            mid = lark_inbox.raw_id(entry.get("messageId"))
+            if not mid:
+                continue
+            extra = extra_map.get(mid) or {}
+            if extra.get("isCancelled"):
+                cancelled_type = extra.get("type") or ""
+                with self._mu:
+                    if cancelled_type:
+                        self._reaction_seen.pop((mid, cancelled_type), None)
+                    else:
+                        for k in [key for key in self._reaction_seen if key[0] == mid]:
+                            self._reaction_seen.pop(k, None)
+                continue
+            actor_id = lark_inbox.raw_id(extra.get("reactionChatterId"))
+            if actor_id and me and actor_id == me:
+                continue
+            if scope:
+                with self._mu:
+                    cached_meta = self.msg_meta.get(mid)
+                    known_chat = cached_meta["chat_id"] if cached_meta else self.msg_chat.get(mid)
+                if known_chat:
+                    cached_info = self.names.peek("chatinfo:" + known_chat, ttl=CHAT_STATE_TTL)
+                    p2p = cached_meta.get("p2p") if cached_meta else (
+                        cached_info.get("type") == CHAT_P2P if isinstance(cached_info, dict) and "type" in cached_info else None
+                    )
+                    if cached_info is not None and not self._chat_in_reaction_scope(known_chat, p2p, cached_info, scope):
+                        continue
+            changed_type = extra.get("type") or ""
+            candidates = []
+            with self._mu:
+                for item in entry.get("reactions") or []:
+                    key = item.get("type") or ""
+                    if not key or key not in watched:
+                        continue
+                    if changed_type and key != changed_type:
+                        continue
+                    count = lark_inbox._count(item.get("count"))
+                    if count < watched[key]:
+                        continue
+                    ids_seen = list(dict.fromkeys(
+                        str(uid) for users in (item.get("userIds"), item.get("chatterIds"))
+                        for uid in users or [] if uid
+                    ))
+                    push_sig = (count, actor_id, tuple(sorted(ids_seen)))
+                    if (actor_id or ids_seen) and self._reaction_seen.get((mid, key)) == push_sig:
+                        continue
+                    candidates.append((key, count, ids_seen, push_sig))
+            if not candidates:
+                continue
+            if not self._reaction_slots.acquire(blocking=False):
+                log.warning("reaction push queue full, dropping %s", mid)
+                continue
+            try:
+                self._reaction_event_pool.submit(self._run_emit_reactions, mid, candidates, actor_id, on_reaction)
+            except Exception:
+                self._reaction_slots.release()
+                raise
+
+    def _run_emit_reactions(self, mid, candidates, actor_id, on_reaction):
+        try:
+            self._emit_reactions(mid, candidates, actor_id, on_reaction)
+        finally:
+            self._reaction_slots.release()
+
+    def _message_meta(self, client, mid):
+        with self._mu:
+            cached = self.msg_meta.get(mid)
+            me = self.me
+        if cached is not None:
+            return cached
+        reply = client.api("messages.PullMessagesByIdsRequest", {"messageIds": [mid]}) or {}
+        raw = (reply.get("messages") or {}).get(mid)
+        M = self.U.L.entities.Message
+        if not raw or str(raw.get("id") or "") != mid or raw.get("status") == M.DELETED or raw.get("type") in (None, M.SYSTEM):
+            return None
+        decoded = message_view.decode(self.U, raw)
+        chat = str(decoded.get("chat_id") or "")
+        if not chat:
+            return None
+        sender = str(decoded.get("from_id") or "")
+        p2p = decoded.get("chat_type") == CHAT_P2P
+        info = self.chat_info(chat)
+        topic_mode = not p2p and self.U.decoders.is_thread_chat(info)
+        root = message_view.topic_root(M, mid, lark_inbox.raw_id(decoded.get("root_id")),
+                                       decoded.get("thread_message_type"), topic_mode=topic_mode)
+        _, preview = self.describe_message(decoded)
+        if not preview and decoded.get("msg_type") in (richtext.MSG_POST, MSG_TEXT):
+            preview, _, _ = self._written_details(sender, decoded.get("content_data") or {})
+        meta = {
+            "chat_id": chat,
+            "p2p": p2p,
+            "sender": sender,
+            "sender_name": self.user_name(sender, chat) if sender else "",
+            "owner": bool(me) and sender == me,
+            "preview": (preview or "")[:500],
+            "root_id": root,
+            "thread": (root or mid) if (self.group_topics and not p2p) else "",
+            "at": history.message_at(decoded) or "",
+        }
+        self._remember_meta(mid, meta)
+        return meta
+
+    def _pull_reactions_detail(self, client, mid, me):
+        try:
+            response = client.api("reactions.PullReactionsRequest", {
+                "messageIds": [mid], "fetchUsers": True, "fetchChatters": True,
+            }) or {}
+        except Exception as e:
+            log.warning("pull reactions %s: %s", mid, e)
+            return None
+        if response.get("status"):
+            return None
+        own = {}
+        for item in response.get("selfReactionStatus") or []:
+            if not item.get("userId") or str(item["userId"]) == me:
+                identity = (str(item.get("messageId") or ""), item.get("reactionType") or "")
+                stamp = lark_inbox._count(item.get("nanoUpdateTime"))
+                if identity not in own or stamp >= own[identity][0]:
+                    own[identity] = (stamp, not item.get("isCancelled", False))
+        for entry in response.get("messageReactions") or []:
+            if lark_inbox.raw_id(entry.get("messageId")) != mid:
+                continue
+            out = {}
+            for item in entry.get("reactions") or []:
+                key, count = item.get("type") or "", lark_inbox._count(item.get("count"))
+                if not key or not count:
+                    continue
+                ids_seen = list(dict.fromkeys(
+                    str(uid) for users in (item.get("userIds"), item.get("chatterIds"))
+                    for uid in users or [] if uid
+                ))
+                status = own.get((mid, key))
+                mine = status[1] if status else bool(me) and me in ids_seen
+                if status and not mine:
+                    ids_seen = [uid for uid in ids_seen if uid != me]
+                out[key] = (count, ids_seen, mine)
+            return out
+        return None
+
+    def _emit_reactions(self, mid, candidates, actor_id, on_reaction):
+        try:
+            watched = dict(self.watch_reactions) if self.watch_reactions else {}
+            scope = dict(self.watch_reaction_scope) if isinstance(self.watch_reaction_scope, dict) else None
+            with self._mu:
+                client = self.client
+                me = self.me
+                self._sync_reaction_seen_locked(watched, scope)
+            if client is None or not watched:
+                return
+            meta = self._message_meta(client, mid)
+            if not meta:
+                return
+            chat = meta["chat_id"]
+            info = self.chat_info(chat)
+            p2p = meta.get("p2p")
+            if p2p is None:
+                p2p = info.get("type") == CHAT_P2P
+            if scope and not self._chat_in_reaction_scope(chat, p2p, info, scope):
+                return
+            pulled = self._pull_reactions_detail(client, mid, me)
+            resolved = []
+            for key, count, ids_seen, push_sig in candidates:
+                if key not in watched:
+                    continue
+                if pulled is not None:
+                    if key not in pulled:
+                        continue
+                    count, ids_seen, mine = pulled[key]
+                else:
+                    mine = bool(me) and me in ids_seen
+                if count < watched[key]:
+                    continue
+                emitted_sig = (count, tuple(sorted(ids_seen)), bool(mine))
+                with self._mu:
+                    if self._reaction_emitted.get((mid, key)) == emitted_sig:
+                        continue
+                resolved.append((key, count, ids_seen, mine, push_sig, emitted_sig))
+            if not resolved:
+                return
+            all_uids = {uid for _, _, ids_seen, _, _, _ in resolved for uid in ids_seen if uid and uid != me}
+            missing = [uid for uid in all_uids if not self.names.peek("user:" + uid)]
+            if missing:
+                self.cache_chat_profiles(chat, missing)
+                for uid in missing:
+                    if not self.names.peek("user:" + uid):
+                        self.user_name(uid, chat)
+            event_base = {
+                "chat_id": chat,
+                "message_id": mid,
+                "sender": meta.get("sender") or "",
+                "sender_name": meta.get("sender_name") or "",
+                "message_owner": bool(meta.get("owner")),
+                "preview": meta.get("preview") or "",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            if meta.get("at"):
+                event_base["message_at"] = meta["at"]
+            if meta.get("thread"):
+                event_base["thread"] = meta["thread"]
+            if meta.get("root_id"):
+                event_base["root_id"] = meta["root_id"]
+            if actor_id:
+                event_base["actor_id"] = actor_id
+            if p2p:
+                peer_info = self.peer(chat, "" if meta.get("owner") else (meta.get("sender") or ""))
+                event_base["chat_kind"] = "self" if peer_info is None or chat == self.self_chat else "dm"
+                event_base["chat"] = self.dm_name(chat, peer_info, meta.get("sender_name") if not meta.get("owner") else "")
+                tags = self.dm_tags(chat)
+                if tags is not None:
+                    event_base["chat_tags"] = tags
+            else:
+                event_base["chat_kind"] = "group"
+                event_base["chat"] = info.get("name") or ""
+                if info and ("chatMode" in info or "type" in info):
+                    event_base["topic_group"] = bool(self.U.decoders.is_thread_chat(info))
+                tags = chat_tags(info)
+                if tags:
+                    event_base["chat_tags"] = tags
+            if "isRemind" in info:
+                event_base["muted"] = not info["isRemind"]
+            folded = self.folded(chat)
+            if folded is not None:
+                event_base["folded"] = folded
+            for key, count, ids_seen, mine, push_sig, emitted_sig in resolved:
+                reactors = [{"id": uid, "name": self.names.peek("user:" + uid) or ""} for uid in ids_seen if uid]
+                ev = {**event_base, "key": key, "count": count, "mine": mine, "reactors": reactors}
+                if on_reaction(ev) is not False and pulled is not None:
+                    with self._mu:
+                        if push_sig[1] or push_sig[2]:
+                            self._reaction_seen[(mid, key)] = push_sig
+                            self._reaction_seen.move_to_end((mid, key))
+                            while len(self._reaction_seen) > RECENT_MOST:
+                                self._reaction_seen.popitem(last=False)
+                        self._reaction_emitted[(mid, key)] = emitted_sig
+                        self._reaction_emitted.move_to_end((mid, key))
+                        while len(self._reaction_emitted) > RECENT_MOST:
+                            self._reaction_emitted.popitem(last=False)
+        except Exception as e:
+            log.warning("reaction push %s: %s", mid, e)
+
     def stop(self):
         self._pushes.stop()
 
@@ -338,21 +678,24 @@ class Feishu(FeishuConversations, FeishuSending):
                         out["human_sender"] = sender_type == CHATTER_USER
             if mention:
                 out["mention"] = True
-                # A self @-mention is also an @me event, so Collie-side
+                # A self @-mention is also an @me event, so Duomu-side
                 # "only @me" rules match it when the switch is on.
                 out["at_me"] = True
             elif sender != self.me and self._at_me(data):
                 out["at_me"] = True
         elif mtype in (MSG_IMAGE, MSG_FILE):
             text = ""
-            blob = self._download(msg)
-            if blob:
-                out["images" if mtype == MSG_IMAGE else "files"] = [blob]
-            elif data:
-                out["unsupported"] = ["图片（没能下载）" if mtype == MSG_IMAGE else "文件 %s（没能下载）" % data.get("name", "")]
+            if not out.get("updated") and not self.ignored and not request_context.is_stale(msg):
+                blob = self._download(msg)
+                if blob:
+                    out["images" if mtype == MSG_IMAGE else "files"] = [blob]
+                elif data:
+                    out["unsupported"] = ["图片（没能下载）" if mtype == MSG_IMAGE else "文件 %s（没能下载）" % data.get("name", "")]
         else:
             text = preview
         out["text"] = text
+        if msg.get("status") != self.U.L.entities.Message.DELETED:
+            history.remember(self, mid, view, text)
         with self._mu:
             quoted = self.recent.get(str(msg.get("parent_id") or ""))
         if quoted:
@@ -360,8 +703,11 @@ class Feishu(FeishuConversations, FeishuSending):
         if self.group_topics and not p2p:
             # A group topic is a conversation of its own: the one it is in, or the one its answer opens under it.
             out["thread"] = root or mid
+        media_state = None
+        if mtype in (richtext.MSG_POST, MSG_TEXT, message_view.forward_view.MERGE_FORWARD):
+            media_state = request_context.download_own_media(self, msg, out)
         if mtype in (richtext.MSG_POST, MSG_TEXT):
-            request_context.enrich(self, msg, out)
+            request_context.enrich(self, msg, out, media_state)
         self._remember(mid, root, text, again=True)
         out["sender_name"] = self.user_name(sender, chat)
         if p2p:
@@ -375,6 +721,8 @@ class Feishu(FeishuConversations, FeishuSending):
         else:
             out["chat_kind"] = "group"
             out["chat"] = info.get("name") or ""
+            if info and ("chatMode" in info or "type" in info):
+                out["topic_group"] = bool(topic_mode)
             tags = chat_tags(info)
             if tags:
                 out["chat_tags"] = tags
@@ -388,6 +736,17 @@ class Feishu(FeishuConversations, FeishuSending):
             out["folded"] = folded
         if at := history.message_at(msg):
             out["at"] = at
+        self._remember_meta(mid, {
+            "chat_id": chat,
+            "p2p": p2p,
+            "sender": sender,
+            "sender_name": out.get("sender_name") or "",
+            "owner": bool(out.get("owner")),
+            "preview": (out.get("preview") or out.get("text") or "")[:500],
+            "root_id": out.get("root_id") or "",
+            "thread": out.get("thread") or "",
+            "at": out.get("at") or "",
+        })
         link_msg = msg if mtype in (richtext.MSG_POST, MSG_TEXT) else None
         if (msg.get("position") or 0) < 0:
             entry = {k: out[k] for k in HISTORY_FIELDS if k in out}
@@ -427,15 +786,23 @@ class Feishu(FeishuConversations, FeishuSending):
         except Exception as e:
             log.warning("unread @ messages: %s", e)
             at = None
+        known_chats = self.chats_now(chats) if known is None else known
+        stale_groups = [k for k, v in known_chats.items()
+                        if v.get("type") != CHAT_P2P and self.names.peek("feedcard:" + k, ttl=CHAT_STATE_TTL) is None]
+        if stale_groups:
+            self.refresh_folded(stale_groups)
         out, looked = {}, 0
         sample = history.read_sample()
-        for k, v in (self.chats_now(chats) if known is None else known).items():
+        for k, v in known_chats.items():
+            self.names.put("chatinfo:" + k, v)
             out[k] = {"unread": unread_of(v)}
             stream = "t" if v.get("chatMode") == CHAT_TOPICS else "m"
             if boundary := history.read_boundary(v, stream, self.me):
                 out[k]["boundary"] = {**boundary, **sample}
             if at is not None:
                 out[k]["at_me"] = k in at
+            if "isRemind" in v:
+                out[k]["muted"] = not v["isRemind"]
             if v.get("type") == CHAT_P2P:
                 # A direct chat's name and picture are the other person's: a call each, so a few an answer.
                 if k != self.self_chat and self.names.peek("chatters:" + k) is None:
@@ -452,6 +819,11 @@ class Feishu(FeishuConversations, FeishuSending):
             else:
                 if v.get("name"):
                     out[k]["name"] = v["name"]
+                if "chatMode" in v or "type" in v:
+                    out[k]["topic_group"] = bool(self.U.decoders.is_thread_chat(v))
+                folded = self.names.peek("feedcard:" + k, ttl=CHAT_STATE_TTL)
+                if folded in ("folded", "open"):
+                    out[k]["folded"] = folded == "folded"
                 pic = self.group_picture(v)
             if pic:
                 out[k]["avatar"] = pic

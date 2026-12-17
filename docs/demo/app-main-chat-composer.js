@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get sendSuper() { return sendSuper; },
@@ -37,7 +37,7 @@ collieApp.register(function* (shared) {
       const rejected = err.status >= 400 && err.status < 500 || err.code === "queue_write_failed";
       mine.receipt = {
         state: rejected ? "failed" : "unknown", retry: true,
-        reason: err.code === "queue_write_failed" ? (globalThis.CollieI18n?.t("chat.errSave") ?? "Hub 没能保存这条消息") : rejected ? err.message : (globalThis.CollieI18n?.t("chat.errNoAck") ?? "没有收到 Hub 的确认"),
+        reason: err.code === "queue_write_failed" ? (globalThis.DuomuI18n?.t("chat.errSave") ?? "Hub 没能保存这条消息") : rejected ? err.message : (globalThis.DuomuI18n?.t("chat.errNoAck") ?? "没有收到 Hub 的确认"),
         finished: new Date().toISOString(),
       };
     }
@@ -49,7 +49,7 @@ collieApp.register(function* (shared) {
     }
   }
 
-  async function sendSuper(text, re, ready = text, attachmentMachine, restore = null, opts = {}) {
+  async function sendSuper(text, re, ready = text, restore = null, opts = {}) {
     const typing = typeof shared.superTyping !== "undefined" ? shared.superTyping : null;
     const withMentions = opts?.mentions === true;
     const mentionReady = withMentions && text.includes("@") && typeof shared.prepareMentionRefs === "function" ? (0, shared.prepareMentionRefs)(text) : null;
@@ -58,14 +58,14 @@ collieApp.register(function* (shared) {
     const explicitTopic = typeof opts === "object" && opts !== null ? (opts.topic || "") : "";
     const clearCrossTopic = typeof opts === "object" && opts !== null ? !!opts.clearCrossTopic : false;
     typing?.beforeSend(isPick);
-    // The hub fills its defaults in, except files must follow the machine that has them.
+    // The hub fills its defaults in.
     const t = (0, shared.targetNow)(), p = shared.target || {};
     const { model, effort } = (0, shared.modelNow)(t);
     const asAnswer = !!(answer && re?.entry);
-    const chatQuoteIds = !re?.topic ? (globalThis.collieTopics?.chatQuoteEntryIDs?.(text) || []) : [];
+    const chatQuoteIds = !re?.topic ? (globalThis.duomuTopics?.chatQuoteEntryIDs?.(text) || []) : [];
     const needEntries = (re?.entry && !re?.topic) || chatQuoteIds.length > 0;
     const entries = needEntries && typeof shared.chatEntries === "function" ? (0, shared.chatEntries)() : [];
-    const effTopics = entries.length ? globalThis.collieTopics?.effectiveTopics?.(entries) : null;
+    const effTopics = entries.length ? globalThis.duomuTopics?.effectiveTopics?.(entries) : null;
     const entryTopic = (id) => {
       if (!id) return "";
       const hit = entries.find((x) => x.id === id);
@@ -86,7 +86,7 @@ collieApp.register(function* (shared) {
       ...(topic ? { topic } : {}),
       ...(asAnswer ? { answer: true } : {}),
       ...(isPick ? { pick: true } : {}),
-      machine: attachmentMachine ?? ("machine" in p ? (t.machine || "local") : ""),
+      machine: "machine" in p ? (t.machine || "local") : "",
       kind: "kind" in p ? t.kind : "",
       model: "model" in p || "kind" in p ? model : "",
       effort: "effort" in p || "kind" in p ? effort : "",
@@ -145,7 +145,8 @@ collieApp.register(function* (shared) {
   // Set while a draft-open waits for its auto-pick cancel, so a second click cannot race it.
   let optWriteOpening = false;
   function replaceThreadPreservingOptWrite(box, html, scope) {
-    window.collieRichText.replaceThread(box, html);
+    window.duomuRichText.replaceThread(box, html);
+    if (typeof shared.syncExpandedMsgActs === "function") (0, shared.syncExpandedMsgActs)(box);
     if (typeof shared.optCompose !== "undefined") shared.optCompose?.syncAfterRender?.(scope);
   }
 
@@ -166,8 +167,8 @@ collieApp.register(function* (shared) {
       const label = toggle.querySelector("span");
       if (label) {
         label.textContent = open
-          ? (globalThis.CollieI18n?.t("chat.settledHideOpts") ?? "收起备选")
-          : (globalThis.CollieI18n?.t("chat.settledShowOpts") ?? "查看全部选项");
+          ? (globalThis.DuomuI18n?.t("chat.settledHideOpts") ?? "收起备选")
+          : (globalThis.DuomuI18n?.t("chat.settledShowOpts") ?? "查看全部选项");
       }
       return;
     }
@@ -181,9 +182,10 @@ collieApp.register(function* (shared) {
       if (optWrite?.sending || optWriteOpening) return;
       const id = writeBtn.dataset.optWrite;
       // Cancel the countdown before the box opens: the Hub must not auto-fire while the user types.
+      // A cancel that failed, or a card the Hub already settled, keeps the box shut.
       optWriteOpening = true;
       try {
-        if (typeof shared.cancelAutoPickOnDraft === "function") await (0, shared.cancelAutoPickOnDraft)(id);
+        if (typeof shared.cancelAutoPickOnDraft === "function" && !(await (0, shared.cancelAutoPickOnDraft)(id))) return;
       } finally {
         optWriteOpening = false;
       }
@@ -205,7 +207,7 @@ collieApp.register(function* (shared) {
     } else if (optWrite?.entry === id) optWrite = null;
     const sc = (0, shared.viewScroller)("collie");
     const restore = scope === "main" && shared.view === "collie" && !(0, shared.superAtBottom)(sc) ? {
-      ...(0, shared.captureCollieAnchor)(sc), scrollTop: sc.scrollTop, atBottom: false,
+      ...(0, shared.captureDuomuAnchor)(sc), scrollTop: sc.scrollTop, atBottom: false,
     } : null;
     if (restore) shared.readPlacement++;
     if ((0, shared.superDraft)().reply?.entry === id) (0, shared.setReply)(null);
@@ -214,7 +216,7 @@ collieApp.register(function* (shared) {
     const optTopic = e?.topic || (scope === "run" && typeof shared.topicReaderName !== "undefined" ? shared.topicReaderName : "") || "";
     if (typeof shared.markJustSettled === "function") (0, shared.markJustSettled)(id);
     try {
-      const sent = await sendSuper(text, { entry: e ? e.id : id, who: "Collie", text: e ? e.text : "", ...(optTopic ? { topic: optTopic } : {}) }, text, undefined, restore, { answer: delegate, pick: true });
+      const sent = await sendSuper(text, { entry: e ? e.id : id, who: "Duomu", text: e ? e.text : "", ...(optTopic ? { topic: optTopic } : {}) }, text, restore, { answer: delegate, pick: true });
       if (sent?.receipt?.state === "queued" && typeof shared.optCompose !== "undefined") {
         shared.optCompose?.onCardSettled?.(id);
       }
@@ -287,7 +289,7 @@ collieApp.register(function* (shared) {
     shared.drawReply(owner);
     try {
       const activeTopic = typeof shared.topicFilter !== "undefined" ? shared.topicFilter : "";
-      const sent = await sendSuper(draft, re, ready, hasFiles ? owner.machine || "local" : undefined, null, { topic: activeTopic, clearCrossTopic: true, mentions: true });
+      const sent = await sendSuper(draft, re, ready, null, { topic: activeTopic, clearCrossTopic: true, mentions: true });
       // Only prompts the hub actually accepted enter the history; a rejected
       // send restores the draft instead.
       if (sent?.receipt?.state === "queued") shared.promptHistory?.record(rawText);
@@ -301,6 +303,6 @@ collieApp.register(function* (shared) {
       if ((0, shared.superDraft)() === owner) shared.drawReply(owner);
       throw err;
     }
-  }, () => (0, shared.targetNow)().machine, null, () => { if (typeof shared.optCompose !== "undefined" && shared.optCompose?.isLinked?.("main")) return null; const t = (0, shared.targetNow)(); return (0, shared.slashCtx)(t.machine, t.kind, "", false); }, undefined, shared.drawReply);
+  }, () => shared.sup?.router?.machine || "", null, () => { if (typeof shared.optCompose !== "undefined" && shared.optCompose?.isLinked?.("main")) return null; const t = (0, shared.targetNow)(); return (0, shared.slashCtx)(t.machine, t.kind, "", false); }, undefined, shared.drawReply);
 
 });

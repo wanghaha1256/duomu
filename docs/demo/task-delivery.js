@@ -1,8 +1,8 @@
 (() => {
   "use strict";
-  const tx = (k, zh, v) => globalThis.CollieI18n ? globalThis.CollieI18n.t(k, v, zh)
+  const tx = (k, zh, v) => globalThis.DuomuI18n ? globalThis.DuomuI18n.t(k, v, zh)
     : v ? zh.replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh;
-  const svg = window.collieIcons.svg;
+  const svg = window.duomuIcons.svg;
   let markdown;
   const deliveryLink = /^#\/collie\?delivery=/;
   const chatRoute = () => /^#\/collie(?:\?entry=e\d+)?$/.test(location.hash) || deliveryLink.test(location.hash);
@@ -39,25 +39,26 @@
   }
 
   function larkAnchorLabel(raw, location) {
-    return window.collieLarkCore?.anchorLabel(raw, location) || "";
+    return window.duomuLarkCore?.anchorLabel(raw, location) || "";
   }
 
   function externalArtifactsSection(external, esc) {
     if (!Array.isArray(external) || !external.length) return "";
-    const kindLabel = (a) => window.collieLarkCore?.kindLabel(a.kind || a.external_type, tx)
+    const kindLabel = (a) => window.duomuLarkCore?.kindLabel(a.kind || a.external_type, tx)
       || a.name || tx("deliv.larkArtifacts", "飞书产物");
     const items = external.map((a) => {
-      const isSheet = /sheet|bitable/.test(String(a.kind || a.external_type || ""));
-      const icon = isSheet ? "table-2" : "file-text";
+      // The same Feishu artwork as the inbox, the chat's cards and the reader.
+      const kind = String(a.kind || a.external_type || "");
+      const icon = window.duomuLarkDocIcons?.svg(kind) || svg(/sheet|bitable/.test(kind) ? "table-2" : "file-text");
       const shares = (a.shares || []).map((s) => {
         const anchor = larkAnchorLabel(s.url, null);
         const label = anchor || tx("deliv.larkRead", "阅读正文");
         return `<button type="button" class="chip tp-chip lk-delivery-share" data-delivery-lark
-            data-lark-artifact="${esc(a.id)}" data-lark-share="${esc(s.id)}" title="${esc(s.url || "")}">
-            ${svg(icon)}<span>${esc(label)}</span>${svg("chevron-right")}</button>`;
+            data-tab-url="${esc(s.browser_url || s.url || "")}" data-lark-artifact="${esc(a.id)}" data-lark-share="${esc(s.id)}" title="${esc(s.url || "")}">
+            ${icon}<span>${esc(label)}</span>${svg("chevron-right")}</button>`;
       }).join("");
       return `<li class="lk-delivery-artifact">
-        <div class="lk-delivery-head">${svg(icon)}<span><small>${esc(kindLabel(a))}</small>
+        <div class="lk-delivery-head">${icon}<span><small>${esc(kindLabel(a))}</small>
           <strong>${esc(a.name || a.canonical_url || "")}</strong></span></div>
         <div class="lk-delivery-shares">${shares}</div>
       </li>`;
@@ -68,7 +69,7 @@
     </section>`;
   }
 
-  function create(panel, { api, busy, esc, openPR, openDiff, openArtifact, reopenPanel }) {
+  function create(panel, { api, busy, esc, openPR, openDiff, openArtifact, fileHref, reopenPanel }) {
     const sheet = document.querySelector("#task-delivery");
     const close = sheet.querySelector("[data-delivery-close]");
     const contents = sheet.querySelector(".task-delivery-body");
@@ -117,7 +118,7 @@
         // Keep the last title word and the PR number together on a wrap.
         const split = title.lastIndexOf(" ") + 1;
         const tail = split || title.length - Array.from(title).at(-1).length;
-        summary = `<button type="button" class="task-delivery-row" data-delivery-pr>
+        summary = `<button type="button" class="task-delivery-row" data-delivery-pr data-tab-url="${esc(pr.url || "")}">
           ${glyph()}<span><strong>${esc(title.slice(0, tail))}</strong><span class="task-delivery-pr-tail"><strong>${esc(title.slice(tail))}</strong>&nbsp;<small>·&nbsp;${esc(pr.repository)}&nbsp;#${pr.number}</small></span></span>
           ${svg("chevron-right")}</button>${pr.status === "unavailable" ? bind(false, true) : ""}`;
       } else {
@@ -145,7 +146,7 @@
       const current = [], evidence = [], previous = [];
       artifacts.forEach((file, index) => {
         const group = file.old ? previous : file.version ? evidence : current;
-        group.unshift(row(file, `data-delivery-file="${index}"`));
+        group.unshift(row(file, `data-delivery-file="${index}" data-tab-url="${esc(fileHref?.(file.snapshot || file.path, artifactMachine(file, result.machine)) || "")}"`));
       });
       if (change) current.unshift(row({ kind: "change", name: change.title || tx("deliv.codeChanges", "代码改动") }, "data-delivery-diff"));
       const rows = [...current, ...evidence].join("");
@@ -161,7 +162,7 @@
       // An explicit empty array is the hub's disabled/uninstalled gate: drop
       // any reader body and labels immediately; null/omitted means no report.
       if (Array.isArray(result.external_artifacts)) {
-        window.collieLarkReader?.applyExternalArtifacts?.(result.external_artifacts);
+        window.duomuLarkReader?.applyExternalArtifacts?.(result.external_artifacts);
       }
     }
 
@@ -241,9 +242,9 @@
         // reader can fill only the gap that brings it back into view.
         const taskRow = panel.querySelector(`[data-task="${CSS.escape(taskPath)}"] [data-task-delivery]`);
         // Close the delivery dialog first so its close handler restores focus
-        // to the task list; the reader is a separate right/full-screen layer.
+        // to the task list; the reader then opens beside the conversation.
         sheet.close();
-        window.collieLarkReader?.openTask({
+        window.duomuLarkReader?.openTask({
           task: taskPath, artifact: artifact.id, share: share.id, shareMeta: share,
           opener: taskRow || larkBtn,
         });
@@ -301,9 +302,9 @@
       draft: tx("deliv.pr.draft", "草稿"),
     };
     const status = statusMap[pr.status] || "";
-    const docLang = globalThis.CollieI18n?.isEn?.() ? "en" : "zh-CN";
+    const docLang = globalThis.DuomuI18n?.isEn?.() ? "en" : "zh-CN";
     const descLbl = esc(tx("deliv.pr.desc", "说明"));
-    markdown ||= window.collieMarkdown.createRenderer({ externalContent: true, detectCodeLang: () => null });
+    markdown ||= window.duomuMarkdown.createRenderer({ externalContent: true, detectCodeLang: () => null });
     const body = pr.body && markdown(pr.body.replace(/<!--[^]*?-->/g, ""))
       .replace(/<li>\[([ xX])\]\s*/g, (_, mark) => `<li class="task"><input type="checkbox" disabled${mark.trim() ? " checked" : ""}> `);
     return `<!doctype html><html lang="${docLang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
@@ -328,5 +329,5 @@
       ${body ? `<hr><section class="description" aria-label="${descLbl}"><h2>${descLbl}</h2>${body}</section>` : ""}</body></html>`;
   }
 
-  window.collieTaskDelivery = { action, create, deliveryLink, deliveryPath, diffEndpoint, prHTML };
+  window.duomuTaskDelivery = { action, create, deliveryLink, deliveryPath, diffEndpoint, prHTML };
 })();

@@ -63,7 +63,8 @@ function loadReaderHarness(options = {}) {
       created.push(node);
       return node;
     },
-    addEventListener() {},
+    listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
     querySelector(selector) { return options.nodes?.[selector] || null; },
     querySelectorAll() { return []; },
   };
@@ -84,21 +85,25 @@ function loadReaderHarness(options = {}) {
   };
   const context = vm.createContext(sandbox);
   for (const name of [
+    "app-sheet-grid.js",
     "app-lark-artifact-core.js",
+    "app-lark-artifact-doc.js",
+    "app-lark-artifact-sheet.js",
     "app-lark-artifact-store.js",
+    "app-lark-artifact-lookup.js",
     "app-lark-artifact-view.js",
     "app-lark-artifact-launch.js",
     "app-lark-artifact-reader.js",
   ]) {
     let source = readFileSync(path.join(web, name), "utf8");
     if (name === "app-lark-artifact-reader.js") {
-      source = source.replace("globalThis.collieLarkReader = {",
-        "globalThis.__testDefaultLoadMessage = defaultLoadMessage;\n  globalThis.collieLarkReader = {");
+      source = source.replace("globalThis.duomuLarkReader = {",
+        "globalThis.__testDefaultLoadMessage = defaultLoadMessage;\n  globalThis.duomuLarkReader = {");
     }
     vm.runInContext(source, context, { filename: name });
   }
   return {
-    context, body, created, observed,
+    context, body, created, observed, document: documentStub,
     get root() { return body.children.find((n) => n.id === "lark-artifact-reader") || null; },
   };
 }
@@ -130,7 +135,7 @@ function hitWith(attr) {
 
 test("controller mounts, renders after load and retries through the exported store open", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   assert.ok(reader);
   let calls = 0;
   reader.configure({
@@ -152,9 +157,28 @@ test("controller mounts, renders after load and retries through the exported sto
   assert.match(h.root.querySelector("[data-lk-body]").innerHTML, /lk-grid/);
 });
 
+test("an image that fails to load is replaced by its Feishu placeholder", async () => {
+  const h = loadReaderHarness();
+  const reader = h.context.duomuLarkReader;
+  reader.configure({ api: async () => sheetResponse() });
+  await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
+  const onError = h.root.listeners.error[0];
+  const placeholder = { marker: "ph" };
+  let replaced = null;
+  const fig = {
+    querySelector: (sel) => sel === "template[data-lk-fallback]" ? { content: { cloneNode: () => placeholder } } : null,
+    replaceWith: (node) => { replaced = node; },
+  };
+  onError({ target: { matches: (sel) => sel === "img[data-lk-media]", closest: () => fig } });
+  assert.equal(replaced, placeholder);
+  replaced = null;
+  onError({ target: { matches: () => false, closest: () => fig } });
+  assert.equal(replaced, null, "other failing elements are left alone");
+});
+
 test("controller close clears tabs and hides the surface", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   const visibility = [];
   reader.configure({
     api: async () => sheetResponse(),
@@ -163,7 +187,7 @@ test("controller close clears tabs and hides the surface", async () => {
   await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
   assert.equal(reader._store.tabs.size, 1);
   assert.deepEqual(visibility, [[true, true]]);
-  await clickHandler(h.root, hitWith("data-lk-close"));
+  reader.close();
   assert.equal(reader._store.tabs.size, 0);
   assert.equal(reader.state().visible, false);
   assert.equal(h.root.hidden, true);
@@ -172,7 +196,7 @@ test("controller close clears tabs and hides the surface", async () => {
 
 test("message close restores its actual scroll container only by the visible gap", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   reader.configure({ api: async () => sheetResponse() });
   const container = {
     scrollTop: 100,
@@ -199,7 +223,7 @@ test("message close restores its actual scroll container only by the visible gap
 
 test("a failed additional tab keeps the old body and shows a retryable error", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   let calls = 0;
   reader.configure({
     api: async () => {
@@ -221,7 +245,7 @@ test("a failed additional tab keeps the old body and shows a retryable error", a
 
 test("retry uses the late failed request rather than the newest successful tab", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   let rejectD, failD = true;
   reader.configure({
     api: (body) => {
@@ -244,7 +268,7 @@ test("retry uses the late failed request rather than the newest successful tab",
 
 test("empty external_artifacts gate clears the open reader through the controller", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   reader.configure({ api: async () => sheetResponse() });
   await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
   assert.equal(reader.applyExternalArtifacts([]), "cleared");
@@ -254,7 +278,7 @@ test("empty external_artifacts gate clears the open reader through the controlle
 
 test("live extension bundle enables, disables and uninstalls the reader gate", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   let calls = 0;
   reader.configure({ api: async () => { calls++; return sheetResponse(); } });
   const state = (id, enabled) => [{ manifest: { id }, setting: { enabled } }];
@@ -277,7 +301,7 @@ test("live extension bundle enables, disables and uninstalls the reader gate", a
 
 test("a stale non-empty task response cannot override live extension disable", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   let calls = 0;
   reader.configure({ api: async () => { calls++; return sheetResponse(); } });
   reader.applyExtensionState([{ manifest: { id: "larkx" }, setting: { enabled: false } }]);
@@ -290,7 +314,7 @@ test("a stale non-empty task response cannot override live extension disable", a
 
 test("message entry enhancement can be recreated after disable and re-enable", () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   const anchor = new FakeNode("a");
   anchor.href = "https://team.feishu.cn/docx/doc1";
   anchor.closest = () => ({ getAttribute: () => "larkx:chat" });
@@ -318,7 +342,7 @@ test("message entry enhancement can be recreated after disable and re-enable", (
 
 test("desktop web-only APP button requests the URL then asks browser choice", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   reader.configure({ api: async () => sheetResponse(), narrow: () => false });
   await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
   await clickHandler(h.root, hitWith("data-lk-app"));
@@ -337,9 +361,9 @@ test("desktop web-only APP button requests the URL then asks browser choice", as
   assert.equal(reader._store.current().cell, "A1");
 });
 
-test("mobile APP button uses the app link while browser button stays independent", async () => {
+test("mobile APP button uses the app link, and the reader carries no browser button", async () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   reader.configure({ api: async () => sheetResponse(), narrow: () => true });
   await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
   await clickHandler(h.root, hitWith("data-lk-app"));
@@ -348,10 +372,7 @@ test("mobile APP button uses the app link while browser button stays independent
   assert.ok(launched);
   assert.match(launched.href, /^https:\/\/applink\.feishu\.cn\//);
 
-  await clickHandler(h.root, hitWith("data-lk-web"));
-  const browser = h.created.filter((n) => n.tagName === "A" && n.clicked > 0).at(-1);
-  assert.match(browser.href, /lk_jump_to_browser=true/);
-  assert.notEqual(browser.href, launched.href);
+  assert.doesNotMatch(h.root.innerHTML, /data-lk-web/); // the host's header links to the browser
 });
 
 test("default source loader never reports unavailable history as a deleted message", async () => {
@@ -405,14 +426,14 @@ test("C14-05: inline enhancement watches only the inbox host", () => {
   const h = loadReaderHarness({ nodes: { "#auto-body": autoBody, "#inbox-detail": detail }, rafNow: true });
   assert.equal(h.observed.length, 1);
   assert.equal(h.observed[0].target, autoBody, "the observer must not watch the whole document body");
-  h.context.collieLarkReader.setInlineEnabled(true);
+  h.context.duomuLarkReader.setInlineEnabled(true);
   h.observed[0].fn();
   assert.equal(anchor.inserted.length, 1);
 });
 
 test("C14-05: only readable links in Feishu conversations get the inline read button", () => {
   const h = loadReaderHarness();
-  const reader = h.context.collieLarkReader;
+  const reader = h.context.duomuLarkReader;
   const anchors = {
     larkDoc: inboxAnchor("https://team.feishu.cn/docx/doc1", "larkx:chat"),
     larkWiki: inboxAnchor("https://team.feishu.cn/wiki/w1", "larkx:chat"),
@@ -428,4 +449,123 @@ test("C14-05: only readable links in Feishu conversations get the inline read bu
   reader.enhanceInline(root);
   const withButton = Object.entries(anchors).filter(([, a]) => a.inserted.length).map(([name]) => name);
   assert.deepEqual(withButton, ["larkDoc", "larkWiki"]);
+});
+
+test("in the file reader, Escape is left to it", async () => {
+  const h = loadReaderHarness();
+  const reader = h.context.duomuLarkReader;
+  const titles = [];
+  reader.configure({ api: async () => sheetResponse(), onRender: ({ title, subtitle }) => titles.push([title, subtitle]) });
+  await reader.openTask({ task: "t.md", artifact: "a", share: "s" });
+  assert.ok(titles.length > 0);
+  const key = (k) => ({ key: k, defaultPrevented: false, target: h.root, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} });
+  const esc = key("Escape");
+  h.document.listeners.keydown.forEach((fn) => fn(esc));
+  assert.equal(esc.defaultPrevented, false);
+  assert.equal(reader.state().visible, true);
+});
+
+test("failed read keeps open-in-Feishu link in header, error body and mobile APP launcher", async () => {
+  const h = loadReaderHarness();
+  const reader = h.context.duomuLarkReader;
+  const renders = [];
+  reader.configure({
+    api: async () => {
+      throw Object.assign(new Error("当前飞书用户无权读取此内容"), {
+        status: 403,
+        code: "permission_denied",
+        data: { permission_apply: { supported: true } },
+      });
+    },
+    narrow: () => true,
+    onRender: (info) => renders.push(info),
+  });
+  await reader.openLink({
+    session: "pane:1",
+    url: "https://team.feishu.cn/docx/doc403",
+    title: "权限文档",
+    kind: "docx",
+  });
+  assert.equal(reader._store.current(), null);
+  const bodyHTML = h.root.querySelector("[data-lk-body]").innerHTML;
+  assert.match(bodyHTML, /没有权限访问/);
+  assert.match(bodyHTML, /当前飞书用户无权读取此内容/);
+  assert.match(bodyHTML, /data-lk-perm-select/);
+  assert.match(bodyHTML, /data-lk-perm-remark/);
+  assert.match(bodyHTML, /data-lk-perm-submit/);
+  assert.match(bodyHTML, /data-lk-error-open/);
+  assert.match(bodyHTML, /data-lk-retry/);
+
+  const lastRender = renders.at(-1);
+  assert.equal(lastRender.title, "权限文档");
+  assert.equal(lastRender.shareMeta?.url, "https://team.feishu.cn/docx/doc403");
+
+  await clickHandler(h.root, hitWith("data-lk-app"));
+  const launched = h.created.filter((n) => n.tagName === "A" && n.clicked > 0).at(-1);
+  assert.ok(launched, "mobile APP button opens failed doc URL");
+  assert.match(launched.href, /^https:\/\/applink\.feishu\.cn\/client\/docs\/open\?url=https%3A%2F%2Fteam\.feishu\.cn%2Fdocx%2Fdoc403$/);
+});
+
+test("403 permission apply submits selected level and remark, handles errors and transitions to applied state", async () => {
+  const h = loadReaderHarness();
+  const reader = h.context.duomuLarkReader;
+  const applyCalls = [];
+  let failNext = true;
+  reader.configure({
+    api: async () => {
+      throw Object.assign(new Error("当前飞书用户无权读取此内容"), {
+        status: 403,
+        code: "permission_denied",
+        data: { permission_apply: { supported: true, user_name: "测试用户" } },
+      });
+    },
+    applyPerm: async (body) => {
+      applyCalls.push(body);
+      if (failNext) {
+        failNext = false;
+        throw Object.assign(new Error("今日对此文档的权限申请已达上限"), { status: 429 });
+      }
+      return { ok: true, applied: { perm: body.perm, remark: body.remark || "", applied_at: 1700000000 } };
+    },
+  });
+
+  await reader.openLink({
+    session: "pane:1",
+    url: "https://team.feishu.cn/wiki/wiki403",
+    title: "无权限知识库",
+    kind: "wiki",
+  });
+  let bodyHTML = h.root.querySelector("[data-lk-body]").innerHTML;
+  assert.match(bodyHTML, /<strong>测试用户<\/strong>/);
+  assert.match(bodyHTML, /data-lk-perm-submit/);
+
+  // Update perm to edit and type a remark via input/change listeners.
+  const selNode = hitWith("data-lk-perm-select");
+  selNode.value = "edit";
+  h.root.listeners.change[0]({ target: selNode });
+  const remarkNode = hitWith("data-lk-perm-remark");
+  remarkNode.value = "需要协作编辑";
+  h.root.listeners.input[0]({ target: remarkNode });
+
+  // First attempt fails: inline error is rendered and draft is preserved.
+  await clickHandler(h.root, hitWith("data-lk-perm-submit"));
+  bodyHTML = h.root.querySelector("[data-lk-body]").innerHTML;
+  assert.equal(applyCalls.length, 1);
+  assert.deepEqual({ ...applyCalls[0] }, { session: "pane:1", url: "https://team.feishu.cn/wiki/wiki403", perm: "edit", remark: "需要协作编辑" });
+  assert.match(bodyHTML, /今日对此文档的权限申请已达上限/);
+  assert.match(bodyHTML, /value="需要协作编辑"/);
+
+  // Second attempt succeeds: view transitions to applied state.
+  await clickHandler(h.root, hitWith("data-lk-perm-submit"));
+  bodyHTML = h.root.querySelector("[data-lk-body]").innerHTML;
+  assert.equal(applyCalls.length, 2);
+  assert.match(bodyHTML, /已申请编辑权限/);
+  assert.match(bodyHTML, /备注：需要协作编辑/);
+  assert.match(bodyHTML, /data-lk-perm-reapply/);
+  assert.doesNotMatch(bodyHTML, /data-lk-perm-submit/);
+
+  // Clicking reapply opens the form again.
+  await clickHandler(h.root, hitWith("data-lk-perm-reapply"));
+  bodyHTML = h.root.querySelector("[data-lk-body]").innerHTML;
+  assert.match(bodyHTML, /data-lk-perm-submit/);
 });

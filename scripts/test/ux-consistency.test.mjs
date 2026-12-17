@@ -63,7 +63,7 @@ const paneSource = section("  const store =", "  const DRAFT_CHANGE") +
 const noop = () => {};
 function paneContext(initial = {}, extra = {}) {
   const localStorage = {
-    ...Object.fromEntries(Object.entries(initial).map(([key, value]) => ["collie." + key, JSON.stringify(value)])),
+    ...Object.fromEntries(Object.entries(initial).map(([key, value]) => ["duomu." + key, JSON.stringify(value)])),
     getItem(key) { return this[key] ?? null; },
     setItem(key, value) { this[key] = value; },
     removeItem(key) { delete this[key]; },
@@ -89,7 +89,7 @@ test("pane modes survive reopening and the global default applies only to panes 
   assert.equal(run('store.set("mode2", "log"); curMode()'), "log");
   assert.equal(run('current = "A"; curMode()'), "screen");
   assert.equal(run('view = "auto"; current = null; setMode("chat"); curMode()'), "log");
-  assert.deepEqual(JSON.parse(ctx.localStorage["collie.paneModes"]), [["A", "screen"]]);
+  assert.deepEqual(JSON.parse(ctx.localStorage["duomu.paneModes"]), [["A", "screen"]]);
 });
 
 test("legacy pane overrides migrate to a bounded least-recently-used list", () => {
@@ -100,9 +100,9 @@ test("legacy pane overrides migrate to a bounded least-recently-used list", () =
   const run = (js) => vm.runInContext(js, ctx);
   assert.equal(run("curMode()"), "chat");
   assert.equal(run('current = "B"; curMode()'), "log");
-  assert.equal(Object.keys(ctx.localStorage).filter((key) => key.startsWith("collie.paneMode:")).length, 0);
+  assert.equal(Object.keys(ctx.localStorage).filter((key) => key.startsWith("duomu.paneMode:")).length, 0);
   run('for (let i = 0; i < 198; i++) rememberPaneMode("pane" + i, "chat"); rememberPaneMode("B"); rememberPaneMode("new", "log");');
-  const entries = JSON.parse(ctx.localStorage["collie.paneModes"]);
+  const entries = JSON.parse(ctx.localStorage["duomu.paneModes"]);
   assert.equal(entries.length, 200);
   assert.equal(entries.some(([pane]) => pane === "A"), false);
   assert.deepEqual(entries.slice(-2), [["B", "log"], ["new", "log"]]);
@@ -118,12 +118,12 @@ test("Feishu thread link opens only its target pane in chat", async () => {
     '  $("#auto-body").addEventListener("click", (e) => {'), ctx);
   const link = { hash: "#/p/one%3Apane%40node" };
   const target = { closest: (selector) => selector === "a" ? link : selector === "[data-lark-thread]" ? {} : null };
-  const modes = () => JSON.parse(ctx.localStorage["collie.paneModes"]);
+  const modes = () => JSON.parse(ctx.localStorage["duomu.paneModes"]);
   await click({ target, ctrlKey: true });
   assert.deepEqual(modes(), [["other", "log"]]);
   await click({ target });
   assert.deepEqual(modes(), [["other", "log"], ["one:pane@node", "chat"]]);
-  assert.equal(JSON.parse(ctx.localStorage["collie.mode2"]), "screen");
+  assert.equal(JSON.parse(ctx.localStorage["duomu.mode2"]), "screen");
 });
 
 test("back and forward restore the scroll snapshot for the destination pane mode", () => {
@@ -131,14 +131,14 @@ test("back and forward restore the scroll snapshot for the destination pane mode
     "#screen": { clientHeight: 100, scrollHeight: 950, scrollTop: 140 },
     "#thread": { clientHeight: 100, scrollHeight: 950, scrollTop: 290 },
   };
-  const history = { state: { collieIdx: 1 } };
+  const history = { state: { duomuIdx: 1 } };
   const location = { hash: "#/p/A" };
   const opened = [];
   const ctx = paneContext({ paneModes: [["A", "screen"]] }, {
     current: "B", history, location, navCur: 0, navTrail: new Map(), normHash: (hash) => hash,
     takeQuickviewScroll: () => null,
-    collieShare: { request: () => false }, sharePicker: { sync: noop }, decidedAt: null, inboxLink: () => false,
-    collieTaskDelivery: { deliveryLink: /^#\/collie\?delivery=/ },
+    duomuShare: { request: () => false }, sharePicker: { sync: noop }, decidedAt: null, inboxLink: () => false,
+    duomuTaskDelivery: { deliveryLink: /^#\/collie\?delivery=/ },
     keepFeedbackFile: false, activeInboxLink: false, lastSideRow: "", workbenchInbox: () => false,
     taskDelivery: { reset: noop }, readPlacement: 0, readOpenPending: false, pendingOpen: false,
     document: { body: { classList: { toggle: noop } } }, renderSide: noop, narrow: () => true,
@@ -149,20 +149,20 @@ test("back and forward restore the scroll snapshot for the destination pane mode
   });
   const $ = ctx.$;
   ctx.$ = (selector) => scrollers[selector] || (selector.startsWith(".main") ? null : $(selector));
-  ctx.syncHistoryIndex = () => { ctx.navCur = history.state.collieIdx; };
+  ctx.syncHistoryIndex = () => { ctx.navCur = history.state.duomuIdx; };
   ctx.openStream = (saved) => { opened.push(saved); ctx.$("#viewer").dataset.mode = vm.runInContext("curMode()", ctx); };
   ctx.$("#viewer").dataset.mode = "chat";
   const run = (js) => vm.runInContext(js, ctx);
-  run(section("  const scrollByIdx", "  function captureCollieAnchor") +
+  run(section("  const scrollByIdx", "  function captureDuomuAnchor") +
     section("  function captureViewScroll", "  function restoreSimpleScroll") +
-    section("  const collieEntryLink", '  addEventListener("popstate", route);'));
+    section("  const duomuEntryLink", '  addEventListener("popstate", route);'));
   run("route()");
-  history.state.collieIdx = 0;
+  history.state.duomuIdx = 0;
   location.hash = "#/p/B";
   run("route()");
   assert.equal(opened.at(-1).routeKey, "pane:B:chat");
   assert.equal(opened.at(-1).scrollTop, 290);
-  history.state.collieIdx = 1;
+  history.state.duomuIdx = 1;
   location.hash = "#/p/A";
   run("route()");
   assert.equal(opened.at(-1).routeKey, "pane:A:screen");
@@ -176,14 +176,14 @@ for (const locale of ["en-US", "en-GB"]) {
     const ctx = vm.createContext({
       Date: class extends Date { constructor(...args) { super(...(args.length ? args : [now])); } },
       Intl: { DateTimeFormat: class extends Intl.DateTimeFormat { constructor(_, options) { super(locale, options); } } },
-      window: { collieIcons: { svg: () => "" } },
-      collieInboxMessage: { render: (msg) => msg.text, legacyPreview: String, plainText: String },
+      window: { duomuIcons: { svg: () => "" } },
+      duomuInboxMessage: { render: (msg) => msg.text, legacyPreview: String, plainText: String },
     });
     vm.runInContext(web("ext-conv"), ctx);
     vm.runInContext(web("ext-inbox"), ctx);
     vm.runInContext(web("ext"), ctx);
     const format = vm.runInContext(section("  const HHMM", "  // ───────────────────────────── icons") + "({ hhmm, calendarDate, sepTime, fullTime });", ctx);
-    const ext = ctx.window.collieExt;
+    const ext = ctx.window.duomuExt;
     ext.init({ ...format, esc: String, md: String, workerHref: () => "" });
     const clock = "18:15";
     assert.equal(format.sepTime(now), clock);
@@ -196,10 +196,10 @@ for (const locale of ["en-US", "en-GB"]) {
     assert.match(html, /2026年12月31日/);
     assert.match(html, /Ctrl Enter 发送/);
     vm.runInContext(web("workbench-messages"), ctx);
-    const header = { querySelector: () => null };
-    const wbMessages = ctx.window.collieWorkbenchMessages;
+    const header = { querySelector: () => null, contains: () => false };
+    const wbMessages = ctx.window.duomuWorkbenchMessages;
     Object.assign(ctx, {
-      $: () => header, esc: String, wbMessages, wbInboxFilter: "all", wbInboxChannel: wbMessages.channel,
+      $: () => header, document: { activeElement: null }, esc: String, wbMessages, wbInboxFilter: "all", wbInboxChannel: wbMessages.channel,
       inboxQuery: "", inboxSearchMatches: new Set(), inboxHelpOpen: false, wbInboxSearchOpen: false,
       wbInboxFilters: { dragging: () => false, capture: noop, mount: noop },
       data: { convs: [], channel_sync: { larkx: { state: "healthy", checked_at: lastYear.toISOString() } } },

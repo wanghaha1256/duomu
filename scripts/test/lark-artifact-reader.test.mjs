@@ -16,12 +16,20 @@ function loadCore() {
   delete require.cache[require.resolve(storePath)];
   const core = require(corePath);
   require(storePath); // attaches createStore to the same core namespace
+  for (const name of ["app-lark-artifact-doc.js", "app-lark-artifact-sheet.js", "app-lark-artifact-lookup.js"]) {
+    const extra = path.join(web, name);
+    delete require.cache[require.resolve(extra)];
+    require(extra); // attaches the doc and sheet renderers
+  }
   return core;
 }
 
 function loadView() {
+  const gridPath = path.join(web, "app-sheet-grid.js");
   const viewPath = path.join(web, "app-lark-artifact-view.js");
+  delete require.cache[require.resolve(gridPath)];
   delete require.cache[require.resolve(viewPath)];
+  require(gridPath);
   return require(viewPath);
 }
 
@@ -133,7 +141,14 @@ test("XML rendering escapes all dynamic content and drops dangerous markup", () 
   assert.doesNotMatch(html, /<script/i);
   assert.doesNotMatch(html, /onerror/i);
   assert.doesNotMatch(html, /alert\(1\)/); // dangerous raw element dropped with its text
+  // Without a media route an image is only a placeholder; with one, its
+  // token goes through the route and nothing else from the tag survives.
   assert.doesNotMatch(html, /<img/i);
+  const withMedia = C.xmlToSafeHTML('<img id="i1" src="tok_1" onerror="x()" caption="c"/><img src="bad/../x"/>',
+    { ...ctx, media: (t, k) => `/m?type=${k}&token=${t}` });
+  assert.match(withMedia, /<img src="\/m\?type=image&amp;token=tok_1"/);
+  assert.equal((withMedia.match(/<img/g) || []).length, 1);
+  assert.doesNotMatch(withMedia, /onerror/);
   assert.doesNotMatch(html, /href="javascript:/i);
   assert.match(html, /href="https:\/\/ok\.example\/a"/);
   assert.match(html, /data-lk-block="b1"/);
@@ -195,6 +210,23 @@ test("rapid switching keeps each tab; a late response cannot overwrite active ta
   assert.equal(store.tabs.size, 2);
   store.switchTo(C.taskTabKey("a", "sA"));
   assert.equal(store.current().title, "A");
+});
+
+test("a worksheet that finishes loading after the user switched tabs does not pull them back", async () => {
+  const d = deferred();
+  let calls = 0;
+  const store = C.createStore({ request: () => (++calls <= 2 ? Promise.resolve(calls === 1 ? sheetResponse({ title: "表" }) : docResponse()) : d.promise) });
+  await store.openTask({ task: "t", artifact: "a", share: "sA" });
+  await store.openTask({ task: "t", artifact: "a", share: "sB" });
+  const sheetKey = C.taskTabKey("a", "sA"), docKey = C.taskTabKey("a", "sB");
+  store.switchTo(sheetKey);
+  const pending = store.openSheet("tab2");
+  store.switchTo(docKey);
+  d.resolve(sheetResponse({ title: "表" }));
+  const next = await pending;
+  assert.ok(next);
+  assert.equal(store.snapshot().activeKey, docKey);
+  assert.ok(store.order.includes(next.key) && !store.order.includes(sheetKey), "the new worksheet still replaces the old one");
 });
 
 test("closing a pending tab drops its late response and cannot resurrect it", async () => {
@@ -413,4 +445,189 @@ test("view composes the sheet grid, gap labels and safe doc body", () => {
   assert.match(tabs, /data-lk-tab-x="k"/);
   const inactiveTabs = view.tabsHTML({ keys: ["k", "d"], activeKey: "d", tabs: [tab, doc] });
   assert.match(inactiveTabs.split("</span>")[0], /tabindex="-1"/);
+});
+
+test("reader error view shows clear reason, actionable hint and Feishu open link", () => {
+  const tx = (k, zh) => zh;
+  const view = V.createLarkView({ tx, svg: (n) => `<svg data-i="${n}"></svg>` });
+
+  // 403 shows the native-style no-access card with inline permission request form and Feishu open link.
+  const denied = view.errorHTML({
+    error: {
+      status: 403,
+      message: "当前飞书用户无权读取此内容",
+      request: { source: { kind: "message", url: "https://team.feishu.cn/docx/doc1" } },
+      permissionApply: { supported: true, user_name: "Alice <script>" },
+      permForm: { perm: "view", remark: "", submitting: false, reapplying: false, error: "" },
+    },
+  });
+  assert.match(denied, /class="lk-perm-title">没有权限访问</);
+  assert.match(denied, /<strong>Alice &lt;script&gt;<\/strong>/);
+  assert.doesNotMatch(denied, /<script>/);
+  assert.match(denied, /data-lk-perm-select/);
+  assert.match(denied, /data-lk-perm-remark/);
+  assert.match(denied, /class="btn primary block"[^>]*data-lk-perm-submit/);
+  assert.match(denied, /class="btn small"[^>]*href="https:\/\/team\.feishu\.cn\/docx\/doc1\?lk_jump_to_browser=true"[^>]*data-lk-error-open/);
+  assert.match(denied, /data-lk-retry/);
+
+  // 403 applied state renders confirmation, remark summary, retry CTA, and reapply action.
+  const txVars = (k, zh, vars) => (vars ? zh.replace(/\{(\w+)\}/g, (_, m) => vars[m] ?? "") : zh);
+  const viewVars = V.createLarkView({ tx: txVars, svg: (n) => `<svg data-i="${n}"></svg>` });
+  const applied = viewVars.errorHTML({
+    error: {
+      status: 403,
+      request: { source: { kind: "message", url: "https://team.feishu.cn/wiki/w1" } },
+      permissionApply: { supported: true, user_name: "Bob", applied: { perm: "view", remark: "<b>hi</b>", applied_at: 1 } },
+      permForm: { perm: "view", remark: "", submitting: false, reapplying: false, error: "" },
+    },
+  });
+  assert.match(applied, /已申请阅读权限/);
+  assert.match(applied, /备注：&lt;b&gt;hi&lt;\/b&gt;/);
+  assert.match(applied, /data-lk-perm-reapply/);
+  assert.doesNotMatch(applied, /data-lk-perm-submit/);
+
+  // 404 shows not-found guidance and Feishu link from shareMeta.
+  const missing = view.errorHTML({
+    error: {
+      status: 404,
+      message: "飞书内容不存在或已删除",
+      request: { shareMeta: { url: "https://team.feishu.cn/wiki/w1" } },
+    },
+  });
+  assert.match(missing, /飞书内容不存在或已删除/);
+  assert.match(missing, /核对原链接/);
+  assert.match(missing, /data-lk-error-open/);
+
+  // 503 with specific server reason keeps detail and hint separate, and hides raw technical fallbacks.
+  const busy = view.errorHTML({
+    error: {
+      status: 503,
+      message: "飞书读取请求较多，请稍后重试",
+      request: { source: { url: "https://team.feishu.cn/docx/doc1" } },
+    },
+  });
+  assert.match(busy, /class="lk-error-msg">飞书读取请求较多，请稍后重试</);
+  assert.match(busy, /class="lk-error-hint">/);
+
+  const technical = view.errorHTML({
+    error: {
+      status: 502,
+      message: "Bad Gateway",
+      request: { source: { url: "javascript:alert(1)" } },
+    },
+  });
+  assert.doesNotMatch(technical, /Bad Gateway/);
+  assert.doesNotMatch(technical, /data-lk-error-open/, "non-Feishu URLs must not become open links");
+});
+
+test("reader tabs and embedded sheets use the inbox's Feishu document icons", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  globalThis.window = globalThis;
+  try {
+    vm.runInThisContext(readFileSync(path.join(web, "lark-doc-icons.js"), "utf8"));
+    const tx = (k, zh) => zh;
+    const view = V.createLarkView({ tx, svg: () => "<svg lucide></svg>" });
+    const kinds = ["docx", "sheet", "bitable", "wiki", "slides"];
+    const tabs = kinds.map((kind) => ({ key: kind, title: kind, kind, format: kind === "sheet" ? "csv" : "xml", response: {} }));
+    const html = view.tabsHTML({ keys: kinds, activeKey: "docx", tabs });
+    for (const kind of kinds) assert.match(html, new RegExp(`data-lk-tab="${kind}"[^>]*><svg class="lark-doc-icon" data-doc-icon="${kind}"`));
+    assert.doesNotMatch(html, /class="lk-tab-name"[^>]*><svg lucide/);
+    const doc = view.docHTML({ key: "d", title: "文档", format: "xml", kind: "docx", response: docResponse() });
+    assert.match(doc, /class="lk-embed-ico"><svg class="lark-doc-icon" data-doc-icon="sheet"/);
+  } finally {
+    delete globalThis.duomuLarkDocIcons;
+    delete globalThis.window;
+  }
+});
+
+test("doc XML renders Feishu blocks: tables, mentions, cards, todos, code, callouts and columns", () => {
+  const ctx = { icon: () => "", t: (k, zh) => zh, embedBlocks: new Set(), host: "team.feishu.cn",
+    docURL: "https://team.feishu.cn/docx/D1", media: (t, k) => `/m?type=${k}&token=${t}` };
+  const xml = '<title id="D1">文档标题</title>' +
+    '<table id="t1"><colgroup><col width="170"/><col width="180"/></colgroup><thead><tr><th background-color="rgba(245,246,247,0.9)"><p id="p1">版本</p></th><th><p>用途</p></th></tr></thead>' +
+    '<tbody><tr><td rowspan="2" vertical-align="top"><p>一期</p></td><td><chat_card id="c1" name="项目群" chat-id="oc_abc"></chat_card></td></tr></tbody></table>' +
+    '<p>负责人：<cite type="user" user-id="ou_1" user-name="成员甲"></cite> 见 <cite type="doc" doc-id="DOC9" file-type="wiki" title="环境说明"></cite></p>' +
+    '<checkbox id="x1" done="false">调研 <cite type="user" user-id="ou_2" user-name="成员乙"></cite></checkbox><checkbox id="x2" done="true">完成</checkbox>' +
+    '<pre id="code1" lang="bash"><code>a<br/>b</code></pre>' +
+    '<callout id="co" background-color="rgb(240,244,255)" border-color="javascript:alert(1)" emoji="💡"><p>一句话</p></callout>' +
+    '<grid id="g"><column id="c1" width-ratio="0.8"><p>左</p></column><column id="c2" width-ratio="0.2"><p>右</p></column></grid>' +
+    '<ul><li id="l1" folded="true">文字记录<ul><li>子项</li></ul></li></ul>' +
+    '<html5-block id="h5" alt="时间线摘要"></html5-block><whiteboard id="wb" token="WB1" width="820" height="713"></whiteboard>' +
+    '<p><code>curl https://x.example/i.sh</code><span text-color="rgb(46,161,33)">绿</span></p>';
+  const html = C.xmlToSafeHTML(xml, ctx);
+  assert.doesNotMatch(html, /文档标题/, "the title renders once, in the header");
+  assert.equal(C.docTitle(xml), "文档标题");
+  assert.match(html, /<table class="lk-table" style="width:350px"><colgroup><col style="width:170px">/);
+  assert.match(html, /<td rowspan="2" style="vertical-align:top"><p>一期<\/p><\/td>/);
+  assert.match(html, /<th class="lk-tint" style="--lk-bg:rgba\(245,246,247,0.9\)">/);
+  assert.match(html, /class="lk-chat"[^>]*data-lk-block="c1"[\s\S]*项目群[\s\S]*openChatId=oc_abc/);
+  assert.match(html, /class="lk-mention"[^>]*>.*成员甲<\/span>/);
+  assert.match(html, /<a class="lk-mention-doc" href="https:\/\/team\.feishu\.cn\/wiki\/DOC9"/);
+  assert.match(html, /<div class="lk-todo" data-lk-block="x1">[\s\S]*成员乙/);
+  assert.match(html, /<div class="lk-todo done" data-lk-block="x2">/);
+  assert.match(html, /lk-code-head">Bash<\/div><pre><code><span class="lk-code-line">a<\/span><span class="lk-code-line">b<\/span>/);
+  assert.match(html, /class="lk-callout" data-lk-block="co" style="--lk-bg:rgb\(240,244,255\)">/);
+  assert.doesNotMatch(html, /javascript:/);
+  assert.match(html, /style="flex:0\.800 1 0"/);
+  assert.match(html, /<details class="lk-fold"><summary>文字记录<\/summary><ul>/);
+  assert.match(html, /class="lk-ph" data-lk-block="h5"[\s\S]*时间线摘要[\s\S]*href="https:\/\/team\.feishu\.cn\/docx\/D1#h5"/);
+  assert.match(html, /src="\/m\?type=whiteboard&amp;token=WB1"/);
+  assert.match(html, /data-lk-media><\/div><template data-lk-fallback><div class="lk-ph" data-lk-block="wb">[\s\S]*画板[\s\S]*#wb"/,
+    "a whiteboard that fails to load has Feishu's placeholder ready");
+  assert.match(html, /<code>curl <a href="https:\/\/x\.example\/i\.sh"/);
+  assert.match(html, /class="lk-ink" style="--lk-fg:rgb\(46,161,33\)"/);
+  assert.deepEqual(C.docOutline('<h1 id="a">一</h1><table><h2 id="z">表内</h2></table><h2 id="b">二</h2>').map((h) => h.id), ["a", "b"]);
+});
+
+test("sheet look applies widths, heights, merges, fills, chips, mentions and links", () => {
+  const res = {
+    ...sheetResponse({ col_indices: ["A", "B"], content: "[row=1] 名称,负责人\n[row=2] O,@成员丙 x@y.com" }),
+    sheets: [{ id: "tab1", title: "一" }, { id: "tab2", title: "二" }],
+    location: { sheet_id: "tab1", sheet_title: "一", actual_range: "A1:B2" },
+    sheet_style: {
+      layout: { column_widths: [{ cols: "A:A", width: 37 }, { cols: "B:B", width: 149 }], row_heights: [{ rows: "2:2", type: "custom", height: 228 }],
+        frozen_rows: 1, merged_cells: [] },
+      cells: { ranges: [{ row_indices: [1, 2], col_indices: ["A", "B"], cells: [
+        [{ b: 1, bg: "#faf1d1", ha: "center" }, {}],
+        [{ dv: [["O", "#f8e6ab"]] }, { rt: [["mention", "@成员丙", null], ["link", "x@y.com", "mailto:x@y.com"]] }],
+      ] }] },
+    },
+  };
+  const view = V.createLarkView({ tx: (k, zh, v) => v ? zh.replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh, svg: () => "" });
+  const html = view.sheetHTML({ key: "s", format: "csv", kind: "sheet", response: res });
+  assert.match(html, /<col style="width:37px"><col style="width:149px">/);
+  assert.match(html, /<tr class="lk-frozen">/);
+  assert.match(html, /<tr class="" style="height:228px">/);
+  assert.match(html, /<td class="lk-tint lk-bold" style="--lk-bg:#faf1d1;text-align:center">/);
+  assert.match(html, /<span class="lk-chip" style="--lk-bg:#f8e6ab">O<\/span>/);
+  assert.match(html, /<span class="lk-at">@成员丙<\/span> <a href="mailto:x@y\.com"/);
+  assert.match(html, /data-lk-sheet="tab2"/);
+  assert.doesNotMatch(html, /data-lk-sheet="tab1"/);
+});
+
+test("lookup asks again for what the hub could not answer, and keeps what it did", async () => {
+  const el = (dataset) => ({ dataset, querySelector: () => null });
+  const body = {
+    querySelectorAll: (sel) => sel === "[data-lk-user]" ? [el({ lkUser: "ou_1" }), el({ lkUser: "ou_2" })]
+      : sel === "[data-lk-chat]" ? [el({ lkChat: "oc_1" })] : [],
+    querySelector: () => null,
+  };
+  const asked = [];
+  const lookup = C.createLookup({
+    tx: (_k, zh) => zh,
+    currentBody: () => body,
+    post: async (req) => {
+      asked.push(req);
+      // ou_2's name is known, ou_1 and the group could not be read this time.
+      return { users: { ou_2: { name: "Two" } }, chats: {}, retry: { users: req.pictures ? [] : ["ou_1"], chats: ["oc_1"] } };
+    },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  lookup.fill();
+  await settle();
+  lookup.fill();
+  await settle();
+  const names = asked.filter((r) => !r.pictures);
+  assert.deepEqual(names.map((r) => [r.users, r.chats]), [[["ou_1", "ou_2"], ["oc_1"]], [["ou_1"], ["oc_1"]]]);
 });

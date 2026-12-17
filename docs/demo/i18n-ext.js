@@ -1,7 +1,7 @@
-/* Collie i18n dictionary — extensions, markets, Lark bot settings, and built-in manifest localizers. */
+/* Duomu i18n dictionary — extensions, markets, Lark bot settings, and built-in manifest localizers. */
 (() => {
   "use strict";
-  const I = globalThis.CollieI18n;
+  const I = globalThis.DuomuI18n;
   if (!I) return;
 
   I.add({
@@ -64,7 +64,7 @@
 
     // Actions, config, avatar, runtime, notes
     "ext.actionsTitle": ["给 agent 的动作", "Actions for Agents"],
-    "ext.actionsHint": ["agent 用 <code>collie ext do {id} &lt;动作&gt;</code> 调用。", "Agents call these with <code>collie ext do {id} &lt;action&gt;</code>."],
+    "ext.actionsHint": ["agent 用 <code>duomu ext do {id} &lt;动作&gt;</code> 调用。", "Agents call these with <code>duomu ext do {id} &lt;action&gt;</code>."],
     "ext.tagWrites": ["会改动", "Modifies state"],
     "ext.tagDestructive": ["破坏性", "Destructive"],
     "ext.tagPossiblyDestructive": ["可能破坏", "Possibly destructive"],
@@ -109,7 +109,7 @@
     "ext.loginTimeout": ["等待扩展启动超时，请检查扩展状态后重试", "Timed out waiting for extension to start; check its status and retry"],
 
     // Hooks list & subpages
-    "ext.hooksIntro": ["接上飞书、微信，就能在那边和 Collie 对话；有的扩展还能让 agent 多做些事。扩展默认都关着，点进去开启、登录后才生效。", "Connect Feishu, WeChat, and more to chat with Collie there or give agents new capabilities. Extensions start disabled—open one to enable and sign in."],
+    "ext.hooksIntro": ["接上飞书、微信，就能在那边和 Duomu 对话；有的扩展还能让 agent 多做些事。扩展默认都关着，点进去开启、登录后才生效。", "Connect Feishu, WeChat, and more to chat with Duomu there or give agents new capabilities. Extensions start disabled—open one to enable and sign in."],
     "ext.sectionTitle": ["扩展", "Extensions"],
     "ext.emptyList": ["没有可用的扩展", "No extensions available"],
     "ext.loadListFail": ["读取扩展列表失败：{err}", "Failed to load extensions: {err}"],
@@ -167,12 +167,12 @@
     "ext.otherTriggerEnabled": ["他人定向唤起", "Directed triggers from others"],
     "ext.otherTriggerEnabledHint": ["开启后，他人的裸触发词不再唤起你：使用他人唤起词（群聊/文档 @我 + /aiq 或 /aiq + @我、私聊 /aiq）无需先开单会话权限，仍按非本人受限规则执行；普通 /ai（群聊/文档需真 @你）仍需先开会话处理与任何人；自己的触发方式不变", "When enabled, others cannot use the bare main trigger: using the trigger prefix for others (groups/docs: @me + /aiq or /aiq + @me; DMs: /aiq) works without enabling per-chat permissions while staying in non-owner restricted mode; the main /ai trigger (requiring a real @mention in groups/docs) still requires per-chat handling and \"anyone\" enabled. Your own triggers stay unchanged."],
     "ext.workingReactionLabel": ["回应表情", "Working reaction"],
-    "ext.workingReactionHint": ["Collie 开始处理时加到飞书消息上；默认 OnIt（在做了）", "Added to the Feishu message when Collie starts working; defaults to OnIt"],
+    "ext.workingReactionHint": ["Duomu 开始处理时加到飞书消息上；默认 OnIt（在做了）", "Added to the Feishu message when Duomu starts working; defaults to OnIt"],
     "ext.workingReactionGrid": ["飞书回应表情", "Feishu reaction emoji"],
     "ext.selfMentionLabel": ["@自己唤起", "Trigger on @self"],
     "ext.selfMentionHint": ["你在消息里 @ 自己，也算唤起 agent。", "Mentioning yourself in a message also triggers the agent."],
     "ext.footerLabel": ["回复尾标", "Reply footer"],
-    "ext.footerHint": ["留空用默认。可用：{agent} {model} {effort} {elapsed} 耗时 {machine} 电脑 {worker} {ctx} 上下文 {time} {by} 谁唤起的。尾标也用来认出 Collie 自己发的消息", "Leave blank for default. Tokens: {agent} {model} {effort} {elapsed} {machine} {worker} {ctx} {time} {by}. Also used to identify Collie's own replies."],
+    "ext.footerHint": ["留空用默认。可用：{agent} {model} {effort} {elapsed} 耗时 {machine} 电脑 {worker} {ctx} 上下文 {time} {by} 谁唤起的。尾标也用来认出 Duomu 自己发的消息", "Leave blank for default. Tokens: {agent} {model} {effort} {elapsed} {machine} {worker} {ctx} {time} {by}. Also used to identify Duomu's own replies."],
     "ext.marketUpdatePill": ["可更新 · 已装 {ver}", "Update · v{ver} installed"],
     "ext.marketInstalled": ["已安装", "Installed"],
     "ext.marketInstall": ["安装", "Install"],
@@ -356,7 +356,7 @@
     larkx: {
       label: "Feishu",
       name: "Feishu (as yourself)",
-      description: "Chat with agents using your own Feishu account: scan to sign in and chats appear in Inbox. Start any message with the trigger prefix and Collie replies as you with a footer.",
+      description: "Chat with agents using your own Feishu account: scan to sign in and chats appear in Inbox. Start any message with the trigger prefix and Duomu replies as you with a footer.",
       warning: "Uses Feishu web APIs which may break after upstream changes; sign-in stays on the host computer. Check company policy before using a work account.",
       props: {
         region: { title: "Region", description: "Changing region requires scanning again; sessions are region-specific.", labels: ["Feishu", "Lark (International)"] },
@@ -371,14 +371,14 @@
         hide_meego_story: { title: "Hide Meego story sync groups", description: "Groups created by Meego for stories (matched by description link or title prefix)." },
         hide_meego_bug: { title: "Hide Meego bug sync groups", description: "Groups created by Meego for bugs (matched by description link or title prefix)." },
         main_pending_chat: { title: "Show direct chats and @me unread in the main chat pending list", description: "Feishu direct chat unread and group messages mentioning you join the main chat pending bar and clear-all sheet; ordinary group unread and muted chats stay out. When off, no Feishu items appear there and no related calls are made." },
+        show_recalled: { title: "Show recalled messages", description: "Recalled messages stay in place with their original content, marked as recalled. The computer running the extension keeps originals locally for 7 days, even while this is off; they are never uploaded." },
         main_pending_doc: { title: "Show document comment unread in the main chat pending list", description: "Feishu document comment unread joins the main chat pending bar and clear-all sheet; clearing a document only marks its notifications read and syncs that to Feishu, never sends a reply. When off, it stays out." },
-        rule_reaction: { title: "Let message reply rules react with an emoji", description: "Message reply rules set to \"React with emoji\" add an emoji reaction to the matched Feishu message as you. When off, such rules only record the match." },
       },
       actions: {
         get_personal_tone: "Read the current Feishu personal tone setting (read-only).",
         set_personal_tone: "Update or incrementally append to the Feishu personal tone setting without restarting the Feishu extension.",
-        list_chats: "List Feishu DMs, groups, and document conversations known to Collie; not a complete Feishu group directory.",
-        search_messages: "Search Feishu inbox messages retained by Collie; this is not a Feishu-wide message search.",
+        list_chats: "List Feishu DMs, groups, and document conversations known to Duomu; not a complete Feishu group directory.",
+        search_messages: "Search Feishu inbox messages retained by Duomu; this is not a Feishu-wide message search.",
         draft_message: "Draft a reply from recent messages with the existing AI reply flow. Generates only a draft and never sends it.",
         get_draft: "Read the status and text of an AI reply draft by ID without sending it.",
         get_chat: "Read live metadata, name, and unread state for a Feishu conversation.",
@@ -409,8 +409,8 @@
     wechat: {
       label: "WeChat",
       name: "WeChat",
-      description: "Chat with Collie on WeChat: scan to link a WeChat bot. Messages you send it go to Collie and replies return to WeChat via the official iLink API (only processes your own messages).",
-      warning: "WeChat limit: for each message you send, Collie can send up to 10 replies within 23 hours (segments, images, and progress count). Later replies wait for your next message.",
+      description: "Chat with Duomu on WeChat: scan to link a WeChat bot. Messages you send it go to Duomu and replies return to WeChat via the official iLink API (only processes your own messages).",
+      warning: "WeChat limit: for each message you send, Duomu can send up to 10 replies within 23 hours (segments, images, and progress count). Later replies wait for your next message.",
       props: {
         conversation_name: { title: "Nickname", description: "Shown in Duomu's WeChat conversation. Leave blank for default." },
       },
@@ -428,12 +428,12 @@
     "lark-bot": {
       label: "Feishu Bot",
       name: "Feishu Bot",
-      description: "Connect one or more Feishu bot apps to chat with Collie or a dedicated agent in DMs and groups.",
+      description: "Connect one or more Feishu bot apps to chat with Duomu or a dedicated agent in DMs and groups.",
     },
     github: {
       label: "GitHub",
       name: "GitHub",
-      description: "Sync PR review requests, assignments, CI failures, mentions, and new issues into Inbox, with one-click commenting or delegation to Collie.",
+      description: "Sync PR review requests, assignments, CI failures, mentions, and new issues into Inbox, with one-click commenting or delegation to Duomu.",
       props: {
         read_back: { title: "Sync read status to GitHub", description: "Marking items read in Duomu also marks corresponding GitHub notifications as read." },
       },

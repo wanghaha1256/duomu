@@ -3,7 +3,7 @@
 (() => {
   "use strict";
 
-  const MAX_MB = 25; // maxUpload in internal/collie/upload.go
+  const MAX_MB = 25; // maxUpload in internal/duomu/upload.go
   const MAX_BYTES = MAX_MB * 1024 * 1024;
   const LIFETIME = 30 * 60 * 1000;
   const DRAFT_AGE = 14 * 24 * 60 * 60 * 1000;
@@ -68,7 +68,7 @@
     return new Promise((resolve, reject) => {
       let result;
       tx.oncomplete = () => resolve(result);
-      tx.onabort = () => reject(tx.error || new Error(globalThis.CollieI18n?.t("share.storageAborted") ?? "本机存储操作中断"));
+      tx.onabort = () => reject(tx.error || new Error(globalThis.DuomuI18n?.t("share.storageAborted") ?? "本机存储操作中断"));
       run((name) => tx.objectStore(name), (value) => { result = value; });
     });
   }
@@ -275,7 +275,7 @@
     });
   });
 
-  globalThis.collieShareStorage = {
+  globalThis.duomuShareStorage = {
     MAX_MB, LIFETIME, shareItems, prune, putShare, getShare, updateShare, deleteShare, epoch, clear,
     draftKey, untangleMachine, newID, emptyDraft, hasDraft, draftQuotesDiffer, draftPastesDiffer, draftIndex, draftMeta, getDraft, writeDraft, pruneDrafts, expiredDrafts, orphanDeadline, mergeText, patchDraft,
   };

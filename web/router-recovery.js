@@ -1,6 +1,6 @@
 /* Router recovery presentation shared by the main chat and the topic reader.
    Hub-side recoverable notices all carry the SWITCH_RETRY_MARKER hint (see
-   formatRouterErrorNotice in internal/collie); keeping the marker check and
+   formatRouterErrorNotice in internal/duomu); keeping the marker check and
    button markup in one place means a copy change cannot silently drop the
    action on one surface. Loaded before topics.js and the app modules. */
 (() => {
@@ -15,7 +15,7 @@
   }
 
   function switchRetryButton(esc) {
-    const label = globalThis.CollieI18n?.t("chat.switchRetry") ?? SWITCH_RETRY_MARKER;
+    const label = globalThis.DuomuI18n?.t("chat.switchRetry") ?? SWITCH_RETRY_MARKER;
     return `<div class="router-recovery-actions">`
       + `<button type="button" class="btn small ghost" data-router-picker="recovery">${esc(label)}</button></div>`;
   }
@@ -35,7 +35,7 @@
       + `<div>${linkEventText(tag, text)}${switchRetryButton(esc)}</div></div>`;
   }
 
-  window.collieRouterRecovery = {
+  window.duomuRouterRecovery = {
     SWITCH_RETRY_MARKER,
     hasSwitchRetryHint,
     switchRetryButton,

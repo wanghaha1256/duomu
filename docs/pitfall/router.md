@@ -1,4 +1,4 @@
-# Router（Collie 本体）的坑
+# Router（Duomu 本体）的坑
 
 ## 看不到 Router ≠ Router 没了
 
@@ -10,7 +10,7 @@ hub 的 `agent.list` 跨机器合并：没连上（或这次没答）的电脑�
 
 手动切换电脑时，已断连的旧电脑或超过离线宽限期仍未应答的旧电脑可跳过交接。Hub 用已保存的记忆启动新会话，并在聊天里提示已跳过旧机同步。旧电脑在切换前恢复应答时，仍先交接与同步记忆再切换。离线迁出后，旧电脑恢复应答时会回收旧 Router。投递和迟到回执按电脑、目录和会话名称定位当前 Router。暂停投递会取消尚未开始的交接，已经开始写记忆的交接可以继续完成。
 
-代码见 `internal/collie/router_name.go` 和 `internal/collie/super_router.go` 的 `ensureRouter`。
+代码见 `internal/duomu/router_name.go` 和 `internal/duomu/super_router.go` 的 `ensureRouter`。
 
 ## 系统错误先给能处理的一方
 
@@ -21,31 +21,36 @@ hub 的 `agent.list` 跨机器合并：没连上（或这次没答）的电脑�
 - 要判断的（worker 没起来、agent 报额度/登录错误、alias 用不了）：作为 spawn 的返回或 `ingest` 事件交给 Router，Router 重试或用一句话告诉人。
 - spawn 的名字被 herdr 里别的 agent 占了：自动换 `名字-2`…，返回里的 `worker` 是实际名字；被正在跑的 worker 占了就报错并给出可用名字。
 
-代码：`internal/collie/self_heal.go`。
+代码：`internal/duomu/self_heal.go`。
 
 ## 做梦的清理要找对电脑
 
-Collie 和做梦都跑在 `router_machine` 上，workspace ID 带 `@电脑` 后缀。清理只看 hub 本机的 herdr，就关不掉那台电脑上上一次做梦的会话：它一直占着名字 `collie-dream`，之后每次新起的做梦 agent 都改名失败，失败的 workspace 也会一个个留下（11-26）。
+Duomu 和做梦都跑在 `router_machine` 上，workspace ID 带 `@电脑` 后缀。清理只看 hub 本机的 herdr，就关不掉那台电脑上上一次做梦的会话：它一直占着名字 `collie-dream`，之后每次新起的做梦 agent 都改名失败，失败的 workspace 也会一个个留下（11-26）。
 
 - 按标签关 workspace 时带上电脑：开始做梦前关旧 Router 所在和这次要跑的那台，结束时关这次做梦跑的那台（记在 `dreamRun.machine`）。
 - 开始前再按名字清一遍：那台电脑上还叫 `collie-dream` 的 agent，不管 workspace 标签是什么都关掉。
 - agent 起来但没能启动或改名时，关掉刚建的 workspace。
 
-代码：`closeWorkspaces`、`closeOldDreams`、`StartDream`（`internal/collie/dream.go`）。
+代码：`closeWorkspaces`、`closeOldDreams`、`StartDream`（`internal/duomu/dream.go`）。
 
 ## Dream 的技能候选
 
 - 创建候选按日志短标题去重，Hub 写入 SQLite。每天本地时间 09:00–18:00 有候选才会发一张主聊卡，同一时间仅保留一张待选卡。白天跳过或批准一次即可关闭该批，随后出现的新候选等下一次发卡。
-- 后续日志的「已落地 skill」或同名的「可改进 skill」会关闭对应候选。若卡上还有待选项，只保留剩余项。候选卡不进入每天的待办提醒。实现见 `internal/collie/dream_skills.go`。
+- 后续日志的「已落地 skill」或同名的「可改进 skill」会关闭对应候选。若卡上还有待选项，只保留剩余项。候选卡不进入每天的待办提醒。实现见 `internal/duomu/dream_skills.go`。
 
 ## Worker 活动和任务索引
 
-- Worker 从实际结束起在界面快照保留 12 小时，在 `collie list` 保留 24 小时。没有结束时间的旧记录按创建时间计算。
-- `collie show WORKER` 的 `last active` 取最近的创建、回报或会话记录更新时间。会话有原生计划时，`progress` 显示已完成步数和当前步骤。没有会话记录或电脑离线时，仍可查看现有状态、回报和终端入口。这两个信号可用于检查推进情况，验收仍以结果证据为准。
-- Hub 从任务跟进注册表生成 `router/memory/tasks/index.md`，列出开放任务、绑定 Worker、待决事项和下次检查时间。用 `collie task` 更新跟进状态。已有同名任务文件会保留，索引在该路径可用后生成。
+- Worker 从实际结束起在界面快照保留 12 小时，在 `duomu list` 保留 24 小时。没有结束时间的旧记录按创建时间计算。
+- `duomu show WORKER` 的 `last active` 取最近的创建、回报或会话记录更新时间。会话有原生计划时，`progress` 显示已完成步数和当前步骤。没有会话记录或电脑离线时，仍可查看现有状态、回报和终端入口。这两个信号可用于检查推进情况，验收仍以结果证据为准。
+- Hub 从任务跟进注册表生成 `router/memory/tasks/index.md`，列出开放任务、绑定 Worker、待决事项和下次检查时间。用 `duomu task` 更新跟进状态。已有同名任务文件会保留，索引在该路径可用后生成。
 - 交接完成和 Dream 收尾时记录记忆体积审计，包括启动时加载的记忆总字节数、生成的索引大小，以及超过体积预算的任务和笔记。
 
 ## 功能开关与人消息账本
 
-- `ROUTER.md` 显示知识库和工作台当前状态；启用时指向相应 `collie help`，禁用时主题只报告未启用。状态变化走现有 Router 重读流程，远端在同步后通知。
-- `collie ledger add --re` 及 `collie ledger list --re` 通过 Hub 将可识别的聊天投递 `t…` 对齐到条目 `e…`。历史记录不迁移；若 Hub 已清理对应投递记录，账本仍可用原 ID 查找，不按编号或内容猜测关联。不带 `--re` 的列表仍只读本地账本。
+- `ROUTER.md` 显示知识库和工作台当前状态；启用时指向相应 `duomu help`，禁用时主题只报告未启用。状态变化走现有 Router 重读流程，远端在同步后通知。
+- `duomu ledger add --re` 及 `duomu ledger list --re` 通过 Hub 将可识别的聊天投递 `t…` 对齐到条目 `e…`。历史记录不迁移；若 Hub 已清理对应投递记录，账本仍可用原 ID 查找，不按编号或内容猜测关联。不带 `--re` 的列表仍只读本地账本。
+
+## 主对话附件
+
+- 主对话、话题、收件箱「发给 Duomu」和分享到主对话的附件都传到 Router 当前所在的电脑（`sup.router.machine`），Router 直接读；不要再跟「派到」的电脑走，Router 在别的电脑时会读不到。
+- Router 用 `spawn` / `send` 把 `uploads/<日期>/` 下的路径交给别的电脑上的 worker 时，hub 先把文件复制到那台电脑的 uploads，再把路径换成那边的（`internal/duomu/super_attachments.go`）。只复制对方 uploads 目录里的文件（`/api/file?uploads=1`），超过 25 MB 不复制；同一台电脑不复制；复制失败保留原路径。

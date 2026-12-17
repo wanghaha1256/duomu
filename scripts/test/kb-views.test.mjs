@@ -57,7 +57,7 @@ function harness(sup = { kb: true, kb_status: "on" }) {
     replaceHash() {},
   };
   const sandbox = {
-    collieApp: { register: (fn) => { modules.push(fn); } },
+    duomuApp: { register: (fn) => { modules.push(fn); } },
     addEventListener() {},
     document: {
       addEventListener(type, fn) { if (type === "click") clickHandlers.push(fn); },
@@ -71,22 +71,22 @@ function harness(sup = { kb: true, kb_status: "on" }) {
     setTimeout, clearTimeout, URLSearchParams,
     // Inbox renderers are exercised by their own tests; these stubs only
     // mark which shared piece drew each part of the archive.
-    collieExt: {
+    duomuExt: {
       avatar: (c, title) => `<span class="inbox-ava" data-ext="${c.ext}" data-kind="${c.kind}" title="${title}"></span>`,
       shortTime: (at) => `short(${at})`,
       dayLabel: (at) => String(at).slice(0, 10),
       archivedMessagesHTML: (c, msgs) => msgs.map((m) => `<li data-ext="${c.ext}" data-mine="${!!m.mine}">${m.view ? m.view.kind : `plain(${m.text})`}</li>`).join(""),
     },
-    collieInboxLarkRender: { summary: (m) => `lark(${m.text.replace(/\s+/g, " ")})` },
-    collieWorkbench: { moduleIcon: (m) => `[${m.icon}]`, moduleHref: (m) => `#/wb/${m.id}` },
+    duomuInboxLarkRender: { summary: (m) => `lark(${m.text.replace(/\s+/g, " ")})` },
+    duomuWorkbench: { moduleIcon: (m) => `[${m.icon}]`, moduleHref: (m) => `#/wb/${m.id}` },
   };
   shared.fullTime = (at) => `full(${at})`;
   shared.hhmm = (at) => `hhmm(${at})`;
   shared.normMsg = (t) => String(t || "").replace(/\s+/g, " ").trim();
   shared.inboxPendingHref = (c) => `#/inbox/${c.ext}/${c.id.slice(c.ext.length + 1)}`;
   const modules = [];
-  sandbox.globalThis.CollieI18n = makeI18n();
-  sandbox.window.collieI18n = sandbox.globalThis.CollieI18n;
+  sandbox.globalThis.DuomuI18n = makeI18n();
+  sandbox.window.duomuI18n = sandbox.globalThis.DuomuI18n;
   vm.runInNewContext(readWeb("i18n-kb.js"), sandbox);
   vm.runInNewContext(readWeb("kb-map-layout.js"), sandbox);
   for (const file of ["app-kb.js", "app-kb-library.js", "app-kb-detail.js", "app-kb-map.js", "app-kb-map-panel.js", "app-kb-map-topics.js", "app-kb-settings.js", "app-kb-placement.js", "app-kb-settings-page.js"]) {
@@ -123,8 +123,9 @@ test("the library renders pinned, active and stale groups without internal ids",
   assert.match(html, /Pinned/);
   assert.match(html, /Stale/);
   assert.match(html, /data-kb-open="proj-1"/);
-  // Private raw material carries the Private badge, and no raw object_id leaks as a label.
-  assert.match(html, /Private/);
+  // Public derived archives carry the Public badge (private default is quiet in the list), and no raw object_id leaks as a label.
+  assert.match(html, /Public/);
+  assert.doesNotMatch(html, /Private/);
   assert.doesNotMatch(html, /chat-1</);
 });
 
@@ -191,6 +192,7 @@ test("a stale detail response cannot overwrite the newest selected entry", async
   const html = hosts.get("kb-detail-col").innerHTML;
   assert.match(html, /Latest B/);
   assert.doesNotMatch(html, /Stale A/);
+  assert.equal(shared.kbState.detail.has(stale.object_id), false, "an older detail request cannot repopulate the cache");
 });
 
 function kbArchiveSwitchHarness() {
@@ -235,8 +237,15 @@ test("unlink and reallow stay bound to the rendered archive after selection move
   const renderingB = ctx.renderB();
   ctx.shared.kbState.selectedId = "b";
   await renderingB;
+  const { detail } = ctx.shared.kbState;
+  detail.set("c", { links: [] });
+  detail.set("d", { links: [] });
   await ctx.click(oldUnlink);
   await ctx.click(oldReallow);
+  assert.equal(detail.has("a"), false, "both corrections evict the rendered endpoint");
+  assert.equal(detail.has("c"), false, "unlink evicts the opposite endpoint");
+  assert.equal(detail.has("d"), false, "reallow evicts the opposite endpoint");
+  assert.equal(detail.has("b"), true, "a different selected archive keeps its cache");
 
   const exclude = ctx.calls.find(([path]) => path === "/api/kb/links/exclude");
   assert.ok(exclude, "unlink request was sent");
@@ -405,9 +414,10 @@ test("detail sources draw each original message with its conversation avatar and
   await shared.renderKBDetail("chat-9");
   const html = hosts.get("kb-detail-col").innerHTML;
   const rows = html.match(/<a class="kb-src-row" href="#\/inbox\/larkx\/g1">/g) || [];
-  assert.equal(rows.length, 2, "every source links back to its inbox conversation");
+  assert.equal(rows.length, 1, "multiple messages from one conversation fold into one conversation header");
+  assert.match(html, /2 messages/);
   assert.match(html, /<span class="inbox-ava" data-ext="larkx" data-kind="group" title="Lark"><\/span>/);
-  assert.match(html, /Lin：lark\(cut the branch - step one\)/, "the row previews sender and content with the inbox summary");
+  assert.match(html, /Lin：lark\(cut the branch - step one\)/, "the grouped details list preserves sender and content with the inbox summary");
   assert.match(html, /short\(2026-12-11T10:05:00Z\)/);
   assert.doesNotMatch(html, /data-ico="link"/, "the generic link icon is gone");
   // The excerpt is drawn by the inbox thread renderer, one conversation run.
@@ -515,7 +525,7 @@ test("raw entries with a bare protocol title render a readable label", () => {
   assert.equal(h.entryDisplayTitle(derived), "T", "derived archives are never rewritten");
 });
 
-test("ask Collie routes to the main chat and prefills the archive summary", async () => {
+test("ask Duomu routes to the main chat and prefills the archive summary", async () => {
   const { shared } = harness();
   const appended = [];
   let routed = false;
@@ -531,7 +541,7 @@ test("ask Collie routes to the main chat and prefills the archive summary", asyn
   });
   shared.kbState.detail.set("proj-1", { entry: sampleEntries[0], summary: "archive body", provenance: [], links: [] });
   shared.kbState.selectedId = "proj-1";
-  await shared.kbAskCollie(shared.kbState.detail.get("proj-1"));
+  await shared.kbAskDuomu(shared.kbState.detail.get("proj-1"));
   assert.equal(hashed, "#/collie");
   assert.ok(routed);
   assert.match(appended[0], /Atlas/);
@@ -617,4 +627,104 @@ test("opening the excerpt reads back text-only Feishu lines once and redraws the
   assert.match(card.innerHTML, /short\(2026-12-11T10:00:00Z\)/, "the source row gains the real send time");
   await onToggle();
   assert.equal(calls.filter(([p]) => p === "/api/kb/entries/chat-6/sources/recover").length, 2, "read back only once");
+});
+
+test("library reuses inbox filter rail with real counts and paginates via load-more", async () => {
+  const { shared, hosts, routes, calls } = harness();
+  const page1 = [{ object_id: "p1", kind: "project", title: "Alpha", one_line: "Ship v2", project_status: "active", importance: "P0", tags: ["core"], status: "active", private: false, updated_at: 100 }];
+  const page2 = [{ object_id: "p2", kind: "project", title: "Beta", status: "active", private: false, updated_at: 90 }];
+  routes["/api/kb/entries"] = () => ({ entries: page1, total: 2, has_more: true, counts: { all: 12, project: 5, topic: 2, chat: 3, doc: 1, person: 1 } });
+  routes["/api/kb/entries?offset=1"] = () => ({ entries: page2, total: 2, has_more: false, counts: { all: 12, project: 5, topic: 2, chat: 3, doc: 1, person: 1 } });
+  routes["/api/kb/entries/p1"] = () => ({ entry: page1[0], meta: { one_line: "Ship v2", goal: "Cut latency", my_role: "Lead", project_status: "active", importance: "P0", tags: ["core"] }, provenance: [], links: [] });
+  routes["/api/kb/entries/p1/summary"] = () => ({ summary: "## Goal\nCut latency\n\n## Risks\nNone" });
+  routes["/api/kb/entries/p1/timeline"] = () => ({ entries: [{ log_id: 1, created_at: 100, source_name: "Sync chat", entry_text: "Landed phase 1" }] });
+  await shared.renderKBLibrary();
+  await shared.renderKBDetail("p1");
+  const shellHTML = hosts.get("auto-body").innerHTML;
+  assert.match(shellHTML, /class="inbox-filter-rail kb-filter-rail"/);
+  assert.match(shellHTML, /class="inbox-chip on" data-kb-kind="all" data-inbox-sub="all"/);
+  assert.match(shellHTML, /class="inbox-nav-n">12</);
+  const listHTML = hosts.get("kb-list-scroll").innerHTML;
+  assert.match(listHTML, /kb-tile t-p0/);
+  assert.match(listHTML, /kb-entry-sum">Ship v2</);
+  assert.match(listHTML, /data-kb-load-more/);
+  const detailHTML = hosts.get("kb-detail-col").innerHTML;
+  assert.match(detailHTML, /kb-facts/);
+  assert.match(detailHTML, /Cut latency/);
+  assert.match(detailHTML, /kb-tl-row/);
+  assert.match(detailHTML, /Landed phase 1/);
+  assert.match(detailHTML, /kb-folded">Not mentioned: Risks</);
+  await shared.refreshKBEntries({ append: true, preserveSelection: true });
+  shared.patchKBListBody();
+  assert.match(hosts.get("kb-list-scroll").innerHTML, /data-kb-open="p2"/);
+  assert.ok(calls.some(([p]) => p === "/api/kb/entries?offset=1"));
+});
+
+test("detail renders typed links grouped by kind without topic fallback and structured topic points", async () => {
+  const { shared, hosts, routes } = harness();
+  const topic = { object_id: "t-1", kind: "topic", title: "Storage", status: "active", private: false, updated_at: 200 };
+  const peopleLinks = Array.from({ length: 14 }, (_, i) => ({
+    from: "t-1", to: `u-${i}`, target_id: `u-${i}`, direction: "out", relation: "member", state: "active",
+    kind: "person", title: `Person ${i}`,
+  }));
+  routes["/api/kb/entries"] = () => ({ entries: [topic] });
+  routes["/api/kb/entries/t-1"] = () => ({
+    entry: topic, meta: { one_line: "WAL & backup practices" }, provenance: [],
+    links: [
+      { from: "t-1", to: "c-1", target_id: "c-1", direction: "out", relation: "derived_from", state: "active", kind: "chat", title: "Infra Chat", one_line: "Daily ops", source: "ext:larkx", chat_kind: "group" },
+      ...peopleLinks,
+    ],
+    topic: {
+      id: "t-1", name: "Storage", links: [{ kind: "chat", id: "c-1", name: "Infra Chat" }],
+      points: [
+        { id: "pt1", path: ["SQLite"], kind: "pitfall", text: "Never edit live WAL directly", why: "Risks corruption", when: "2026-12-16", sources: [{ kind: "chat", id: "c-1" }] },
+      ],
+    },
+  });
+  routes["/api/kb/entries/t-1/summary"] = () => ({ summary: "" });
+  await shared.renderKBLibrary();
+  await shared.renderKBDetail("t-1");
+  const html = hosts.get("kb-detail-col").innerHTML;
+  assert.match(html, /kb-pts/);
+  assert.match(html, /kb-badge p1">Pitfall</);
+  assert.match(html, /Never edit live WAL directly/);
+  assert.match(html, /Related chats/);
+  assert.match(html, /Infra Chat/);
+  assert.match(html, /Related people/);
+  assert.match(html, /View all 14 people/, "large people group folds at 12");
+});
+
+test("project detail retries transient summary and timeline errors and caches 404 as empty", async () => {
+  for (const resource of ["summary", "timeline"]) {
+    const { shared, hosts, routes, click } = harness();
+    const id = "proj-1";
+    const base = "/api/kb/entries/" + id;
+    shared.kbState.selectedId = id;
+    routes[base] = () => ({ entry: sampleEntries[0], provenance: [], links: [] });
+    let attempts = 0;
+    routes[base + "/" + resource] = () => {
+      attempts++;
+      if (attempts === 1) {
+        const err = new Error("temporarily unavailable");
+        if (resource === "summary") err.status = 503;
+        throw err;
+      }
+      if (resource === "summary") return { summary: "Recovered summary" };
+      throw Object.assign(new Error("not found"), { status: 404 });
+    };
+    await shared.renderKBDetail(id, "");
+    const col = hosts.get("kb-detail-col");
+    assert.match(col.innerHTML, /temporarily unavailable/);
+    assert.match(col.innerHTML, /data-kb-detail-retry/);
+    assert.equal(shared.kbState.detail.has(id), false);
+
+    await click({ closest: () => ({ dataset: { kbDetailRetry: "" } }) });
+    assert.equal(shared.kbState.detail.has(id), true);
+    assert.doesNotMatch(col.innerHTML, /temporarily unavailable|data-kb-detail-retry/);
+    assert.match(col.innerHTML, /Atlas/);
+    if (resource === "summary") assert.equal(shared.kbState.detail.get(id).summary, "Recovered summary");
+    else assert.equal(shared.kbState.detail.get(id).timeline.length, 0);
+    await shared.renderKBDetail(id, "");
+    assert.equal(attempts, 2);
+  }
 });

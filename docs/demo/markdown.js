@@ -2,8 +2,8 @@
 (() => {
   "use strict";
 
-  const tx = (k, zh, v) => globalThis.CollieI18n
-    ? globalThis.CollieI18n.t(k, v, zh)
+  const tx = (k, zh, v) => globalThis.DuomuI18n
+    ? globalThis.DuomuI18n.t(k, v, zh)
     : v ? String(zh).replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh;
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const unesc = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (m) => ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" }[m]));
@@ -25,10 +25,10 @@
   }
 
   // A bare link: ASCII URL characters up to whitespace, tags or non-ASCII text
-  // and punctuation, shown whole without its scheme ([name](url) is better
-  // still: the name shows).
+  // and punctuation, shown whole with its scheme so http and https stay
+  // distinguishable ([name](url) is better still: the name shows).
   const URL_RE = /(?<![A-Za-z0-9_\/])https?:\/\/[^\x00-\x20<>\x7f-\uffff]+/g;
-  const urlLabel = (u) => u.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  const urlLabel = (u) => u.replace(/\/$/, "");
   function replaceBareURLs(text, render) {
     return text.replace(URL_RE, (m) => {
       const raw = unesc(m);
@@ -49,10 +49,10 @@
       return render(u) + esc(tail + rest);
     });
   }
-  function replaceBareLinks(text, keep, keepScheme = false, reference) {
+  function replaceBareLinks(text, keep, verbatim = false, reference) {
     return replaceBareURLs(text, (url) => {
       const eu = esc(url);
-      return keep(reference?.(url) || `<a class="url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}">${esc(keepScheme ? url : urlLabel(url))}</a>`);
+      return keep(reference?.(url) || `<a class="url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}">${esc(verbatim ? url : urlLabel(url))}</a>`);
     });
   }
 
@@ -87,20 +87,20 @@
   }
   const imageSize = (name, value) => /^[1-9][0-9]{0,5}$/.test(value) ? ` ${name}="${value}"` : "";
 
-  function createRenderer({ fileLinkAttrs, filePattern = /(?!)/g, imagePattern, thumbnailURL, detectCodeLang, highlightCode, externalContent = false, hideComments = false }) {
+  function createRenderer({ fileLinkAttrs, filePattern = /(?!)/g, imagePattern, thumbnailURL, detectCodeLang, highlightCode, externalContent = false, externalImages = false, hideComments = false }) {
     // Minimal, safe Markdown: escape first, then add a little structure.
     const previewCaches = [new Map(), new Map()], fileCache = new Map(), sessionCaches = [new Map(), new Map()];
     const CODE_CHIP_MAX = 24; // inline code up to this many characters is kept on one line in a table cell
     function md(src, { session = false, rich = false, copyCode = session, shareBlocks = false, sourceLines = false, relativeFiles = false, fileImage = null, cwd = "", workers = [] } = {}) {
-      rich = rich && !externalContent ? window.collieRichContent : null;
+      rich = rich && !externalContent ? window.duomuRichContent : null;
       const text = String(src || "");
       if ((sourceLines || fileImage) && !session) return mdRender(text, { rich, relativeFiles, sourceLines, fileImage, copyCode, shareBlocks });
       const mdCache = relativeFiles ? fileCache : (session ? sessionCaches : previewCaches)[rich ? 1 : 0];
-      const langTag = globalThis.CollieI18n?.getLang?.() || "zh";
+      const langTag = globalThis.DuomuI18n?.getLang?.() || "zh";
       // Include the dictionary generation so HTML rendered before a lazy
       // dictionary loaded (with fallback copy) is not reused afterwards. A
       // single JSON array key avoids variable-width concatenation ambiguity.
-      const dictVer = globalThis.CollieI18n?.dictVersion?.() ?? 0;
+      const dictVer = globalThis.DuomuI18n?.dictVersion?.() ?? 0;
       const key = JSON.stringify([langTag, dictVer, copyCode, shareBlocks, cwd, workers, text]);
       let out = mdCache.get(key);
       if (out === undefined) {
@@ -142,7 +142,7 @@
     const CM_ESC_ENTITY_RE = /^(?:&amp;|&lt;|&gt;|&quot;|&#39;)/;
     const CM_ESC_PUNCT_RE = /^[!#$%()*+,\-.\/:;=?@\[\\\]^_`{|}~]/;
     function mdRender(src, { session, rich, relativeFiles, sourceLines = false, fileImage = null, copyCode, shareBlocks = false, quoteDepth = 0, cwd = "", workers = [] }) {
-      const { extractMathBlocks, looksLikeLatexMath, renderMath, findLatexClose, findDoubleDollarClose, findDollarClose } = window.collieMarkdownMath;
+      const { extractMathBlocks, looksLikeLatexMath, renderMath, findLatexClose, findDoubleDollarClose, findDollarClose, isInlineDollarMath } = window.duomuMarkdownMath;
       const blocks = [];
       const spans = sourceLines ? new Map() : null;
       const attrs = (a, b = a) => sourceLines
@@ -155,10 +155,10 @@
         const codePre = (text, attrs = "") => `<pre${attrs}><code${lang ? ` data-lang="${lang.id}"` : ""}>${lang ? highlightCode(text, lang.id) : esc(text)}</code></pre>`;
         if (copyCode || shareBlocks) {
           const label = lang?.label || info.trim().split(/\s+/, 1)[0] || tx("md.plainText", "纯文本");
-          const shareIcon = window.collieIcons?.svg("image") || "";
+          const shareIcon = window.duomuIcons?.svg("image") || "";
           const shareLabel = tx("shareCard.codeModalTitle", "导出代码为图片");
           const shareButton = shareBlocks ? `<button type="button" class="md-code-share" data-share-block="code" data-i18n-title="shareCard.codeModalTitle" data-i18n-aria="shareCard.codeModalTitle" aria-label="${esc(shareLabel)}" title="${esc(shareLabel)}">${shareIcon}<span data-i18n="shareCard.blockExport">${tx("shareCard.blockExport", "出图")}</span></button>` : "";
-          const copyButton = copyCode ? `<button type="button" class="md-code-copy" aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${window.collieIcons?.svg("copy") || ""}<span>${tx("common.copy", "复制")}</span></button>` : "";
+          const copyButton = copyCode ? `<button type="button" class="md-code-copy" aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${window.duomuIcons?.svg("copy") || ""}<span>${tx("common.copy", "复制")}</span></button>` : "";
           const { stats, body } = rich ? rich.codeBlock(raw, lang?.id, codePre) : { stats: "", body: codePre(raw) };
           blocks.push(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${esc(label)}</span>${stats}<span class="md-code-acts">${shareButton}${copyButton}</span></div>${body}</div>`);
         } else blocks.push(codePre(raw));
@@ -166,15 +166,25 @@
       };
       let text = src.replace(/\r\n?/g, "\n").replace(/[\u0000\u0001]/g, "");
       text = session || rich || copyCode || hideComments
-        ? window.collieRichContent.extractFences(text, storeCode, spans, blocks, hideComments)
+        ? window.duomuRichContent.extractFences(text, storeCode, spans, blocks, hideComments)
         : text.replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (match, info, code) => {
           spans?.set(blocks.length, match.split("\n").length - 1);
           return storeCode(info, code);
         });
       text = extractMathBlocks(text, blocks, spans);
       text = esc(text);
-      if (rich) text = window.collieMemoryCite?.rewrite(text) ?? text;
+      if (rich) text = window.duomuMemoryCite?.rewrite(text) ?? text;
       function remoteImage(url, alt, size = "") {
+        if (externalImages) {
+          if (!/^https?:\/\/[^\s<>"'\\\x00-\x1f]+$/i.test(url)) return "";
+          try {
+            const parsed = new URL(url);
+            if (parsed.username || parsed.password) return "";
+          } catch (err) {
+            if (err instanceof TypeError) return "";
+            throw err;
+          }
+        }
         const eu = esc(url);
         return `<button type="button" class="md-img-btn" data-img-url="${eu}" data-img-alt="${alt}" aria-label="${alt || esc(tx("reader.viewImagePlain", "查看大图"))}"><img class="md-img" src="${eu}" alt="${alt}"${size} loading="lazy"></button>`;
       }
@@ -188,6 +198,7 @@
         raw = raw.trim();
         if (!raw || /[\\\x00-\x1f]/.test(raw)) return "";
         if (/^https?:\/\/[^\s<>"']+$/i.test(raw)) return remoteImage(raw, alt, size);
+        if (!fileImage || externalContent) return "";
         const target = raw.split(/[?#]/, 1)[0];
         const relative = relativeFileTarget(target);
         const path = relative ? fileImage.resolve(relative) : /^(?:\/(?!\/)|~\/)/.test(target) ? target : "";
@@ -213,7 +224,7 @@
         let scanned = "";
         for (let i = 0; i < s.length; ) {
           const ch = s[i];
-          if (fileImage && !externalContent && ch === "&" && /^&lt;img(?=\s)/i.test(s.slice(i, i + 8))) {
+          if ((externalImages || (fileImage && !externalContent)) && ch === "&" && /^&lt;img(?=\s)/i.test(s.slice(i, i + 8))) {
             // Stop at the next opening bracket even if this tag is malformed.
             const end = imageTagEnd(s, i + "&lt;img".length, tagTokens);
             const tag = end >= 0 && HTML_IMG.exec(unesc(s.slice(i, end)));
@@ -335,8 +346,7 @@
               const close = findDollarClose(s, i + 1);
               if (close > i + 1) {
                 const raw = unesc(s.slice(i + 1, close));
-                const looksLikeCurrencyProse = !raw.includes("\\") && /^\d[\d,]*(?:\.\d+)?\s+[A-Za-z\u4e00-\u9fff]{2,}/.test(raw);
-                if (!looksLikeCurrencyProse) {
+                if (isInlineDollarMath(raw)) {
                   scanned += keep(renderMath(raw, false));
                   i = close + 1;
                   continue;
@@ -349,8 +359,8 @@
         }
         let r = (rich?.inline(scanned, keep) ?? scanned)
           .replace(/!\[([^\]\n\u0001]*)\]\((https?:\/\/(?:[^()\s"\u0001]|\([^()\s"\u0001]*\))+)\)/g, (_, alt, u) => {
-            if (externalContent) return alt || tx("msg.imageFallback", "图片");
-            return keep(remoteImage(unesc(u), alt));
+            const image = !externalContent || externalImages ? remoteImage(unesc(u), alt) : "";
+            return image ? keep(image) : alt || tx("msg.imageFallback", "图片");
           })
           .replace(/!\[([^\]\n\u0001]*)\]\((?:file:\/\/)?((?:\/|~\/)[^)\s"#\u0001]+)(?:#[^)\s"\u0001]*)?\)/g, (_, alt, p) => {
             if (externalContent) return alt || tx("msg.imageFallback", "图片");
@@ -494,5 +504,5 @@
     return md;
   }
 
-  window.collieMarkdown = { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs };
+  window.duomuMarkdown = { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs };
 })();

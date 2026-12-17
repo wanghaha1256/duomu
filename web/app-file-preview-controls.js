@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get showFilePane() { return showFilePane; },
@@ -12,6 +12,7 @@ collieApp.register(function* (shared) {
     get syncFile() { return syncFile; },
     get syncFileSwipeState() { return syncFileSwipeState; },
     get showFileImage() { return showFileImage; },
+    get resolveCiteMachine() { return resolveCiteMachine; },
   };
 
   const codeCopyTimers = new WeakMap();
@@ -52,12 +53,12 @@ collieApp.register(function* (shared) {
         const label = copy.querySelector("span");
         clearTimeout(codeCopyTimers.get(copy));
         copy.toggleAttribute("data-copied", ok);
-        label.textContent = ok ? (globalThis.CollieI18n?.t("common.copied") ?? "已复制") : (globalThis.CollieI18n?.t("common.copy") ?? "复制");
+        label.textContent = ok ? (globalThis.DuomuI18n?.t("common.copied") ?? "已复制") : (globalThis.DuomuI18n?.t("common.copy") ?? "复制");
         if (ok) codeCopyTimers.set(copy, setTimeout(() => {
           copy.removeAttribute("data-copied");
-          label.textContent = globalThis.CollieI18n?.t("common.copy") ?? "复制";
+          label.textContent = globalThis.DuomuI18n?.t("common.copy") ?? "复制";
         }, 1500));
-        (0, shared.toast)(ok ? (globalThis.CollieI18n?.t("reader.copiedCode") ?? "已复制代码") : (globalThis.CollieI18n?.t("dev.copyFail") ?? "复制失败"), ok ? "" : "attn");
+        (0, shared.toast)(ok ? (globalThis.DuomuI18n?.t("reader.copiedCode") ?? "已复制代码") : (globalThis.DuomuI18n?.t("dev.copyFail") ?? "复制失败"), ok ? "" : "attn");
       });
       return;
     }
@@ -70,7 +71,7 @@ collieApp.register(function* (shared) {
           const text = cell.innerText.trim();
           return /[\t\r\n"]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
         }).join("\t")).join("\n");
-      (0, shared.copyText)(text).then((ok) => (0, shared.toast)(ok ? (globalThis.CollieI18n?.t("reader.copiedTable") ?? "已复制表格") : (globalThis.CollieI18n?.t("dev.copyFail") ?? "复制失败"), ok ? "" : "attn"));
+      (0, shared.copyText)(text).then((ok) => (0, shared.toast)(ok ? (globalThis.DuomuI18n?.t("reader.copiedTable") ?? "已复制表格") : (globalThis.DuomuI18n?.t("dev.copyFail") ?? "复制失败"), ok ? "" : "attn"));
       return;
     }
     const markdown = e.target.closest(".fv-md, .rv-md");
@@ -166,8 +167,27 @@ collieApp.register(function* (shared) {
       (0, shared.openLightbox)([{ path: wideImg.dataset.wideImg, machine: shared.rvCur.machine, alt: wideImg.getAttribute("alt") || "" }], 0);
       return;
     }
-    const rawImg = e.target.closest(".msg img, .mem-body img, .fv-md img, .rv-md img");
-    if (rawImg && !rawImg.closest(".avatar, a[href]")) {
+    const inboxPreview = e.target.closest("[data-inbox-preview]");
+    if (inboxPreview) {
+      e.preventDefault();
+      const forwardDialog = inboxPreview.closest("dialog.im-forward-dialog[open]");
+      if (forwardDialog) forwardDialog.close();
+      const d = inboxPreview.dataset;
+      (0, shared.openInboxFile)({
+        url: d.previewUrl || "",
+        name: d.previewName || "",
+        kind: d.previewKind || "file",
+        size: Number(d.previewSize) || 0,
+        mime: d.previewMime || "",
+        duration: Number(d.previewDuration) || 0,
+        poster: d.previewPoster || "",
+        transcript: d.previewTranscript || "",
+        source: forwardDialog ? undefined : inboxPreview,
+      });
+      return;
+    }
+    const rawImg = e.target.closest(".msg img, .im-forward-dialog .im-image, .mem-body img, .fv-md img, .rv-md img");
+    if (rawImg && !rawImg.closest(`${shared.RAW_IMG_IGNORE}, .im-video-poster`)) {
       const u = rawImg.currentSrc || rawImg.getAttribute("src") || "";
       if (u) {
         e.preventDefault();
@@ -180,22 +200,28 @@ collieApp.register(function* (shared) {
       }
     }
   });
+  document.addEventListener("error", (e) => {
+    if (!e.target.matches?.(".im-video-poster")) return;
+    e.target.hidden = true;
+    e.target.closest(".im-video-btn")?.classList.add("no-poster");
+  }, true);
   // Wide screens: a panel to the right of the conversation, which stays
   // usable; its width is dragged and remembered. Narrow ones: full screen.
   const pane = (0, shared.$)("#file-view");
   let paneTimer, fileEntry, fileIdx = -1, fileShut = -1, fileSource, pendingFile, pendingCarriedClose; // as runIdx and runShut
   const atFileStep = () => history.state?.file && shared.navCur === fileIdx;
   // Open, it is a step in history of its own, as a run is (layerStep).
-  function showFilePane(path, fromHistory = false, { machine, fallback, origin, relative, inPane, deliveryTask, deliveryDiff, imageURL, alt, line, directory, directoryRoot, cite = null, offline = false, unresolved = false, newStep = false } = {}) {
+  function showFilePane(path, fromHistory = false, { machine, fallback, origin, relative, inPane, deliveryTask, deliveryDiff, inboxFile = null, imageURL, alt, line, directory, directoryRoot, cite = null, offline = false, unresolved = false, newStep = false, lark = false } = {}) {
     clearTimeout(paneTimer);
+    if (!lark && typeof shared.releaseLarkPane === "function") (0, shared.releaseLarkPane)(false);
     (0, shared.clearDirectoryView)();
-    if (!fromHistory && deliveryTask) fileSource = null;
+    if (!fromHistory && (deliveryTask || lark)) fileSource = null;
     const previous = (0, shared.$)("#app").classList.contains("has-file") && atFileStep() && history.state.file;
     const replace = !relative && !newStep && previous;
     const start = fromHistory ? history.state.file.start ?? shared.navCur
       : previous?.start ?? (replace ? shared.navCur : shared.navCur + 1);
     const carried = (fromHistory ? history.state.file : previous)?.carried;
-    fileEntry = { path, machine, fallback, origin, relative, inPane, deliveryTask, deliveryDiff, imageURL, alt, line, directory, directoryRoot, cite, offline, unresolved, start, carried };
+    fileEntry = { path, machine, fallback, origin, relative, inPane, deliveryTask, deliveryDiff, inboxFile, imageURL, alt, line, directory, directoryRoot, cite, offline, unresolved, lark, start, carried };
     // Restore the file width without counting a run that this step closes.
     const yieldRun = !(0, shared.narrow)() && ((fromHistory && !history.state?.run && !history.state?.reader) || !(0, shared.roomFor)("file"));
     if (yieldRun) (0, shared.closeRun)();
@@ -254,6 +280,7 @@ collieApp.register(function* (shared) {
   }
   function closeFilePane() {
     (0, shared.$)("#app").classList.remove("has-file");
+    if (typeof shared.releaseLarkPane === "function") (0, shared.releaseLarkPane)(true);
     shared.fileSeq++;
     if (typeof shared.abortFileLoad === "function") (0, shared.abortFileLoad)();
     (0, shared.clearDirectoryView)();
@@ -262,7 +289,8 @@ collieApp.register(function* (shared) {
     shared.fileImageZoom = null;
     shared.quoteSelection.clear();
     (0, shared.closeFeedbackMenu)();
-    (0, shared.$)("#fv-body > :is(.fv-html-sandbox, .fv-img)")?.remove();
+    if (typeof shared.stopFileMedia === "function") (0, shared.stopFileMedia)();
+    (0, shared.$)("#fv-body > :is(.fv-html-sandbox, .fv-img, .fv-media, .fv-pdf-wrap)")?.remove();
     clearTimeout(paneTimer);
     paneTimer = setTimeout(() => {
       pane.hidden = true;
@@ -293,7 +321,7 @@ collieApp.register(function* (shared) {
       if (history.state?.leaderChat) { closeFileStep(); return; }
       const { start } = fileEntry;
       const atStart = start === shared.navCur;
-      const prev = atStart ? history.state.colliePrev : shared.navTrail.get(start - 1);
+      const prev = atStart ? history.state.duomuPrev : shared.navTrail.get(start - 1);
       if (fileEntry.carried || (prev && prev !== shared.navHash)) {
         if (atStart) { closeFileStep(); return; }
         if (!back) {
@@ -327,12 +355,13 @@ collieApp.register(function* (shared) {
     // Returning from a delivery artifact should skip entries from the viewer
     // it replaced, including any links opened inside that viewer.
     const replaced = f && fileEntry?.inPane && !f.inPane && f.start === fileEntry.start && shared.navCur < fileIdx;
-    const shut = f && (f.start ?? shared.navCur) === fileShut;
+    const open = (0, shared.$)("#app").classList.contains("has-file");
+    // Closed Feishu tabs are not read again on Forward.
+    const shut = f && ((f.start ?? shared.navCur) === fileShut || (f.lark && !(open && fileEntry?.lark)));
     if (replaced || shut) {
       history.replaceState({ ...history.state, file: undefined, ...(shut && { closedPane: true }) }, "");
       f = null;
     }
-    const open = (0, shared.$)("#app").classList.contains("has-file");
     if (!f) {
       if (open && (history.state?.file === null || shared.navCur < fileIdx)) closeFilePane();
       if (pendingFile) {
@@ -346,9 +375,10 @@ collieApp.register(function* (shared) {
     const citeChanged = Boolean(f.cite) !== Boolean(fileEntry.cite) ||
       (f.cite && (f.cite.version !== fileEntry.cite?.version || f.cite.a !== fileEntry.cite?.a || f.unresolved !== fileEntry.unresolved));
     if (!open || fileEntry.path !== f.path || fileEntry.machine !== f.machine ||
-        fileEntry.fallback !== f.fallback || fileEntry.line !== f.line || fileEntry.imageURL !== f.imageURL || fileEntry.deliveryTask !== f.deliveryTask || fileEntry.deliveryDiff !== f.deliveryDiff || citeChanged || stepped) {
+        fileEntry.fallback !== f.fallback || fileEntry.line !== f.line || fileEntry.imageURL !== f.imageURL || fileEntry.deliveryTask !== f.deliveryTask || fileEntry.deliveryDiff !== f.deliveryDiff || fileEntry.inboxFile?.url !== f.inboxFile?.url || citeChanged || stepped) {
       fileIdx = shared.navCur;
-      if (f.deliveryDiff) (0, shared.openDeliveryDiff)(f.deliveryTask, null, true);
+      if (f.inboxFile) (0, shared.openInboxFile)(f.inboxFile, true);
+      else if (f.deliveryDiff) (0, shared.openDeliveryDiff)(f.deliveryTask, null, true);
       else if (f.deliveryTask) (0, shared.openDeliveryPR)(f.deliveryTask, null, true);
       else (0, shared.openFile)(f.path, true, f);
     }
@@ -374,7 +404,7 @@ collieApp.register(function* (shared) {
   function swipeFile(direction) {
     if (canSwipeFile(direction)) stepFileHistory(direction);
   }
-  collieHTMLSelection.bindSwipe(pane, canSwipeFile, swipeFile, (target, event) =>
+  duomuHTMLSelection.bindSwipe(pane, canSwipeFile, swipeFile, (target, event) =>
     Boolean(target.closest("button, .fv-grip, .fv-img.is-zoomed") ||
       (event.type === "touchstart" && target.closest(".fv-img-stage"))));
   addEventListener("message", (e) => {
@@ -383,7 +413,7 @@ collieApp.register(function* (shared) {
     if (e.data?.type === "collie-file-swipe-ready") syncFileSwipeState();
     if (e.data?.type === "collie-file-swipe") swipeFile(e.data.direction);
     if (e.data?.type === "collie-file-image" && shared.fvCur.scopedHTML) {
-      const url = collieHTMLSelection.scopedImage(e.data.url, shared.fvCur.frame.src);
+      const url = duomuHTMLSelection.scopedImage(e.data.url, shared.fvCur.frame.src);
       if (url) openReaderLink((0, shared.baseFileName)(url.href), undefined, { imageURL: url.href });
     }
   });
@@ -391,13 +421,13 @@ collieApp.register(function* (shared) {
   function showFileImage(url, alt, svg = false) {
     const body = (0, shared.$)("#fv-body");
     body.innerHTML = `<div class="fv-img">
-      <div class="fv-img-stage" tabindex="0" aria-label="${globalThis.CollieI18n?.t("lb.title") ?? "图片预览"}"><img alt="${(0, shared.esc)(alt)}" draggable="false"></div>
+      <div class="fv-img-stage" tabindex="0" aria-label="${globalThis.DuomuI18n?.t("lb.title") ?? "图片预览"}"><img alt="${(0, shared.esc)(alt)}" draggable="false"></div>
       <button type="button" class="btn small fv-zoom" aria-pressed="false"><span>1x</span></button>
     </div>`;
     const root = (0, shared.$)(".fv-img", body), stage = (0, shared.$)(".fv-img-stage", root), image = (0, shared.$)("img", stage), button = (0, shared.$)(".fv-zoom", root);
     image.classList.toggle("is-svg", svg);
     image.src = url;
-    shared.fileImageZoom = collieImageZoom.create({ root, stage, image, button, percent: (0, shared.$)("span", button), narrow:shared.narrow,
+    shared.fileImageZoom = duomuImageZoom.create({ root, stage, image, button, percent: (0, shared.$)("span", button), narrow:shared.narrow,
       canSwipe: () => canSwipeFile(-1) || canSwipeFile(1), canGo: canSwipeFile, onSwipe: swipeFile });
     shared.fileImageZoom.render();
     stage.addEventListener("wheel", (ev) => {

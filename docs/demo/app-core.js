@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get $() { return $; },
@@ -45,9 +45,9 @@ collieApp.register(function* (shared) {
     get cardTitle() { return cardTitle; },
     get fileQuotes() { return fileQuotes; },
     get sourceMark() { return sourceMark; },
-    get collieStatus() { return collieStatus; },
+    get duomuStatus() { return duomuStatus; },
     get quietRouterBackground() { return quietRouterBackground; },
-    get collieDot() { return collieDot; },
+    get duomuDot() { return duomuDot; },
     get sessionGlyph() { return sessionGlyph; },
     get glyph() { return glyph; },
     get sleep() { return sleep; },
@@ -62,26 +62,41 @@ collieApp.register(function* (shared) {
 
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-  const tx = (key, zh, vars) => globalThis.CollieI18n
-    ? globalThis.CollieI18n.t(key, vars, zh)
+  const tx = (key, zh, vars) => globalThis.DuomuI18n
+    ? globalThis.DuomuI18n.t(key, vars, zh)
     : vars ? String(zh).replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? "")) : zh;
+  const STORAGE_PREFIX = "duomu.";
+  const LEGACY_STORAGE_PREFIX = "collie.";
+  (function migrateBrowserStorage() {
+    for (const st of [globalThis.localStorage, globalThis.sessionStorage]) {
+      if (!st) continue;
+      try {
+        for (const k of Object.keys(st)) {
+          if (!k.startsWith(LEGACY_STORAGE_PREFIX)) continue;
+          const nk = STORAGE_PREFIX + k.slice(LEGACY_STORAGE_PREFIX.length);
+          if (st.getItem(nk) === null) st.setItem(nk, st.getItem(k));
+          st.removeItem(k);
+        }
+      } catch {}
+    }
+  })();
   const store = {
-    get(k, d) { try { const v = localStorage.getItem("collie." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-    set(k, v) { try { localStorage.setItem("collie." + k, JSON.stringify(v)); return true; } catch { return false; } },
-    del(k) { try { localStorage.removeItem("collie." + k); } catch {} },
+    get(k, d) { try { const v = localStorage.getItem("duomu." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem("duomu." + k, JSON.stringify(v)); return true; } catch { return false; } },
+    del(k) { try { localStorage.removeItem("duomu." + k); } catch {} },
     keys(prefix = "") {
       try {
-        const full = "collie." + prefix;
-        return Object.keys(localStorage).filter((k) => k.startsWith(full)).map((k) => k.slice(7));
+        const full = "duomu." + prefix;
+        return Object.keys(localStorage).filter((k) => k.startsWith(full)).map((k) => k.slice("duomu.".length));
       } catch { return []; }
     },
   };
   const DRAFT_CHANGE = "compose-change";
-  const draftChannel = window.BroadcastChannel ? new BroadcastChannel("collie-drafts") : null;
+  const draftChannel = window.BroadcastChannel ? new BroadcastChannel("duomu-drafts") : null;
   function onDraftChange(listener) {
     if (draftChannel) draftChannel.addEventListener("message", (e) => listener(e.data));
     else addEventListener("storage", (e) => {
-      if (e.key === "collie." + DRAFT_CHANGE && e.newValue) listener(JSON.parse(e.newValue));
+      if (e.key === "duomu." + DRAFT_CHANGE && e.newValue) listener(JSON.parse(e.newValue));
     });
   }
   function notifyDraftChange(key, indexOnly = false) {
@@ -111,10 +126,10 @@ collieApp.register(function* (shared) {
   // "上下文 12% · 120k / 1000k": how full a session's context window is. A
   // phone header drops the token counts (.ctx-n), the narrowest the label too.
   const fmtTokens = (n) => Math.round(n / 1000) + "k";
-  const ctxHTML = (pct, used, window) => `<span class="ctx-l">${globalThis.CollieI18n?.t("ctx.label") ?? "上下文 "}</span>${+pct}%` + (used && window ? `<span class="ctx-n"> · ${fmtTokens(used)} / ${fmtTokens(window)}</span>` : "");
+  const ctxHTML = (pct, used, window) => `<span class="ctx-l">${globalThis.DuomuI18n?.t("ctx.label") ?? "上下文 "}</span>${+pct}%` + (used && window ? `<span class="ctx-n"> · ${fmtTokens(used)} / ${fmtTokens(window)}</span>` : "");
   // An Enter or Escape that belongs to the input method, not the page.
   const composing = (e) => e.isComposing || e.keyCode === 229;
-  const { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs } = window.collieMarkdown;
+  const { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs } = window.duomuMarkdown;
   const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const normMsg = (t) => String(t || "").replace(/\s+/g, " ").trim();
   // Start a one-shot animation class again, even if it is still on.
@@ -128,7 +143,7 @@ collieApp.register(function* (shared) {
   const EN_SHORT_DATE_YEAR = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric" });
   const hhmm = (t) => { const d = new Date(t); return isNaN(d) ? "" : HHMM.format(d); };
   const calendarDate = (d, now) => {
-    if (globalThis.CollieI18n?.isEn?.()) {
+    if (globalThis.DuomuI18n?.isEn?.()) {
       return d.getFullYear() === now.getFullYear() ? EN_SHORT_DATE.format(d) : EN_SHORT_DATE_YEAR.format(d);
     }
     return (d.getFullYear() === now.getFullYear() ? "" : d.getFullYear() + "年") + `${d.getMonth() + 1}月${d.getDate()}日`;
@@ -140,7 +155,7 @@ collieApp.register(function* (shared) {
     y.setDate(y.getDate() - 1);
     if (d.toDateString() === now.toDateString()) return hhmm(t);
     const label = d.getFullYear() === now.getFullYear() && d.toDateString() === y.toDateString()
-      ? (globalThis.CollieI18n?.t("common.yesterday") ?? "昨天") : calendarDate(d, now);
+      ? (globalThis.DuomuI18n?.t("common.yesterday") ?? "昨天") : calendarDate(d, now);
     return label + " " + hhmm(t);
   };
   const fullTime = (t) => { const d = new Date(t); return isNaN(d) ? "" : FULL_TIME.format(d); };
@@ -169,7 +184,7 @@ collieApp.register(function* (shared) {
       return `<img src="${src}" alt="" style="width:20px;height:20px">`;
     },
   };
-  // The agents Collie starts, as the pickers name them; settings call agy
+  // The agents Duomu starts, as the pickers name them; settings call agy
   // "antigravity".
   const AGENT_KINDS = [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"]];
   const shortKind = (k) => (k === "antigravity" ? "agy" : k || "");
@@ -181,7 +196,7 @@ collieApp.register(function* (shared) {
   const STATUS_LABEL = new Proxy(STATUS_ZH, {
     get(target, prop) {
       if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(target, prop)) {
-        return globalThis.CollieI18n?.t("status." + prop) ?? target[prop];
+        return globalThis.DuomuI18n?.t("status." + prop) ?? target[prop];
       }
       return target[prop];
     },
@@ -189,31 +204,31 @@ collieApp.register(function* (shared) {
   const ROUTER = "collie";
   const isLocalRouter = (a) => a.is_router && !a.hub;
   const isRouterHistory = (h) => h.is_router ?? (h.name === ROUTER);
-  // Collie is one conversation to the human; the session behind it is an
+  // Duomu is one conversation to the human; the session behind it is an
   // implementation detail. "done" just means a turn ended: it is idle.
   const COLLIE_STATUS_ZH = { asleep: "休眠中", starting: "正在唤醒", working: "在想…", compacting: "正在压缩上下文", blocked: "等你确认", failed: "出错了", dreaming: "在做梦…" };
-  const SOURCE_ZH = { worker: "派出的 agent", chat: "对话", timer: "定时", system: "Collie" };
+  const SOURCE_ZH = { worker: "派出的 agent", chat: "对话", timer: "定时", system: "Duomu" };
   const SOURCE_LABEL = new Proxy(SOURCE_ZH, {
     get(target, prop) {
       if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(target, prop)) {
-        return globalThis.CollieI18n?.t("source." + prop) ?? target[prop];
+        return globalThis.DuomuI18n?.t("source." + prop) ?? target[prop];
       }
       return target[prop];
     },
   });
   const SOURCE_ICON = { worker: "bot", chat: "message-circle", timer: "alarm-clock", system: "bot" };
-  const { svg: ico, title: cardTitle } = collieIcons;
-  const fileQuotes = window.collieFileQuotes;
+  const { svg: ico, title: cardTitle } = duomuIcons;
+  const fileQuotes = window.duomuFileQuotes;
   // Where an event came from: an extension's logo, or a line icon (a webhook by default).
-  const sourceMark = (s) => (s?.startsWith("ext:") && collieExt.logo(s.slice(4))) || ico(SOURCE_ICON[s] || "webhook");
+  const sourceMark = (s) => (s?.startsWith("ext:") && duomuExt.logo(s.slice(4))) || ico(SOURCE_ICON[s] || "webhook");
   const quietRouterBackground = (r) => shared.sup.quiet_chat && !r.human_turn &&
     (r.status === "working" || r.status === "compacting");
-  const collieStatus = (s, background = false) => background
-    ? (globalThis.CollieI18n?.t("collie.background") ?? "后台处理中")
+  const duomuStatus = (s, background = false) => background
+    ? (globalThis.DuomuI18n?.t("collie.background") ?? "后台处理中")
     : Object.prototype.hasOwnProperty.call(COLLIE_STATUS_ZH, s)
-      ? (globalThis.CollieI18n?.t("collie." + s) ?? COLLIE_STATUS_ZH[s])
-      : (globalThis.CollieI18n?.t("status.idle") ?? "空闲");
-  const collieDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
+      ? (globalThis.DuomuI18n?.t("collie." + s) ?? COLLIE_STATUS_ZH[s])
+      : (globalThis.DuomuI18n?.t("status.idle") ?? "空闲");
+  const duomuDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
   // A session's Claude, Codex or Antigravity mark carries a </> badge when it
   // runs on the command line, none in the desktop app or when its record
   // doesn't say.
@@ -290,7 +305,7 @@ collieApp.register(function* (shared) {
     document.body.classList.add("has-update");
   }
   function labelUpdateBar(bar) {
-    bar.textContent = globalThis.CollieI18n?.t("common.updateAvailableBar") ?? "Duomu 有新版本，点这里刷新";
+    bar.textContent = globalThis.DuomuI18n?.t("common.updateAvailableBar") ?? "Duomu 有新版本，点这里刷新";
   }
   let reloading = false;
   const HARD_RELOAD_CHECK_TIMEOUT_MS = 2500;
@@ -308,7 +323,7 @@ collieApp.register(function* (shared) {
     try {
       if (globalThis.caches) {
         const keys = await globalThis.caches.keys();
-        await Promise.all(keys.filter((key) => key.startsWith("collie-shell-")).map((key) => globalThis.caches.delete(key)));
+        await Promise.all(keys.filter((key) => key.startsWith("duomu-shell-") || key.startsWith("collie-shell-")).map((key) => globalThis.caches.delete(key)));
       }
     } catch (err) { console.warn("clearing static caches:", err); }
     try {
@@ -320,7 +335,7 @@ collieApp.register(function* (shared) {
   }
 
   function refreshAllForLang() {
-    globalThis.CollieI18n?.applyDOM?.();
+    globalThis.DuomuI18n?.applyDOM?.();
     const clearCache = (sel, props) => {
       const el = $(sel);
       if (!el) return;
@@ -352,7 +367,7 @@ collieApp.register(function* (shared) {
     const toggle = shared.sidebarToggle;
     if (toggle) {
       const collapsed = $("#app")?.classList.contains("sidebar-collapsed");
-      toggle.title = collapsed ? (globalThis.CollieI18n?.t("side.expand") ?? "展开会话列表") : (globalThis.CollieI18n?.t("side.collapse") ?? "收起会话列表");
+      toggle.title = collapsed ? (globalThis.DuomuI18n?.t("side.expand") ?? "展开会话列表") : (globalThis.DuomuI18n?.t("side.collapse") ?? "收起会话列表");
       toggle.setAttribute("aria-label", toggle.title);
     }
     shared.applySendShortcut?.();
@@ -384,5 +399,5 @@ collieApp.register(function* (shared) {
     shared.sharePicker?.refresh?.();
     shared.githubInbox?.refreshSettingsLang?.();
   }
-  globalThis.CollieI18n?.onChange?.(() => refreshAllForLang());
+  globalThis.DuomuI18n?.onChange?.(() => refreshAllForLang());
 });

@@ -62,8 +62,8 @@ function loadRenderingModule({ store = makeStore(), elements = new Map() } = {})
   let generator = null;
   const sandbox = {
     console,
-    CollieI18n: undefined,
-    collieApp: {
+    DuomuI18n: undefined,
+    duomuApp: {
       register(fn) { generator = fn(shared); },
     },
   };
@@ -200,7 +200,7 @@ test("markup, icon and i18n wiring exist in the shipped sources", () => {
 
   // Only the code/diff render paths opt into the toggle.
   const rendering = readWeb("app-file-preview-rendering.js");
-  assert.equal((rendering.match(/wrapable: true/g) || []).length, 2, "fv code + diff opt in");
+  assert.equal((rendering.match(/wrapable: true/g) || []).length, 3, "fv code + diff + inbox code opt in");
   const feedback = readWeb("app-file-reader-feedback.js");
   assert.equal((feedback.match(/wrapable: true/g) || []).length, 1, "wide reader code opts in");
 

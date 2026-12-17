@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get runMore() { return runMore; },
@@ -23,7 +23,7 @@ collieApp.register(function* (shared) {
     const t = r && shared.runs.threads.get(r);
     if (!t) return "";
     const on = shared.runOpen?.root === r;
-    return `<button type="button" class="run-more${on ? " on" : ""}" data-run="${(0, shared.esc)(r)}" aria-expanded="${on}">${ICON_RUN}<span>${(0, shared.esc)(globalThis.CollieI18n?.t("chat.replyCount", { n: t.items.length }) ?? `${t.items.length} 条回复`)}</span>${shared.ICON_MORE}</button>`;
+    return `<button type="button" class="run-more${on ? " on" : ""}" data-run="${(0, shared.esc)(r)}" aria-expanded="${on}">${ICON_RUN}<span>${(0, shared.esc)(globalThis.DuomuI18n?.t("chat.replyCount", { n: t.items.length }) ?? `${t.items.length} 条回复`)}</span>${shared.ICON_MORE}</button>`;
   }
   // The chat's buttons follow which run is open, without redrawing the chat.
   const markRunMore = () => {
@@ -33,7 +33,7 @@ collieApp.register(function* (shared) {
       b.setAttribute("aria-expanded", String(on));
     }
   };
-  const runWho = (e) => e.stub ? e.who : e.role === "user" ? (globalThis.CollieI18n?.t("chat.you") ?? "你") : "Collie";
+  const runWho = (e) => e.stub ? e.who : e.role === "user" ? (globalThis.DuomuI18n?.t("chat.you") ?? "你") : "Duomu";
   // Each entry carrying the run keeps its opening index, even when a file
   // adds more steps. runShut marks an opening whose run was closed by hand.
   let runTimer = 0, runSig = "", runIdx = -1, runShut = -1;
@@ -48,13 +48,17 @@ collieApp.register(function* (shared) {
       if (keepFile && (0, shared.$)("#app").classList.contains("has-file")) return false;
       (0, shared.closeFilePane)();
     }
-    const lent = !!borrower?.isOpen();
+    const borrower = activeBorrower();
+    const lent = !!borrower;
     if (lent) borrower.close(true);
-    else if (shared.runOpen?.root !== root && typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
+    else if (shared.runOpen?.root !== root) {
+      if (typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
+      if (typeof shared.clearExpandedMsgActs === "function") (0, shared.clearExpandedMsgActs)("run-thread");
+    }
     if (!fromHistory) {
       if (lent && history.state?.reader) {
         history.replaceState({ ...history.state, reader: undefined, readerStart: undefined, run: root, runStart: history.state.readerStart ?? shared.navCur, ...(yieldFile && { file: undefined }) }, "");
-      } else if (shared.runOpen && history.state?.run) {
+      } else if ((shared.runOpen || lent) && history.state?.run) {
         history.replaceState({ ...history.state, run: root, runStart: shared.navCur, ...(yieldFile && { file: undefined }) }, "");
       } else (0, shared.layerStep)({ run: root, runStart: shared.navCur + 1 });
       runShut = -1;
@@ -66,25 +70,50 @@ collieApp.register(function* (shared) {
     if (runPane.hidden) { runPane.hidden = false; runSig = ""; runPane.offsetWidth; }
     (0, shared.$)("#app").classList.add("has-run");
     const ri = (0, shared.$)("#run-input");
-    if (ri) ri.placeholder = globalThis.CollieI18n?.t("collie.replyPlaceholder") ?? "回复…";
+    if (ri) ri.placeholder = globalThis.DuomuI18n?.t("collie.replyPlaceholder") ?? "回复…";
     (0, shared.$)("#run-composer")._selectDraft();
     markRunMore();
     renderRun({ focus, bottom: !focus });
     if (!shared.touchMQ.matches) runInput.focus({ preventScroll: true });
     return true;
   }
-  // Another reader can borrow the pane (topics and goals, app-topics.js).
-  // Closing by hand, going back or forward and Esc reach it through here.
-  // b: { isOpen(), dismiss(), close(handover), sync(state) -> the step is its }.
-  let borrower = null;
-  function lendRunPane(b) {
-    borrower = b;
-    // The reader takes the pane from an open run without its slide-out.
-    return { yieldRun() { if (!shared.runOpen) return; shared.runOpen = null; clearTimeout(runTimer); markRunMore(); } };
+  // Readers share the pane, but only one can own it at a time.
+  const borrowers = [];
+  const activeBorrower = () => borrowers.find((reader) => reader.isOpen());
+  function lendRunPane(reader) {
+    borrowers.push(reader);
+    return {
+      yieldRun() {
+        for (const other of borrowers) {
+          if (other !== reader && other.isOpen()) other.close(true);
+        }
+        clearTimeout(runTimer);
+        runSig = ""; // the borrower will replace the run's DOM
+        if (!shared.runOpen) return;
+        shared.optCompose?.onCloseRun?.();
+        shared.clearExpandedMsgActs?.("run-thread");
+        shared.runOpen = null;
+        markRunMore();
+      },
+      isBorrowed: () => !!activeBorrower(),
+      stepReader,
+      setWidth: () => (0, shared.setBesideW)("run", shared.store.get("runW", 0) || RUN_W),
+    };
+  }
+  function stepReader(req, yieldFile, panelStep) {
+    const st = history.state || {};
+    const fileGone = yieldFile ? { file: undefined } : {};
+    if ((shared.runOpen || activeBorrower()) && (st.run || st.reader)) {
+      history.replaceState({ ...st, ...fileGone, run: undefined, runStart: undefined,
+        reader: req, readerStart: st.readerStart ?? st.runStart ?? shared.navCur }, "");
+    } else if (panelStep) {
+      history.replaceState({ ...st, ...fileGone, reader: req, readerStart: shared.navCur }, "");
+    } else (0, shared.layerStep)({ reader: req, readerStart: shared.navCur + 1 });
   }
   // Closing it by hand takes back its step in history.
   function dismissRun() {
-    if (borrower?.isOpen()) { borrower.dismiss(); return; }
+    const borrower = activeBorrower();
+    if (borrower) { borrower.dismiss(); return; }
     if (shared.runOpen && history.state?.run && shared.navCur === runIdx && !history.state?.leaderChat) { history.back(); return; }
     closeRun();
     runShut = runIdx;
@@ -95,7 +124,7 @@ collieApp.register(function* (shared) {
   }
   // After going back or forward in the chat: the run that step has open.
   function syncRun() {
-    if (borrower?.sync(history.state)) return;
+    if (borrowers.some((reader) => reader.sync?.(history.state))) return;
     const r = history.state?.run;
     if (!r) { closeRun(); return; }
     if ((history.state.runStart ?? shared.navCur) === runShut) {
@@ -112,8 +141,9 @@ collieApp.register(function* (shared) {
   }
   function closeRun() {
     if (typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
-    if (borrower?.isOpen()) borrower.close(); // leaving the chat, or making room: the reader goes too
+    activeBorrower()?.close(); // leaving the chat, or making room: the reader goes too
     if (!shared.runOpen) return;
+    if (typeof shared.clearExpandedMsgActs === "function") (0, shared.clearExpandedMsgActs)("run-thread");
     shared.runOpen = null;
     (0, shared.$)("#app").classList.remove("has-run");
     markRunMore();
@@ -160,7 +190,7 @@ collieApp.register(function* (shared) {
   runPane.addEventListener("click", (e) => { if (e.target.closest("[data-run-close]")) dismissRun(); });
   // Esc closes what is on top: a file beside it, a list or a dialog goes first.
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || !(shared.runOpen || borrower?.isOpen()) || (0, shared.composing)(e) || (0, shared.$)("#app").classList.contains("has-file")) return;
+    if (e.key !== "Escape" || !(shared.runOpen || activeBorrower()) || (0, shared.composing)(e) || (0, shared.$)("#app").classList.contains("has-file")) return;
     const taskPopoverOpen = !shared.taskPanel.hidden && !shared.taskDock.pinned;
     const topicListOnTop = !(typeof matchMedia === "function" && matchMedia("(max-width: 1000px)").matches) && !!document.querySelector("#ptx-bar:not([hidden]) .ptx-bar-panel");
     if ((typeof shared.optCompose !== "undefined" && shared.optCompose?.isLinked?.("run")) || shared.pendingOpen || taskPopoverOpen || shared.hdrStatus.openId || topicListOnTop || document.querySelector("dialog[open]")) return;
@@ -181,7 +211,7 @@ collieApp.register(function* (shared) {
       if (picked) { owner.reply = null; (0, shared.drawRunReply)(owner); }
       const re = picked ? { ...picked, topic: picked.topic || topicName } : null;
       try {
-        const sending = (0, shared.sendSuper)(draft, re, ready, hasFiles ? owner.machine || "local" : undefined, null, { topic: topicName });
+        const sending = (0, shared.sendSuper)(draft, re, ready, null, { topic: topicName });
         runBody.scrollTop = runBody.scrollHeight;
         const sent = await sending;
         if (hasPastes && sent?.receipt?.state === "failed" && picked) {
@@ -198,13 +228,13 @@ collieApp.register(function* (shared) {
       }
     }
     const t = shared.runOpen && shared.runs.threads.get(shared.runOpen.root);
-    if (!t) throw new Error(globalThis.CollieI18n?.t("chat.runClosed") ?? "这串回复已经关上了");
+    if (!t) throw new Error(globalThis.DuomuI18n?.t("chat.runClosed") ?? "这串回复已经关上了");
     const picked = owner?.reply;
     if (picked) { owner.reply = null; (0, shared.drawRunReply)(owner); }
     const last = [...t.items].reverse().find((x) => x.id) || t.root;
     const re = picked || { entry: last.id, who: last.stub ? last.who : runWho(last), text: last.text };
     try {
-      const sent = await (0, shared.sendSuper)(draft, re, ready, hasFiles ? owner.machine || "local" : undefined);
+      const sent = await (0, shared.sendSuper)(draft, re, ready);
       if (hasPastes && sent?.receipt?.state === "failed" && picked) {
         owner.reply ||= picked;
         if ((0, shared.$)("#run-composer")._selectDraft?.() === owner) (0, shared.drawRunReply)(owner);
@@ -217,7 +247,7 @@ collieApp.register(function* (shared) {
       }
       throw err;
     }
-  }, () => (0, shared.targetNow)().machine, null, null, () => {
+  }, () => shared.sup?.router?.machine || "", null, null, () => {
     const topicName = typeof shared.topicReaderName !== "undefined" ? shared.topicReaderName : "";
     return topicName ? "topic:" + topicName : (shared.runOpen?.root || "");
   }, (d) => (0, shared.drawRunReply)(d));

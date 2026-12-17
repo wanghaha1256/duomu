@@ -6,6 +6,9 @@
   "use strict";
   const SEP = "\u001f";
 
+  // A person's avatar shows the last two characters of their name, as Feishu's does.
+  const initials = (name) => Array.from(String(name || "")).slice(-2).join("");
+
   function esc(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -16,7 +19,7 @@
   const taskTabKey = (artifact, share) => `t${SEP}${artifact}${SEP}${share}`;
   const messageTabKey = (conv, messageId, url) =>
     `m${SEP}${conv}${SEP}${messageId}${SEP}${url}`;
-  // A Feishu link in a chat message, read on behalf of a Collie entry or an
+  // A Feishu link in a chat message, read on behalf of a Duomu entry or an
   // agent session (scope is "e:<entry>" or "s:<session>").
   const linkTabKey = (scope, url) => `l${SEP}${scope}${SEP}${url}`;
 
@@ -73,7 +76,7 @@
     a.innerHTML = linkCardBody({ ...card, url: a.getAttribute("href") || card.url });
     if (card.resolved && card.text) a.dataset.larkTitle = card.text;
   }
-  const linkCardBody = (node) => globalThis.collieInboxMessage?.linkCardBody?.(node) ?? esc(node.text || node.url);
+  const linkCardBody = (node) => globalThis.duomuInboxMessage?.linkCardBody?.(node) ?? esc(node.text || node.url);
 
   // A child is anchored inside its parent document block. The compound key
   // keeps several embeds of one document from overwriting each other.
@@ -166,6 +169,17 @@
     if (a.cell) return a.cell;
     if (a.blockId) return a.blockId;
     return "";
+  }
+
+  // Extract share URL metadata from an open request so error states can still
+  // offer "Open in Feishu" even when no tab was committed.
+  function requestShareMeta(req) {
+    if (!req || typeof req !== "object") return null;
+    if (req.shareMeta && typeof req.shareMeta === "object" && isLarkURL(req.shareMeta.url || req.shareMeta.browser_url || "")) {
+      return req.shareMeta;
+    }
+    const url = req.source?.url || req.body?.url || "";
+    return isLarkURL(url) ? { url } : null;
   }
 
   // Resolve the three independent open targets. A read result carries the
@@ -283,10 +297,10 @@
 
   function cellKey(letter, row) { return `${letter}${row}`; }
 
-  /* ── safe Lark XML → sanitized HTML string ──────────────────────────── */
-  // Small tolerant parser for the hub's doc XML. It builds a node tree; the
-  // renderer only emits an allow-list of tags and escapes every text/attr.
-  // Raw response.content is never assigned to innerHTML.
+  /* ── safe Lark XML → node tree ─────────────────────────────────────── */
+  // Small tolerant parser for the hub's doc XML. The renderer
+  // (app-lark-artifact-doc.js) only emits an allow-list of tags and escapes
+  // every text/attr. Raw response.content is never assigned to innerHTML.
   function parseXMLTree(xml) {
     const src = String(xml || "");
     let i = 0;
@@ -338,9 +352,6 @@
     return forest;
   }
 
-  const XML_BLOCK_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "blockquote", "li", "tr", "table", "ul", "ol", "pre", "hr"]);
-  const XML_INLINE_TAGS = new Set(["b", "strong", "i", "em", "u", "s", "del", "code", "span", "a", "br", "cite"]);
-
   function safeHref(value) {
     if (typeof value !== "string") return "";
     const v = value.trim();
@@ -348,41 +359,15 @@
     return "";
   }
 
-  function renderXmlNode(node, ctx) {
-    if (node.type === "text") return esc(node.text);
-    const { tag, attrs } = node;
-    // Raw/embedded active content is never rendered, including its text.
-    if (["script", "style", "iframe", "object", "embed", "link", "meta"].includes(tag)) return "";
-    if (tag === "sheet" || (tag === "cite" && attrs["file-type"] === "sheets")) {
-      const block = attrs.id || "";
-      const ready = block && ctx.embedBlocks && ctx.embedBlocks.has(block);
-      const range = attrs.range || attrs.cell || "";
-      return `<div class="lk-embed" data-lk-embed="${esc(block)}" data-lk-embed-ready="${ready ? "1" : "0"}">` +
-        `<span class="lk-embed-ico">${ctx.icon("table-2")}</span>` +
-        `<button type="button" class="lk-embed-open" data-lk-embed-open="${esc(block)}"${ready ? "" : " disabled"}>` +
-        `${esc(ctx.t("larkReader.embedOpen", "打开内嵌表格"))}${range ? ` · ${esc(range)}` : ""}</button></div>`;
-    }
-    if (tag === "br") return "<br>";
-    if (tag === "hr") return "<hr>";
-    if (tag === "img") return ""; // images are not carried as safe readable content here
-    const inner = node.children.map((c) => renderXmlNode(c, ctx)).join("");
-    const blockId = attrs.id && /^[A-Za-z0-9_-]{1,160}$/.test(attrs.id) ? attrs.id : "";
-    const anchorAttr = blockId ? ` data-lk-block="${esc(blockId)}"` : "";
-    if (tag === "a") {
-      const href = safeHref(attrs.href || attrs.url);
-      return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer"${anchorAttr}>${inner}</a>` : `<span${anchorAttr}>${inner}</span>`;
-    }
-    if (XML_BLOCK_TAGS.has(tag) || XML_INLINE_TAGS.has(tag)) {
-      const cls = tag === "cite" ? "lk-cite" : "";
-      return `<${tag}${cls ? ` class="${cls}"` : ""}${anchorAttr}>${inner}</${tag}>`;
-    }
-    // Unknown tags: keep their (already escaped) content, drop the wrapper.
-    return inner;
-  }
-
-  function xmlToSafeHTML(xml, ctx) {
-    const tree = parseXMLTree(xml);
-    return tree.map((n) => renderXmlNode(n, ctx)).join("");
+  // An embedded sheet inside a document: a button that opens it as a child tab.
+  function embedSheetHTML(attrs, ctx) {
+    const block = attrs.id || "";
+    const ready = block && ctx.embedBlocks && ctx.embedBlocks.has(block);
+    const range = attrs.range || attrs.cell || "";
+    return `<div class="lk-embed" data-lk-embed="${esc(block)}" data-lk-embed-ready="${ready ? "1" : "0"}">` +
+      `<span class="lk-embed-ico">${globalThis.duomuLarkDocIcons?.svg("sheet") || ctx.icon("table-2")}</span>` +
+      `<button type="button" class="lk-embed-open" data-lk-embed-open="${esc(block)}"${ready ? "" : " disabled"}>` +
+      `${esc(ctx.t("larkReader.embedOpen", "打开内嵌表格"))}${range ? ` · ${esc(range)}` : ""}</button></div>`;
   }
 
   /* ── return-to-source geometry: only fill the gap, never over-scroll ── */
@@ -419,14 +404,14 @@
   }
 
   const api = {
-    esc, isLarkURL, colToNum, numToCol, firstCell,
+    esc, initials, isLarkURL, colToNum, numToCol, firstCell,
     browserJumpURL, appLinkURL, desktopLaunchKind, anchorFromShareURL, anchorLabel,
-    resolveShareURLs, launchPlan,
+    resolveShareURLs, requestShareMeta, launchPlan,
     parseAnnotatedCSV, splitCsvRecords, columnItems, buildSheetModel, cellKey,
-    parseXMLTree, xmlToSafeHTML, safeHref, returnScrollDelta, locateSourceMessage,
+    parseXMLTree, embedSheetHTML, safeHref, returnScrollDelta, locateSourceMessage,
     taskTabKey, messageTabKey, linkTabKey, childTabKey, kindLabel, linkCardHTML, paintLinkPreview, larkDocRef, linkTitle, textLinkCards,
   };
-  if (typeof window !== "undefined") window.collieLarkCore = api;
-  if (typeof globalThis !== "undefined") globalThis.collieLarkCore = api;
+  if (typeof window !== "undefined") window.duomuLarkCore = api;
+  if (typeof globalThis !== "undefined") globalThis.duomuLarkCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

@@ -14,7 +14,7 @@ function loadTopics() {
   const ctx = { window: {}, globalThis: null, TextEncoder, AbortController, AbortSignal, URLSearchParams };
   ctx.globalThis = ctx;
   for (const f of ["icons.js", "time.js", "topics.js"]) vm.runInNewContext(readWeb(f), ctx);
-  return ctx.window.collieTopics;
+  return ctx.window.duomuTopics;
 }
 
 test("done row renders only authoritative done_at and ignores later chat activity", () => {
@@ -132,20 +132,20 @@ test("out-of-window pending row jumps to historical decision instead of opening 
     barEl._q = (s) => s === "[data-ptx-bar-toggle]" ? toggleBtn : null;
   }
 
-  const body = new El("body"), appEl = new El("div"), vCollie = new El("section"), viewer = new El("div"), thread = new El("div");
+  const body = new El("body"), appEl = new El("div"), vDuomu = new El("section"), viewer = new El("div"), thread = new El("div");
   const composer = new El("form"), pendingWrap = new El("div"), runView = new El("aside"), runThread = new El("div");
   const runBody = new El("div"), runTitle = new El("div"), runComposer = new El("form"), taskPanel = new El("div");
   const runCloseBtn = new El("button"); runCloseBtn.setAttribute("data-run-close", "");
-  appEl.id = "app"; vCollie.id = "v-collie"; thread.id = "super-thread"; pendingWrap.id = "pending-wrap";
+  appEl.id = "app"; vDuomu.id = "v-duomu"; thread.id = "super-thread"; pendingWrap.id = "pending-wrap";
   runView.id = "run-view"; runView.hidden = true; taskPanel.hidden = true;
   runView.append(runCloseBtn);
   runView._q = (s) => s === "[data-run-close]" ? runCloseBtn : null;
   runView._qa = (s) => s === "[data-run-close]" ? [runCloseBtn] : [];
-  viewer.append(thread); composer.append(pendingWrap); vCollie.append(viewer, composer);
-  body.append(appEl, vCollie, runView, taskPanel);
+  viewer.append(thread); composer.append(pendingWrap); vDuomu.append(viewer, composer);
+  body.append(appEl, vDuomu, runView, taskPanel);
 
   const byId = {
-    "#v-collie": vCollie, "#super-thread": thread, "#pending-wrap": pendingWrap, "#run-view": runView,
+    "#v-duomu": vDuomu, "#super-thread": thread, "#pending-wrap": pendingWrap, "#run-view": runView,
     "#run-thread": runThread, "#run-body": runBody, "#run-title": runTitle, "#run-composer": runComposer,
     "#app": appEl, "#task-panel": taskPanel,
   };
@@ -167,6 +167,12 @@ test("out-of-window pending row jumps to historical decision instead of opening 
   };
   let activePendingList = [{ id: "e-old-1", summary: "窗外旧决策1" }, { id: "e-old-2", summary: "窗外旧决策2" }];
   let foldTarget = "", runOpt = null;
+  const readerLender = {
+    yieldRun() {},
+    setWidth() {},
+    isBorrowed: () => false,
+    stepReader(reader) { win.history.state = { reader }; },
+  };
   const shared = {
     ...withMainChatStubs(),
     $: (s) => byId[s] || null,
@@ -175,8 +181,7 @@ test("out-of-window pending row jumps to historical decision instead of opening 
     esc, view: "collie", AT_BOTTOM_PX: 40, navCur: 1, runOpen: null, pendingOpen: false,
     taskPanel, taskDock: { pinned: false }, hdrStatus: { openId: "" }, composing: () => false,
     store: { get: (_, d) => d, set() {} }, roomFor: () => true, closeFilePane() {}, toggleTaskPanel() {},
-    setBesideW() {}, layerStep(st) { win.history.state = st; },
-    lendRunPane: (cb) => { lenderCb = cb; return { yieldRun() {} }; },
+    lendRunPane: (cb) => { lenderCb = cb; return readerLender; },
     activePending: () => activePendingList,
     renderPendingBar() {}, renderTaskPanel() {}, markProgrammaticScroll() {},
     jumpToEntry: async (id) => {
@@ -213,9 +218,9 @@ test("out-of-window pending row jumps to historical decision instead of opening 
 
   const mods = [];
   const win = {
-    collieTopics: T, collieIcons: { svg: () => "" },
-    collieRichText: { replaceThread(el, html) { el.innerHTML = html; } },
-    collieApp: { register: (fn) => { mods.push(fn); } },
+    duomuTopics: T, duomuIcons: { svg: () => "" },
+    duomuRichText: { replaceThread(el, html) { el.innerHTML = html; } },
+    duomuApp: { register: (fn) => { mods.push(fn); } },
     document: doc, history: { state: {}, replaceState(st) { this.state = st; }, back() {} },
     getComputedStyle: () => ({ paddingLeft: "16px", paddingRight: "16px" }),
     requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {}, setTimeout, clearTimeout, AbortSignal,

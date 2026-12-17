@@ -82,11 +82,11 @@ function loadShareCard({ lang = "zh", skin = "default", theme = "light", isSecur
   ctx.window = ctx;
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const f of ["i18n.js", "i18n-core.js", "i18n-chat.js", "i18n-share-card.js", "i18n-settings.js", "i18n-reader.js", "share-card.js"]) {
+  for (const f of ["i18n.js", "i18n-core.js", "i18n-chat.js", "i18n-share-card.js", "i18n-settings.js", "i18n-reader.js", "markdown.js", "rich-content.js", "share-card.js"]) {
     vm.runInContext(readWeb(f), ctx, { filename: f });
   }
-  ctx.CollieI18n.setLang(lang, { persist: false, notify: false });
-  return { sc: ctx.collieShareCard, T: ctx.collieShareCard._test, ctx };
+  ctx.DuomuI18n.setLang(lang, { persist: false, notify: false });
+  return { sc: ctx.duomuShareCard, T: ctx.duomuShareCard._test, ctx };
 }
 
 test("auto-sanitization masks tokens, secrets, private IPs, emails, local paths, and sensitive inline code", () => {
@@ -542,7 +542,7 @@ test("supports all 4 Duomu skins x light/dark, bilingual labels, scale clamp, SV
   assert.match(toasts[0][0], /HTTP/);
 });
 
-test("entry button renders only on Collie replies, avoids PWA share collisions, and stays synced with SW + demo + design tokens", () => {
+test("entry button renders only on Duomu replies, avoids PWA share collisions, and stays synced with SW + demo + design tokens", () => {
   const actionsSrc = readWeb("app-file-feedback-message-actions.js");
   const msgActsSection = actionsSrc.slice(actionsSrc.indexOf("const msgActs ="), actionsSrc.indexOf("const mineActs ="));
   const mineActsSection = actionsSrc.slice(actionsSrc.indexOf("const mineActs ="), actionsSrc.indexOf("const quoteLine ="));
@@ -572,10 +572,10 @@ test("entry button renders only on Collie replies, avoids PWA share collisions, 
   // Relative names resolve against document.baseURI so sub-path demos work.
   assert.match(feedbackSrc, /new URL\(name, document\.baseURI\)/);
   // The lazy dictionary re-translates the DOM once its keys arrive.
-  assert.match(feedbackSrc, /CollieI18n\?\.applyDOM/);
+  assert.match(feedbackSrc, /DuomuI18n\?\.applyDOM/);
 
   // Lazy assets stay in the service-worker precache via the deferred shell list.
-  const serverWeb = readFileSync(path.join(ROOT, "internal/collie/server_web.go"), "utf8");
+  const serverWeb = readFileSync(path.join(ROOT, "internal/duomu/server_web.go"), "utf8");
   assert.match(serverWeb, /"\/share-card\.css"/);
   assert.match(serverWeb, /"\/i18n-share-card\.js"/);
   assert.match(serverWeb, /"\/share-card\.js"/);
@@ -822,7 +822,7 @@ test("Mermaid capture filters nested frames and invalidates stale bitmap tasks",
   T.state.bundle = bundle;
   T.state.mediaCache.clear();
   let calls = 0;
-  ctx.collieRichViewer = {
+  ctx.duomuRichViewer = {
     async frameSVG(actual, signal) {
       calls++;
       assert.equal(actual, frame);
@@ -849,7 +849,7 @@ test("Mermaid capture filters nested frames and invalidates stale bitmap tasks",
 
   T.state.mediaCache.clear();
   let release;
-  ctx.collieRichViewer.frameSVG = () => new Promise((resolve) => { release = resolve; });
+  ctx.duomuRichViewer.frameSVG = () => new Promise((resolve) => { release = resolve; });
   const stale = T.captureMediaForModel(model);
   const withoutMedia = T.buildRenderModel(bundle, {
     contextMode: "reply-only", sanitize: true, redactedIds: new Set(),
@@ -878,7 +878,7 @@ test("restoring trimmed media recaptures bitmaps after cache eviction", async ()
   const bundle = T.resolveContextBundle({ target: entry, entries: [entry], msgEl });
   const media = T.findSingleBlock(bundle, { kind: "mermaid", index: 0 });
   let calls = 0;
-  ctx.collieRichViewer = {
+  ctx.duomuRichViewer = {
     async frameSVG(actual) {
       assert.equal(actual, frame);
       calls++;
@@ -919,4 +919,26 @@ test("restoring trimmed media recaptures bitmaps after cache eviction", async ()
   T.resetTrim();
   await waitForCapture(2);
   assert.match(decodeURIComponent(T.state.mediaCache.get(cacheKey).src), /restored/);
+});
+
+test("share-card tokenizeInline keeps currency dollar pairs as plain text and preserves inline math", () => {
+  const { T } = loadShareCard();
+  for (const line of [
+    "Opus 5.5：约 $452，表里写的约 400$，高 13%",
+    "Sol：约 $226，表里写的约 240$，低 6%",
+  ]) {
+    const tokens = JSON.parse(JSON.stringify(T.tokenizeInline(line, false)));
+    assert.deepEqual(tokens, [{ kind: "text", text: line }]);
+  }
+  const mixed = JSON.parse(JSON.stringify(T.tokenizeInline("约 $452，**高 13%**，约 400$，公式 $x^2$、$\\alpha + \\beta$ 与 $\\text{费用} = 10$", false)));
+  assert.deepEqual(mixed, [
+    { kind: "text", text: "约 $452，" },
+    { kind: "bold", text: "高 13%" },
+    { kind: "text", text: "，约 400$，公式 " },
+    { kind: "code", text: "x^2" },
+    { kind: "text", text: "、" },
+    { kind: "code", text: "\\alpha + \\beta" },
+    { kind: "text", text: " 与 " },
+    { kind: "code", text: "\\text{费用} = 10" },
+  ]);
 });

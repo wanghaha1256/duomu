@@ -1,7 +1,7 @@
-/* Collie i18n dictionary — preferences, devices, upgrades, metrics, disk, diagnostics. */
+/* Duomu i18n dictionary — preferences, devices, upgrades, metrics, disk, diagnostics. */
 (() => {
   "use strict";
-  const I = globalThis.CollieI18n;
+  const I = globalThis.DuomuI18n;
   if (!I) return;
 
   I.add({
@@ -62,8 +62,8 @@
     "prefs.pushTestFail": ["推送失败：{err}", "Push failed: {err}"],
     "prefs.notifyNotAllowed": ["浏览器没有允许通知", "Browser did not grant notification permission"],
     "prefs.footer": [
-      'Collie 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。',
-      'Collie settings (which agent Collie runs on, default dispatch computer, notification bots) live in <a href="#/auto" data-auto-tab="settings">Automation → Settings</a>; computers and phones are in <a href="#/devices">Devices</a>.',
+      'Duomu 本身的设置（它自己用哪个 agent、派活默认在哪台电脑、通知机器人）在 <a href="#/auto" data-auto-tab="settings">自动化 → 设置</a>；电脑和手机的连接在 <a href="#/devices">设备</a>。',
+      'Duomu settings (which agent Duomu runs on, default dispatch computer, notification bots) live in <a href="#/auto" data-auto-tab="settings">Automation → Settings</a>; computers and phones are in <a href="#/devices">Devices</a>.',
     ],
 
     // Device pairing & hubs
@@ -103,7 +103,7 @@
     "dev.addHubNamePh": ["叫它什么（可选）", "Display name (optional)"],
     "dev.add": ["添加", "Add"],
     "dev.hubMinVer": ["那个 hub 也要是 v0.2.4 以后的版本。", "That hub also needs to be v0.2.4 or later."],
-    "dev.pairIntro": ["Duomu 适合放在一台常开的开发机上当 hub：手机、平板和浏览器只连 hub；你的 Mac 等电脑运行 <code>collie node</code> 主动连上来，hub 就能在上面开 agent、看对话、处理确认。不用开端口，也不需要 SSH。", "Run Duomu as a hub on an always-on machine: phones, tablets, and browsers connect only to the hub; your Mac or other computers run <code>collie node</code> to connect outbound so the hub can launch agents, view sessions, and handle approvals without open ports or SSH."],
+    "dev.pairIntro": ["Duomu 适合放在一台常开的开发机上当 hub：手机、平板和浏览器只连 hub；你的 Mac 等电脑运行 <code>duomu node</code> 主动连上来，hub 就能在上面开 agent、看对话、处理确认。不用开端口，也不需要 SSH。", "Run Duomu as a hub on an always-on machine: phones, tablets, and browsers connect only to the hub; your Mac or other computers run <code>duomu node</code> to connect outbound so the hub can launch agents, view sessions, and handle approvals without open ports or SSH."],
     "dev.pairPhone": ["连接手机或平板", "Connect Phone or Tablet"],
     "dev.qrAlt": ["配对二维码", "Pairing QR code"],
     "dev.qrRetry": ["生成失败，重试", "Failed, retry"],
@@ -113,7 +113,7 @@
     "dev.useAddr": ["用这个地址", "Use address"],
     "dev.pairMachine": ["连接一台电脑", "Connect a Computer"],
     "dev.pairMachineHint": ["在要加入的电脑上运行以下命令。脚本会安装 Duomu 发布版并启动后台服务。", "Run this command on the computer to join. The script installs the release and starts the background service."],
-    "dev.alreadyInstalled": ["已经装了 collie 的话：", "If collie is already installed:"],
+    "dev.alreadyInstalled": ["已经装了 duomu 的话：", "If duomu is already installed:"],
     "dev.nodeValidOnce": ["<b>{left}</b> 内有效，只能用一次。之后它会自动重连。", "Valid for <b>{left}</b>, single-use. It reconnects automatically afterwards."],
     "dev.genNodeCmd": ["生成连接命令", "Generate connect command"],
     "dev.nodeNetHint": ["需要这台电脑能访问上面的地址（同一内网或 VPN）。", "The computer must be able to reach the address above (same LAN or VPN)."],

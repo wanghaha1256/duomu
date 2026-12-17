@@ -3,7 +3,7 @@
  * injected request sink; loaded after app-lark-artifact-core.js. */
 (() => {
   "use strict";
-  const C = globalThis.collieLarkCore;
+  const C = globalThis.duomuLarkCore;
   if (!C) return;
   const { taskTabKey, messageTabKey, linkTabKey, childTabKey, firstCell, anchorFromShareURL } = C;
 
@@ -93,7 +93,23 @@
         if (isStale(key, gen, token)) return null;
         inflight.delete(key);
         // Failure never commits a tab or body.
-        error = { key, status: err?.status || 0, message: err?.message || "read-failed", request: req };
+        const pa = err?.data?.permission_apply && typeof err.data.permission_apply === "object"
+          ? err.data.permission_apply : null;
+        error = {
+          key,
+          status: err?.status || 0,
+          code: err?.code || "",
+          message: err?.message || "read-failed",
+          request: req,
+          permissionApply: pa,
+          permForm: {
+            perm: pa?.applied?.perm === "edit" ? "edit" : "view",
+            remark: "",
+            submitting: false,
+            reapplying: false,
+            error: "",
+          },
+        };
         if (activeKey === key) activeKey = order[order.length - 1] || null;
         emit();
         return null;
@@ -106,6 +122,7 @@
         return null;
       }
       const tab = tabFromResponse(key, res, { source, shareMeta, title, kind });
+      tab.request = req; // re-read with another worksheet (openSheet)
       tabs.set(key, tab);
       if (!order.includes(key)) order.push(key);
       // A late background load must not steal the active tab after the user
@@ -135,7 +152,7 @@
       shareMeta: p.shareMeta || null,
     });
 
-    // A Feishu link in a chat message: the hub checks it against the Collie
+    // A Feishu link in a chat message: the hub checks it against the Duomu
     // entry, or takes it from an agent session it cannot see into.
     const openLink = (p) => {
       const scope = p.entry ? { entry: p.entry } : { session: p.session };
@@ -146,6 +163,29 @@
         shareMeta: null, title: p.title, kind: p.kind,
       });
     };
+
+    // Another worksheet of the open workbook, read through the same source,
+    // takes the current tab's place in the tab strip.
+    async function openSheet(sheetId) {
+      const tab = current();
+      const base = tab?.request;
+      if (!base || !sheetId) return null;
+      const baseKey = base.baseKey || base.key;
+      const next = await open({ ...base, baseKey, key: `${baseKey}\u001fsheet\u001f${sheetId}`,
+        body: { ...base.body, sheet: sheetId }, title: "" });
+      if (!next || next.key === tab.key || !tabs.has(tab.key)) return next;
+      const at = order.indexOf(tab.key), moved = order.indexOf(next.key);
+      if (at >= 0 && moved >= 0) { order.splice(moved, 1); order.splice(at, 0, next.key); }
+      const stillHere = activeKey === tab.key || activeKey === next.key;
+      closeTab(tab.key);
+      // The reader moved to another tab while this worksheet loaded: stay there.
+      if (stillHere) {
+        activeKey = next.key;
+        visible = true;
+      }
+      emit();
+      return next;
+    }
 
     function openChild(key) {
       const child = children.get(key);
@@ -228,18 +268,40 @@
     function enable() { enabled = true; emit(); }
     function isEnabled() { return enabled; }
 
+    function setPermDraft(patch) {
+      if (!error || !error.permForm || !patch) return;
+      if (patch.perm === "view" || patch.perm === "edit") error.permForm.perm = patch.perm;
+      if (typeof patch.remark === "string") error.permForm.remark = patch.remark;
+    }
+    function setPermState(patch) {
+      if (!error || !error.permForm || !patch) return;
+      if (typeof patch.submitting === "boolean") error.permForm.submitting = patch.submitting;
+      if (typeof patch.reapplying === "boolean") error.permForm.reapplying = patch.reapplying;
+      if (typeof patch.error === "string") error.permForm.error = patch.error;
+      if (patch.perm === "view" || patch.perm === "edit") error.permForm.perm = patch.perm;
+      if (typeof patch.remark === "string") error.permForm.remark = patch.remark;
+      if (patch.applied) {
+        error.permissionApply = { ...(error.permissionApply || { supported: true }), applied: patch.applied };
+        error.permForm.submitting = false;
+        error.permForm.reapplying = false;
+        error.permForm.error = "";
+        error.permForm.perm = patch.applied.perm === "edit" ? "edit" : "view";
+      }
+      emit();
+    }
+
     function current() { return tabs.get(activeKey) || null; }
 
     return {
       open,
-      subscribe, snapshot, openTask, openMessage, openLink, openChild, switchTo, closeTab,
+      subscribe, snapshot, openTask, openMessage, openLink, openChild, openSheet, switchTo, closeTab,
       closeReader, disable, enable, isEnabled,
-      rememberView, selectCell, backToParent,
+      rememberView, selectCell, backToParent, setPermDraft, setPermState,
       current, tabs, order, children,
     };
   }
 
   C.createStore = createStore;
-  globalThis.collieLarkCore = C;
+  globalThis.duomuLarkCore = C;
   if (typeof module !== "undefined" && module.exports) module.exports = C;
 })();

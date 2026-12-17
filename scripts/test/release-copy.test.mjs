@@ -120,7 +120,7 @@ test("validateCopy rejects SHA, real paths, branches and explicit machine refere
   for (const mutate of [
     (c) => { c.zh[0].description = "提交 abc1234def 修复。"; },
     (c) => { c.en[0].description = "See scripts/release-copy.mjs."; },
-    (c) => { c.en[0].description = "See internal/collie/releases.go."; },
+    (c) => { c.en[0].description = "See internal/duomu/releases.go."; },
     (c) => { c.zh[0].description = "路径 /home/example/Workspaces/x 泄露。"; },
     (c) => { c.en[0].description = "From feat/new-widget branch."; },
     (c) => { c.zh[0].description = "在 buildbox 机器上验证。"; }, (c) => { c.en[0].description = "Reproduced on machine buildbox."; },
@@ -288,8 +288,8 @@ test("CLI help and argument errors use parseArgs conventions", async () => {
   const help = await runMain(["--help"]);
   assert.equal(help.code, 0);
   assert.match(help.out, /--from/);
-  assert.match(help.out, /COLLIE_RELEASE_CLAUDE_BIN/);
-  assert.match(help.out, /COLLIE_RELEASE_COPY_SKIP_SCAN=1/);
+  assert.match(help.out, /DUOMU_RELEASE_CLAUDE_BIN/);
+  assert.match(help.out, /DUOMU_RELEASE_COPY_SKIP_SCAN=1/);
   const shortHelp = await runMain(["-h"]);
   assert.equal(shortHelp.code, 0);
   const bad = await runMain(["--bogus"]);
@@ -407,12 +407,18 @@ test("skip-scan environment warns and leaves structural failures closed", async 
   makeCommit(repo, "feat: sample feature");
   const fake = path.join(root, "claude-fake");
   writeFakeClaude(fake, "sha");
-  const env = { ...process.env, COLLIE_RELEASE_COPY_SKIP_SCAN: "1" };
+  const env = { ...process.env, DUOMU_RELEASE_COPY_SKIP_SCAN: "1" };
   const args = ["--repo", repo, "--from", "v2026.1210.1", "--to", "HEAD"];
   const allowed = await runMain(args, { claudeBin: fake, env });
   assert.equal(allowed.code, 0, allowed.err);
   assert.match(allowed.out, /duomu-release:zh/);
-  assert.match(allowed.err, /警告：COLLIE_RELEASE_COPY_SKIP_SCAN=1/);
+  assert.match(allowed.err, /警告：DUOMU_RELEASE_COPY_SKIP_SCAN=1/);
+
+  const legacyEnv = { ...process.env, COLLIE_RELEASE_COPY_SKIP_SCAN: "1" };
+  delete legacyEnv.DUOMU_RELEASE_COPY_SKIP_SCAN;
+  const legacyAllowed = await runMain(args, { claudeBin: fake, env: legacyEnv });
+  assert.equal(legacyAllowed.code, 0, legacyAllowed.err);
+  assert.match(legacyAllowed.err, /警告：COLLIE_RELEASE_COPY_SKIP_SCAN=1/);
 
   writeFakeClaude(fake, "missing-en");
   const invalid = await runMain(args, { claudeBin: fake, env });
@@ -455,7 +461,7 @@ test("release.sh --publish embeds bilingual marker copy before install notes", (
   assert.ok(notes.indexOf("<!-- duomu-release:zh -->") < notes.indexOf("## 新功能"));
   assert.ok(notes.indexOf("## 新功能") < notes.indexOf("## 修复"));
   assert.ok(notes.indexOf("<!-- duomu-release:en -->") < notes.indexOf("## New features"));
-  assert.ok(notes.indexOf("<!-- duomu-release:end -->") < notes.indexOf("https://collie.taoai.site/install.sh"));
+  assert.ok(notes.indexOf("<!-- duomu-release:end -->") < notes.indexOf("https://duomu.taoai.site/install.sh"));
   assert.match(notes, /shell feature two/);
   assert.match(notes, /shell fix two/);
   assert.doesNotMatch(notes, /shell feature one/);

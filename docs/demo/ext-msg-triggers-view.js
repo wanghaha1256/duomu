@@ -3,22 +3,22 @@
 // editing and the bound filter-records ledger.
 (() => {
   "use strict";
-  const tx = (key, vars, zh) => globalThis.CollieI18n?.t(key, vars, zh)
+  const tx = (key, vars, zh) => globalThis.DuomuI18n?.t(key, vars, zh)
     ?? (vars ? String(zh).replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? "")) : zh);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const icon = (name, cls = "") => window.collieIcons?.svg ? window.collieIcons.svg(name, cls) : "";
+  const icon = (name, cls = "") => window.duomuIcons?.svg ? window.duomuIcons.svg(name, cls) : "";
 
   function cardTitle(iconName, text) {
-    return window.collieIcons?.title ? window.collieIcons.title(iconName, esc(text)) : `<span class="h-t">${esc(text)}</span>`;
+    return window.duomuIcons?.title ? window.duomuIcons.title(iconName, esc(text)) : `<span class="h-t">${esc(text)}</span>`;
   }
 
   function protoShort(proto) {
-    return window.collieSmallModel?.protoShort ? window.collieSmallModel.protoShort(proto) : (proto || "");
+    return window.duomuSmallModel?.protoShort ? window.duomuSmallModel.protoShort(proto) : (proto || "");
   }
 
   function providerDisplayName(provider) {
-    return window.collieSmallModel?.providerDisplayName
-      ? window.collieSmallModel.providerDisplayName(provider)
+    return window.duomuSmallModel?.providerDisplayName
+      ? window.duomuSmallModel.providerDisplayName(provider)
       : (provider.name || provider.id || "");
   }
 
@@ -36,7 +36,29 @@
   }
 
   function isDirectFilterMode(mode) {
-    return mode === "exact" || mode === "regex";
+    return mode === "exact" || mode === "regex" || mode === "reaction_count";
+  }
+
+  const reactionTriggerDefaultKey = "THUMBSUP";
+  const reactionMinCountDefault = 3;
+
+  function parseReactionMinCount(value) {
+    const raw = String(value ?? "").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
+  }
+
+  function parseReactionReactors(value) {
+    const items = Array.isArray(value)
+      ? value
+      : String(value ?? "").split(/[\n,，、]+/);
+    const out = [];
+    for (const item of items) {
+      const s = String(item ?? "").trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
   }
 
   const batchDefaultQuiet = 3;
@@ -99,16 +121,21 @@
         isNew: true,
         name: "",
         enabled: true,
-        scopes: { dm: true, group: false, at_me: false },
+        scopes: { dm: true, group: false, all_groups: false, at_me: false },
         chats: [],
         include_bot: false,
         include_muted: false,
+        include_topic_groups: false,
         provider_id: first ? first.id : "",
         model: first ? (first.default_model || first.models?.[0] || "") : "",
         filter_mode: "llm",
         filter_exact: "",
         filter_pattern: "",
         filter_prompt: "",
+        reaction_trigger_key: reactionTriggerDefaultKey,
+        reaction_min_count: reactionMinCountDefault,
+        reaction_reactor_min_count: "",
+        reaction_reactors: "",
         exec_mode: "llm",
         llm_prompt: "",
         fixed_reply: "",
@@ -126,7 +153,7 @@
     const f = rule.filter || {};
     const scopesArr = Array.isArray(f.scopes) && f.scopes.length
       ? f.scopes
-      : (f.scope === "dm" ? ["dm"] : f.scope === "group" ? ["group"] : []);
+      : (f.scope === "dm" ? ["dm"] : f.scope === "group" ? ["group"] : f.scope === "all_groups" ? ["all_groups"] : []);
     const sem = rule.semantic || {};
     const filterMode = isDirectFilterMode(sem.filter_mode) ? sem.filter_mode : "llm";
     const isDirect = isDirectFilterMode(filterMode);
@@ -139,17 +166,23 @@
       scopes: {
         dm: scopesArr.includes("dm"),
         group: scopesArr.includes("group"),
+        all_groups: scopesArr.includes("all_groups"),
         at_me: !!f.at_me,
       },
       chats: [...(f.chats || [])],
       include_bot: !!f.include_bot,
       include_muted: !!f.include_muted,
+      include_topic_groups: !!f.include_topic_groups,
       provider_id: isDirect ? "" : (sem.provider_id || ""),
       model: isDirect ? "" : (sem.model || ""),
       filter_mode: filterMode,
       filter_exact: sem.filter_exact || "",
       filter_pattern: sem.filter_pattern || "",
       filter_prompt: isDirect ? "" : (sem.filter_prompt || ""),
+      reaction_trigger_key: sem.reaction_trigger_key || reactionTriggerDefaultKey,
+      reaction_min_count: parseReactionMinCount(sem.reaction_min_count) ?? reactionMinCountDefault,
+      reaction_reactor_min_count: parseReactionMinCount(sem.reaction_reactor_min_count) ?? "",
+      reaction_reactors: Array.isArray(sem.reaction_reactors) ? sem.reaction_reactors.join("\n") : "",
       exec_mode: execModeOf(sem.exec_mode),
       llm_prompt: sem.llm_prompt || "",
       fixed_reply: sem.fixed_reply || "",
@@ -168,7 +201,8 @@
   function draftToPayload(draft, channel = "larkx") {
     const scopes = [];
     if (draft.scopes?.dm) scopes.push("dm");
-    if (draft.scopes?.group) scopes.push("group");
+    if (draft.scopes?.all_groups) scopes.push("all_groups");
+    else if (draft.scopes?.group) scopes.push("group");
     // A reaction is not a reply, so it never batches or counts toward a quota.
     const isReaction = draft.exec_mode === "reaction";
     const batchMode = !isReaction && draft.batch_mode === "quiet" ? "quiet" : "off";
@@ -189,6 +223,15 @@
     } else if (draft.filter_mode === "regex") {
       semantic.filter_mode = "regex";
       semantic.filter_pattern = String(draft.filter_pattern || "").trim();
+    } else if (draft.filter_mode === "reaction_count") {
+      semantic.filter_mode = "reaction_count";
+      semantic.reaction_trigger_key = String(draft.reaction_trigger_key || "").trim();
+      semantic.reaction_min_count = parseReactionMinCount(draft.reaction_min_count) ?? 0;
+      const reactors = parseReactionReactors(draft.reaction_reactors);
+      if (reactors.length) semantic.reaction_reactors = reactors;
+      if (String(draft.reaction_reactor_min_count ?? "").trim() !== "") {
+        semantic.reaction_reactor_min_count = parseReactionMinCount(draft.reaction_reactor_min_count) ?? 0;
+      }
     } else {
       semantic.provider_id = String(draft.provider_id || "").trim();
       semantic.model = String(draft.model || "").trim();
@@ -202,10 +245,11 @@
       filter: {
         channel,
         scopes,
-        chats: draft.scopes?.group ? [...(draft.chats || [])] : [],
+        chats: draft.scopes?.group && !draft.scopes?.all_groups ? [...(draft.chats || [])] : [],
         at_me: !!draft.scopes?.at_me,
         ...(draft.include_bot ? { include_bot: true } : {}),
-        ...(draft.include_muted ? { include_muted: true } : {}),
+        ...(draft.include_muted && (!draft.scopes?.all_groups || draft.scopes?.dm) ? { include_muted: true } : {}),
+        ...(draft.scopes?.all_groups && draft.include_topic_groups ? { include_topic_groups: true } : {}),
       },
       semantic,
       wake_policy: {
@@ -233,7 +277,10 @@
   function validatePayload(payload, providers) {
     if (!payload.name) return tx("mt.errNameRequired", null, "请填写规则名称");
     const scopes = payload.filter?.scopes || [];
-    if (!scopes.length) return tx("mt.errScopeRequired", null, "请至少选择一个作用会话范围（私聊或指定群聊）");
+    if (!scopes.length) return tx("mt.errScopeRequired", null, "请至少选择一个作用会话范围（私聊、指定群聊或所有群）");
+    if (scopes.includes("group") && scopes.includes("all_groups")) {
+      return tx("mt.errGroupScopeConflict", null, "「指定群聊」与「所有群」不能同时选择");
+    }
     if (scopes.includes("group") && !(payload.filter?.chats || []).length) {
       return tx("mt.errGroupsRequired", null, "选择「指定群聊」时请至少勾选一个群聊");
     }
@@ -247,6 +294,25 @@
       // is authoritative on the hub and its save error is shown inline.
       const pat = String(payload.semantic?.filter_pattern || "").trim();
       if (!pat) return tx("mt.errRegexRequired", null, "请填写正则表达式");
+    } else if (payload.semantic?.filter_mode === "reaction_count") {
+      if (!String(payload.semantic?.reaction_trigger_key || "").trim()) {
+        return tx("mt.errReactionTriggerKeyRequired", null, "请选择监听的飞书表情");
+      }
+      if (!Number.isSafeInteger(payload.semantic?.reaction_min_count) || payload.semantic.reaction_min_count < 1) {
+        return tx("mt.errReactionMinCount", null, "触发总人数须为不小于 1 的整数");
+      }
+      if (payload.semantic?.reaction_reactor_min_count !== undefined) {
+        const listMin = payload.semantic.reaction_reactor_min_count;
+        if (!Number.isSafeInteger(listMin) || listMin < 1) {
+          return tx("mt.errReactionReactorMinCount", null, "名单内至少人数须为不小于 1 的整数");
+        }
+        if (!(payload.semantic?.reaction_reactors || []).length) {
+          return tx("mt.errReactionReactorMinNeedList", null, "未填写限定成员名单时不能设置名单内至少人数");
+        }
+        if (listMin > payload.semantic.reaction_min_count) {
+          return tx("mt.errReactionReactorMinExceedsTotal", null, "名单内至少人数不能大于触发总人数");
+        }
+      }
     } else if (!payload.semantic?.filter_prompt) {
       return tx("mt.errFilterPromptRequired", null, "请填写小模型判别提示词");
     }
@@ -290,7 +356,13 @@
       : (f.scope ? [f.scope] : []);
     const parts = [];
     if (scopes.includes("dm")) parts.push(tx("mt.scopeDm", null, "私聊"));
-    if (scopes.includes("group")) parts.push(tx("mt.scopeGroupsCount", { n: (f.chats || []).length }, `${(f.chats || []).length}个群`));
+    if (scopes.includes("all_groups")) {
+      parts.push(f.include_topic_groups
+        ? tx("mt.scopeAllGroupsWithTopics", null, "所有群（含话题群）")
+        : tx("mt.scopeAllGroups", null, "所有群"));
+    } else if (scopes.includes("group")) {
+      parts.push(tx("mt.scopeGroupsCount", { n: (f.chats || []).length }, `${(f.chats || []).length}个群`));
+    }
     if (f.at_me) parts.push(tx("mt.scopeAtOnly", null, "仅 @我"));
     return parts.join(" · ") || tx("mt.scopeNone", null, "未选范围");
   }
@@ -300,7 +372,13 @@
   function draftScopeText(d) {
     const parts = [];
     if (d.scopes?.dm) parts.push(tx("mt.scopeDm", null, "私聊"));
-    if (d.scopes?.group) parts.push(tx("mt.scopeGroupsCount", { n: (d.chats || []).length }, `${(d.chats || []).length}个群`));
+    if (d.scopes?.all_groups) {
+      parts.push(d.include_topic_groups
+        ? tx("mt.scopeAllGroupsWithTopics", null, "所有群（含话题群）")
+        : tx("mt.scopeAllGroups", null, "所有群"));
+    } else if (d.scopes?.group) {
+      parts.push(tx("mt.scopeGroupsCount", { n: (d.chats || []).length }, `${(d.chats || []).length}个群`));
+    }
     if (d.scopes?.at_me) parts.push(tx("mt.scopeAtOnly", null, "仅 @我"));
     return parts.join(" · ") || tx("mt.scopeNone", null, "未选范围");
   }
@@ -374,7 +452,9 @@
     const sem = ruleLike.semantic || ruleLike;
     const filterTag = sem.filter_mode === "exact"
       ? `<span class="mt-tag">${esc(tx("mt.filterModeExact", null, "完全匹配"))}</span>`
-      : (isDirectRule(ruleLike) ? `<span class="mt-tag">${esc(tx("mt.filterRegexTag", null, "正则匹配"))}</span>` : "");
+      : sem.filter_mode === "reaction_count"
+        ? `<span class="mt-tag">${esc(tx("mt.filterModeReactionCount", null, "表情计数"))}</span>`
+        : (isDirectRule(ruleLike) ? `<span class="mt-tag">${esc(tx("mt.filterRegexTag", null, "正则匹配"))}</span>` : "");
     const modeTag = `<span class="mt-tag">${esc(replyModeLabel(sem))}</span>`;
     const fixedTag = sem.exec_mode === "fixed"
       ? `<span class="mt-tag">${esc(tx("mt.execModeFixed", null, "固定回复"))}</span>`
@@ -389,6 +469,7 @@
     const sem = ruleLike.semantic || ruleLike;
     const parts = [];
     if (sem.filter_mode === "exact") parts.push(tx("mt.filterModeExact", null, "完全匹配"));
+    else if (sem.filter_mode === "reaction_count") parts.push(tx("mt.filterModeReactionCount", null, "表情计数"));
     else if (isDirectRule(ruleLike)) parts.push(tx("mt.filterRegexTag", null, "正则匹配"));
     parts.push(replyModeLabel(sem));
     if (sem.exec_mode === "fixed") parts.push(tx("mt.execModeFixed", null, "固定回复"));
@@ -409,7 +490,7 @@
     const nameOf = (r) => r.name || tx("mt.unnamedRule", null, "未命名规则");
     const unbound = llmRules.filter((r) => ruleModelState(r, providers).unbound);
     if (unbound.length) {
-      banners.push(`<div class="mt-banner-warn" role="alert">${esc(tx("mt.bannerUnbound", { n: unbound.length, names: unbound.map(nameOf).join("、") }, `有 ${unbound.length} 条规则未绑定有效小模型提供方（${unbound.map(nameOf).join("、")}），Collie 不会静默切换其他网关，请进入编辑重新绑定。`))}</div>`);
+      banners.push(`<div class="mt-banner-warn" role="alert">${esc(tx("mt.bannerUnbound", { n: unbound.length, names: unbound.map(nameOf).join("、") }, `有 ${unbound.length} 条规则未绑定有效小模型提供方（${unbound.map(nameOf).join("、")}），Duomu 不会静默切换其他网关，请进入编辑重新绑定。`))}</div>`);
     }
     const modelIssue = rules.filter((r) => {
       if (isDirectRule(r)) return false;
@@ -503,18 +584,29 @@
       ${rules.length
         ? `<div class="mt-rule-list">${rules.map((r) => renderRuleRow(r, state)).join("")}</div>`
         : `<div class="mt-empty">
-            <div>${esc(tx("mt.emptyRules", null, "尚未配置消息回复规则。点击「新建规则」用小模型低成本过滤噪音，命中后再唤醒 Collie。"))}</div>
+            <div>${esc(tx("mt.emptyRules", null, "尚未配置消息回复规则。点击「新建规则」用小模型低成本过滤噪音，命中后再唤醒 Duomu。"))}</div>
             <button type="button" class="btn small primary" data-mt-new>${esc(tx("mt.newRule", null, "+ 新建规则"))}</button>
           </div>`}
     </section>`;
   }
 
+  function reactionTriggerFieldHTML(d) {
+    const chosen = d.reaction_trigger_key || reactionTriggerDefaultKey;
+    const field = globalThis.duomuFeishuEmoji?.field({
+      value: chosen,
+      esc, chevron: icon("chevron-down"), name: "reaction_trigger_key",
+      label: tx("mt.reactionTriggerKeyLabel", null, "监听表情"),
+      gridLabel: tx("mt.reactionTriggerGrid", null, "选择要监听的飞书表情"),
+    }) || "";
+    return `<div class="mt-reaction mt-reaction-trigger">${field}</div>`;
+  }
+
   function reactionFieldHTML(d, state) {
-    const fallback = state.defaultReaction || globalThis.collieFeishuEmoji?.defaultKey || "OnIt";
+    const fallback = state.defaultReaction || globalThis.duomuFeishuEmoji?.defaultKey || "OnIt";
     const hint = d.reaction_key
       ? tx("mt.reactionHintChosen", null, "命中后以你的身份给这条飞书消息加这个表情，0 次大模型调用。")
       : tx("mt.reactionHintDefault", { key: fallback }, `未单独选择时沿用「唤起与回复」里的回应表情（当前 ${fallback}），0 次大模型调用。`);
-    const field = globalThis.collieFeishuEmoji?.field({
+    const field = globalThis.duomuFeishuEmoji?.field({
       value: d.reaction_key || fallback,
       esc, chevron: icon("chevron-down"), name: "reaction_key",
       label: tx("mt.reactionLabel", null, "表情"),
@@ -532,9 +624,9 @@
     const prov = findProv(d.provider_id);
     const warnText = !state.smEnabled
       ? tx("mt.warnSmOff", null, "「小模型接入」总开关已关闭：所有规则暂停小模型判别，不会唤醒大模型。")
-      : (!prov ? tx("mt.warnUnbound", null, "该规则绑定的小模型提供方已被删除或未选择（未绑定），Collie 不会静默切换其他网关，请重新选择提供方。") : "");
+      : (!prov ? tx("mt.warnUnbound", null, "该规则绑定的小模型提供方已被删除或未选择（未绑定），Duomu 不会静默切换其他网关，请重新选择提供方。") : "");
 
-    const chatPicker = globalThis.collieMsgTriggerChats?.pickerHTML(d, state) || "";
+    const chatPicker = globalThis.duomuMsgTriggerChats?.pickerHTML(d, state) || "";
 
     const provOpts = [];
     if (!providers.length) {
@@ -584,14 +676,20 @@
         <div class="mt-chip-list">
           <button type="button" class="mt-pick-chip${d.scopes.dm ? " on" : ""}" data-mt-scope="dm">${esc(tx("mt.scopeDm", null, "私聊"))}</button>
           <button type="button" class="mt-pick-chip${d.scopes.group ? " on" : ""}" data-mt-scope="group">${esc(tx("mt.scopeGroups", null, "指定群聊"))}</button>
+          <button type="button" class="mt-pick-chip${d.scopes.all_groups ? " on" : ""}" data-mt-scope="all_groups">${esc(tx("mt.scopeAllGroups", null, "所有群"))}</button>
           <button type="button" class="mt-pick-chip${d.scopes.at_me ? " on" : ""}" data-mt-scope="at_me">${esc(tx("mt.scopeAtOnly", null, "仅 @我"))}</button>
         </div>
-        <div ${d.scopes.group ? "" : "hidden"}>${chatPicker}</div>
+        <div ${d.scopes.group && !d.scopes.all_groups ? "" : "hidden"}>${chatPicker}</div>
         <div class="mt-opt-checks">
-          <span class="mt-step-hint">${esc(tx("mt.defaultExcludeHint", null, "默认跳过机器人会话与免打扰会话"))}</span>
+          <span class="mt-step-hint">${esc(d.scopes.all_groups
+            ? (d.scopes.dm
+              ? tx("mt.allGroupsDmExcludeHint", null, "所有群自动排除免打扰与折叠群；默认跳过机器人、免打扰私聊与话题群")
+              : tx("mt.allGroupsExcludeHint", null, "所有群自动排除免打扰与折叠群；默认跳过机器人与话题群"))
+            : tx("mt.defaultExcludeHint", null, "默认跳过机器人会话与免打扰会话"))}</span>
           <div class="mt-opt-check-row">
             <label class="mt-check"><input type="checkbox" data-mt-opt="include_bot"${d.include_bot ? " checked" : ""}><span>${esc(tx("mt.includeBotLabel", null, "包含机器人会话"))}</span></label>
-            <label class="mt-check"><input type="checkbox" data-mt-opt="include_muted"${d.include_muted ? " checked" : ""}><span>${esc(tx("mt.includeMutedLabel", null, "包含免打扰会话"))}</span></label>
+            ${!d.scopes.all_groups || d.scopes.dm ? `<label class="mt-check"><input type="checkbox" data-mt-opt="include_muted"${d.include_muted ? " checked" : ""}><span>${esc(d.scopes.all_groups ? tx("mt.includeMutedDmLabel", null, "包含免打扰私聊") : tx("mt.includeMutedLabel", null, "包含免打扰会话"))}</span></label>` : ""}
+            ${d.scopes.all_groups ? `<label class="mt-check"><input type="checkbox" data-mt-opt="include_topic_groups"${d.include_topic_groups ? " checked" : ""}><span>${esc(tx("mt.includeTopicGroupsLabel", null, "包含话题群"))}</span></label>` : ""}
           </div>
         </div>
       </div>
@@ -602,11 +700,14 @@
             ? tx("mt.step2TitleExact", null, "完全匹配（不调用小模型）")
             : d.filter_mode === "regex"
               ? tx("mt.step2TitleRegex", null, "正则表达式匹配（不调用小模型）")
-              : tx("mt.step2Title", null, "小模型判别提示词"))}</span>
+              : d.filter_mode === "reaction_count"
+                ? tx("mt.step2TitleReactionCount", null, "按表情计数触发（不调用小模型）")
+                : tx("mt.step2Title", null, "小模型判别提示词"))}</span>
           <div class="seg" role="tablist" aria-label="${esc(tx("mt.filterModeAria", null, "消息判别方式"))}">
             <button type="button" role="tab" aria-selected="${d.filter_mode === "llm"}" class="${d.filter_mode === "llm" ? "on" : ""}" data-mt-filter-mode="llm">${esc(tx("mt.filterModeLlm", null, "小模型判别"))}</button>
             <button type="button" role="tab" aria-selected="${d.filter_mode === "exact"}" class="${d.filter_mode === "exact" ? "on" : ""}" data-mt-filter-mode="exact">${esc(tx("mt.filterModeExact", null, "完全匹配"))}</button>
             <button type="button" role="tab" aria-selected="${d.filter_mode === "regex"}" class="${d.filter_mode === "regex" ? "on" : ""}" data-mt-filter-mode="regex">${esc(tx("mt.filterModeRegex", null, "正则匹配"))}</button>
+            <button type="button" role="tab" aria-selected="${d.filter_mode === "reaction_count"}" class="${d.filter_mode === "reaction_count" ? "on" : ""}" data-mt-filter-mode="reaction_count">${esc(tx("mt.filterModeReactionCount", null, "表情计数"))}</button>
           </div>
         </div>
         ${d.filter_mode === "exact"
@@ -621,14 +722,31 @@
                  <span>${esc(tx("mt.filterRegexLabel", null, "正则表达式"))}</span>
                  <input data-mt-field="filter_pattern" value="${esc(d.filter_pattern || "")}" placeholder="${esc(tx("mt.filterRegexPh", null, "^/(help|ping)(\\s|$)"))}" autocorrect="off" autocapitalize="off" spellcheck="false">
                </label>`
-            : `<div class="mt-grid-2">
+            : d.filter_mode === "reaction_count"
+              ? `<div class="mt-step-hint">${esc(tx("mt.filterReactionCountHint", null, "0 次模型调用：当消息收到指定飞书表情达到设定人数时触发，每条消息最多触发一次。"))}</div>
+                 ${reactionTriggerFieldHTML(d)}
+                 <div class="mt-grid-2">
+                   <label class="mt-field">
+                     <span>${esc(tx("mt.reactionMinCountLabel", null, "触发总人数（达到或超过）"))}</span>
+                     <input type="number" inputmode="numeric" min="1" step="1" required data-mt-field="reaction_min_count" value="${esc(d.reaction_min_count)}">
+                   </label>
+                   <label class="mt-field">
+                     <span>${esc(tx("mt.reactionReactorMinCountLabel", null, "名单内至少人数（选填）"))}</span>
+                     <input type="number" inputmode="numeric" min="1" step="1" data-mt-field="reaction_reactor_min_count" value="${esc(d.reaction_reactor_min_count ?? "")}" placeholder="${esc(tx("mt.reactionReactorMinCountPh", null, "留空同总人数"))}">
+                   </label>
+                 </div>
+                 <label class="mt-field">
+                   <span>${esc(tx("mt.reactionReactorsLabel", null, "限定成员名单（可选，每行一人，留空不限）"))}</span>
+                   <textarea data-mt-field="reaction_reactors" rows="3" placeholder="${esc(tx("mt.reactionReactorsPh", null, "填写姓名或用户 ID，每行一个；留空则统计所有人"))}" autocorrect="off" autocapitalize="off" spellcheck="false">${esc(d.reaction_reactors || "")}</textarea>
+                 </label>`
+              : `<div class="mt-grid-2">
                  <label class="mt-field"><span>${esc(tx("mt.providerLabel", null, "小模型提供方"))}</span><select data-mt-field="provider_id">${provOpts.join("")}</select></label>
                  <label class="mt-field"><span>${esc(tx("mt.modelLabel", null, "判别模型"))}</span><select data-mt-field="model"${modelSelectDisabled ? " disabled" : ""}>${modelOpts}</select></label>
                </div>
                ${modelWarnText ? `<div class="mt-warn-box" role="alert" data-mt-model-warn>${esc(modelWarnText)}</div>` : ""}
                <label class="mt-field">
                  <span>${esc(tx("mt.filterPromptLabel", null, "判别说明（自然语言）"))}</span>
-                 <textarea data-mt-field="filter_prompt" rows="3" placeholder="${esc(tx("mt.filterPromptPh", null, "告诉小模型哪些消息值得叫醒 Collie，其余一律跳过…"))}">${esc(d.filter_prompt)}</textarea>
+                 <textarea data-mt-field="filter_prompt" rows="3" placeholder="${esc(tx("mt.filterPromptPh", null, "告诉小模型哪些消息值得叫醒 Duomu，其余一律跳过…"))}">${esc(d.filter_prompt)}</textarea>
                </label>`}
       </div>
 
@@ -638,7 +756,7 @@
             ? tx("mt.step3TitleFixed", null, "固定回复内容（不调用大模型）")
             : d.exec_mode === "reaction"
               ? tx("mt.step3TitleReaction", null, "回表情（不调用大模型）")
-              : tx("mt.step3Title", null, "大模型提示词（命中后直接交给 Collie 执行）"))}</span>
+              : tx("mt.step3Title", null, "大模型提示词（命中后直接交给 Duomu 执行）"))}</span>
           <div class="seg" role="tablist" aria-label="${esc(tx("mt.execModeAria", null, "命中后的执行方式"))}">
             <button type="button" role="tab" aria-selected="${d.exec_mode === "llm"}" class="${d.exec_mode === "llm" ? "on" : ""}" data-mt-exec-mode="llm">${esc(tx("mt.execModeLlm", null, "大模型执行"))}</button>
             <button type="button" role="tab" aria-selected="${d.exec_mode === "fixed"}" class="${d.exec_mode === "fixed" ? "on" : ""}" data-mt-exec-mode="fixed">${esc(tx("mt.execModeFixed", null, "固定回复"))}</button>
@@ -650,18 +768,22 @@
               ? tx("mt.fixedReplyHintExact", null, "完全匹配命中后直接发送或生成此固定文本草稿，全程 0 次模型调用。")
               : d.filter_mode === "regex"
                 ? tx("mt.fixedReplyHintRegex", null, "正则命中后直接发送或生成此固定文本草稿，全程 0 次模型调用。")
-                : tx("mt.fixedReplyHint", null, "小模型判别命中后直接发送或生成此固定文本草稿，全程 0 次大模型调用。"))}</div>
+                : d.filter_mode === "reaction_count"
+                  ? tx("mt.fixedReplyHintReactionCount", null, "表情计数命中后直接发送或生成此固定文本草稿，全程 0 次模型调用。")
+                  : tx("mt.fixedReplyHint", null, "小模型判别命中后直接发送或生成此固定文本草稿，全程 0 次大模型调用。"))}</div>
              <label class="mt-field">
                <textarea data-mt-field="fixed_reply" rows="4" placeholder="${esc(d.filter_mode === "exact"
                  ? tx("mt.fixedReplyPhExact", null, "输入完全匹配命中后要发送或起草的固定回复内容…")
                  : d.filter_mode === "regex"
                    ? tx("mt.fixedReplyPhRegex", null, "输入正则命中后要发送或起草的固定回复内容…")
-                   : tx("mt.fixedReplyPh", null, "输入小模型命中后要发送或起草的固定回复内容…"))}">${esc(d.fixed_reply)}</textarea>
+                   : d.filter_mode === "reaction_count"
+                     ? tx("mt.fixedReplyPhReactionCount", null, "输入表情计数命中后要发送或起草的固定回复内容…")
+                     : tx("mt.fixedReplyPh", null, "输入小模型命中后要发送或起草的固定回复内容…"))}">${esc(d.fixed_reply)}</textarea>
              </label>`
           : `<div class="mt-prompt-tip">
                <span>${esc(tx("mt.step3TipBefore", null, "可直接写自然语言步骤或读取本地文件，如"))}</span>
                <span class="mt-code-pill">memory/notes/guide.md</span>
-               <span>${esc(tx("mt.step3TipAfter", null, "— 命中后连同消息上下文一起交给 Collie 执行"))}</span>
+               <span>${esc(tx("mt.step3TipAfter", null, "— 命中后连同消息上下文一起交给 Duomu 执行"))}</span>
              </div>
              <label class="mt-field">
                <textarea class="mt-prompt-llm" data-mt-field="llm_prompt" rows="5" placeholder="${esc(tx("mt.llmPromptPh", null, "例如：先读取 memory/notes/guide.md，按最新规则整理答复并核对注意事项…"))}">${esc(d.llm_prompt)}</textarea>
@@ -707,15 +829,10 @@
         <div class="mt-step-title">
           <span>${esc(tx("mt.step4Title", null, "回复策略"))}</span>
           <span class="mt-step-hint">${esc(isReaction
-            ? tx("mt.step4HintReaction", null, "命中后直接回表情，受下方两个开关约束")
+            ? tx("mt.step4HintReaction", null, "命中后直接回表情，受飞书安全边界约束")
             : tx("mt.step4Hint", null, "二选一，受飞书安全边界约束"))}</span>
         </div>
-        ${isReaction ? `<div class="mt-safety-note">
-          <span>${esc(state.ruleReactionOn
-            ? tx("mt.reactionSwitchOn", null, "「规则回表情」已开启：命中后以你的身份给这条飞书消息加表情，不发文字。")
-            : tx("mt.reactionSwitchOff", null, "「规则回表情」已关闭（默认）：命中只记录，不回表情。"))}</span>
-          <button type="button" class="switch" data-mt-toggle-reaction role="switch" aria-checked="${!!state.ruleReactionOn}" aria-label="${esc(tx("mt.reactionSwitchAria", null, "允许消息回复规则回表情"))}"></button>
-        </div>` : `<div class="mt-mode-grid">
+        ${isReaction ? "" : `<div class="mt-mode-grid">
           <button type="button" class="mt-mode-card${d.reply_mode === "approval" ? " on" : ""}" data-mt-mode="approval">
             <span class="mt-mode-top"><span>${esc(tx("mt.modeApprovalTitle", null, "人工审批回复"))}</span><span class="mt-tag">${esc(tx("mt.modeApprovalBadge", null, "推荐"))}</span></span>
             <span class="mt-mode-desc">${esc(d.exec_mode === "fixed"
@@ -723,8 +840,10 @@
                 ? tx("mt.modeApprovalDescFixedExact", null, "完全匹配命中后直接生成上述固定文本草稿，进收件箱 / 提醒卡等你点确认后再发出（全程 0 次模型调用）。")
                 : d.filter_mode === "regex"
                   ? tx("mt.modeApprovalDescFixedRegex", null, "正则命中后直接生成上述固定文本草稿，进收件箱 / 提醒卡等你点确认后再发出（全程 0 次模型调用）。")
-                  : tx("mt.modeApprovalDescFixed", null, "小模型命中后直接生成上述固定文本草稿，进收件箱 / 提醒卡等你点确认后再发出（0 次大模型调用）。"))
-              : tx("mt.modeApprovalDesc", null, "Collie 执行大模型提示词并起草回复，进收件箱 / 提醒卡等你点确认后再发出。"))}</span>
+                  : d.filter_mode === "reaction_count"
+                    ? tx("mt.modeApprovalDescFixedReactionCount", null, "表情计数命中后直接生成上述固定文本草稿，进收件箱 / 提醒卡等你点确认后再发出（全程 0 次模型调用）。")
+                    : tx("mt.modeApprovalDescFixed", null, "小模型命中后直接生成上述固定文本草稿，进收件箱 / 提醒卡等你点确认后再发出（0 次大模型调用）。"))
+              : tx("mt.modeApprovalDesc", null, "Duomu 执行大模型提示词并起草回复，进收件箱 / 提醒卡等你点确认后再发出。"))}</span>
           </button>
           <button type="button" class="mt-mode-card${d.reply_mode === "auto" ? " on" : ""}" data-mt-mode="auto">
             <span class="mt-mode-top"><span>${esc(tx("mt.modeAutoTitle", null, "允许自动回复"))}</span><span class="mt-tag">${esc(tx("mt.modeAutoBadge", null, "免确认直发"))}</span></span>
@@ -733,14 +852,16 @@
                 ? tx("mt.modeAutoDescFixedExact", null, "完全匹配命中后直接发出上述固定文本（全程 0 次模型调用）；写开关关闭时自动降级为人工审批草稿。")
                 : d.filter_mode === "regex"
                   ? tx("mt.modeAutoDescFixedRegex", null, "正则命中后直接发出上述固定文本（全程 0 次模型调用）；写开关关闭时自动降级为人工审批草稿。")
-                  : tx("mt.modeAutoDescFixed", null, "小模型命中后直接发出上述固定文本（0 次大模型调用）；写开关关闭时自动降级为人工审批草稿。"))
-              : tx("mt.modeAutoDesc", null, "Collie 按大模型提示词直接回复发出；遇到写开关关闭或高风险变更自动回退为人工审批。"))}</span>
+                  : d.filter_mode === "reaction_count"
+                    ? tx("mt.modeAutoDescFixedReactionCount", null, "表情计数命中后直接发出上述固定文本（全程 0 次模型调用）；写开关关闭时自动降级为人工审批草稿。")
+                    : tx("mt.modeAutoDescFixed", null, "小模型命中后直接发出上述固定文本（0 次大模型调用）；写开关关闭时自动降级为人工审批草稿。"))
+              : tx("mt.modeAutoDesc", null, "Duomu 按大模型提示词直接回复发出；遇到写开关关闭或高风险变更自动回退为人工审批。"))}</span>
           </button>
         </div>
         <div class="mt-safety-note" data-mt-footer-row>
           <span><b>${esc(tx("mt.footerToggleTitle", null, "附带 AI 尾标"))}</b> · ${esc(d.include_ai_footer !== false
             ? tx("mt.footerToggleOn", null, "开启：经本规则发出的自动回复与人工审批回复，均附带默认 AI 代答尾标。")
-            : tx("mt.footerToggleOff", null, "关闭：经本规则发出的自动回复和人工审批回复，均不附加 AI / Collie 尾标。"))}</span>
+            : tx("mt.footerToggleOff", null, "关闭：经本规则发出的自动回复和人工审批回复，均不附加 AI / Duomu 尾标。"))}</span>
           <button type="button" class="switch" data-mt-toggle-footer role="switch" aria-checked="${d.include_ai_footer !== false}" aria-label="${esc(tx("mt.footerSwitchAria", null, "是否带 AI 尾标"))}"></button>
         </div>`}
         <div class="mt-safety-note">
@@ -761,6 +882,7 @@
     const d = state.draft;
     const isDirect = isDirectFilterMode(d?.filter_mode);
     const isExact = d?.filter_mode === "exact";
+    const isReactionCount = d?.filter_mode === "reaction_count";
     const filter = state.logFilter || "all";
     const hits = state.hits || [];
     const st = state.stats?.[d.id] || { consumed: 0, matched: 0, auto_replied: 0, manual_replied: 0 };
@@ -774,9 +896,11 @@
           const vTag = item.verdict === "hit"
             ? `<span class="mt-tag info mt-num">${esc(isExact
               ? tx("mt.verdictHitExact", { ms }, `完全匹配命中 · ${ms}ms`)
-              : isDirect
-                ? tx("mt.verdictHitRegex", { ms }, `正则命中 · ${ms}ms`)
-                : tx("mt.verdictHit", { ms }, `小模型命中 · ${ms}ms`))}</span>`
+              : isReactionCount
+                ? tx("mt.verdictHitReactionCount", { ms }, `表情计数命中 · ${ms}ms`)
+                : isDirect
+                  ? tx("mt.verdictHitRegex", { ms }, `正则命中 · ${ms}ms`)
+                  : tx("mt.verdictHit", { ms }, `小模型命中 · ${ms}ms`))}</span>`
             : item.verdict === "error"
               ? `<span class="mt-tag bad mt-num">${esc(tx("mt.verdictErr", { ms }, `判别异常 · ${ms}ms`))}</span>`
               : `<span class="mt-tag mt-num">${esc(isDirect
@@ -892,7 +1016,7 @@
       <dialog class="sheet mt-sheet" data-mt-sheet aria-modal="true" aria-labelledby="mt-sheet-title">${renderRuleSheet(state)}</dialog>`;
   }
 
-  window.collieMsgTriggersView = {
+  window.duomuMsgTriggersView = {
     ruleToDraft,
     draftToPayload,
     validatePayload,

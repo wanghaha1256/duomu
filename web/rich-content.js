@@ -1,10 +1,10 @@
 (() => {
   "use strict";
-  const tx = (k, zh, v) => globalThis.CollieI18n
-    ? globalThis.CollieI18n.t(k, v, zh)
+  const tx = (k, zh, v) => globalThis.DuomuI18n
+    ? globalThis.DuomuI18n.t(k, v, zh)
     : v ? String(zh).replace(/\{(\w+)\}/g, (_, m) => v[m] ?? "") : zh;
-  const { esc } = window.collieMarkdown;
-  const icon = (name) => window.collieIcons?.svg(name) || "";
+  const { esc } = window.duomuMarkdown;
+  const icon = (name) => window.duomuIcons?.svg(name) || "";
   const CALLOUT = {
     NOTE: ["备注", "file-text"], TIP: ["提示", "zap"], IMPORTANT: ["重要", "info"],
     WARNING: ["警告", "alarm-clock"], CAUTION: ["谨慎", "shield-check"],
@@ -83,7 +83,7 @@
   }
 
   function inline(text, keep) {
-    return (window.collieMemoryCite?.inline(text, keep) ?? text)
+    return (window.duomuMemoryCite?.inline(text, keep) ?? text)
       .replace(/&lt;kbd&gt;([^\u0001\n]+?)&lt;\/kbd&gt;/gi, (_, value) => keep(`<kbd>${value}</kbd>`))
       .replace(/\[\[([^|\]\u0001\n]+)\|([^\]\u0001\n]+)\]\]/g,
         (_, label, detail) => keep(`<button class="rich-entity" type="button" data-rich-entity="${detail}">${icon("file-text")}<span>${label}</span></button>`));
@@ -134,7 +134,7 @@
   }
 
   function references({ cwd, workers, fileLinkAttrs }) {
-    const { unesc } = window.collieMarkdown;
+    const { unesc } = window.duomuMarkdown;
     const workerLinks = new Map(workers);
     const relativePath = /^(?:(?:[\p{L}\p{N}_.@%+~-]+\/)+[\p{L}\p{N}_.@%+~-]+|[\p{L}\p{N}_.@%+~-]+\.[a-z][a-z0-9]{0,9})$/iu;
     const fileExtension = /\.[a-z][a-z0-9]{0,9}$/i;
@@ -490,6 +490,23 @@
     }
     return -1;
   };
-  window.collieMarkdownMath = { extractMathBlocks, looksLikeLatexMath, renderMath, findLatexClose, findDoubleDollarClose, findDollarClose };
-  window.collieRichContent = { extractFences, fence, codeBlock, inline, highlight, references, fileLineReference, table, listItem, calloutMarker, callout, detailsBlocks };
+  const INLINE_MATH_CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/;
+  const LATEX_TEXT_CMD_RE = /\\(?:text[a-z]*|math[a-z]*|operatorname\*?|mbox|hbox)\s*\{[^{}]*\}/g;
+  const isInlineDollarMath = (raw) => {
+    const s = String(raw || "");
+    if (!s) return false;
+    let stripped = s;
+    for (let k = 0; k < 3; k++) {
+      const next = stripped.replace(LATEX_TEXT_CMD_RE, "");
+      if (next === stripped) break;
+      stripped = next;
+    }
+    if (INLINE_MATH_CJK_RE.test(stripped)) return false;
+    if (!s.includes("\\") && /^\d+(?:,\d{3})*(?:\.\d+)?/.test(s)) {
+      if (/[A-Za-z]{2,}|[–—~]|^\d+(?:,\d{3})*(?:\.\d+)?\s+\(\d/.test(s)) return false;
+    }
+    return true;
+  };
+  window.duomuMarkdownMath = { extractMathBlocks, looksLikeLatexMath, renderMath, findLatexClose, findDoubleDollarClose, findDollarClose, isInlineDollarMath };
+  window.duomuRichContent = { extractFences, fence, codeBlock, inline, highlight, references, fileLineReference, table, listItem, calloutMarker, callout, detailsBlocks };
 })();

@@ -18,9 +18,13 @@ function harness(options = {}) {
   };
   const listeners = {};
   const context = vm.createContext({
-    collieApp: { register(fn) { register = fn; } },
+    duomuApp: { register(fn) { register = fn; } },
     window: {
-      collieLarkReader: reader,
+      duomuLarkReader: reader,
+      duomuLarkCore: {
+        resolveShareURLs: (res) => ({ browser: res.browser_url }),
+        kindLabel: (kind, t) => kind === "docx" ? t("larkReader.kindDoc", "飞书文档") : "",
+      },
       addEventListener(type, fn) { listeners[type] = fn; },
     },
     document: { querySelector() { return options.node?.() || null; } },
@@ -39,7 +43,8 @@ function harness(options = {}) {
   };
   Object.assign(shared, options.shared);
   const iterator = register(shared);
-  iterator.next();
+  const { value: bindings } = iterator.next();
+  if (bindings) Object.defineProperties(shared, Object.getOwnPropertyDescriptors(bindings));
   iterator.next();
   return { shared, locator, listeners, reader, visibility: (visible, root) => onVisibility(visible, root) };
 }
@@ -207,26 +212,64 @@ test("reader API uses the shared hub client and forwards cancellation", async ()
   assert.equal(calls[0].opts.signal, signal);
 });
 
-test("reader visibility owns one history layer and Back closes only the reader", () => {
-  const tracked = [], untracked = [];
+test("Feishu content opens in the file reader and closes with it", () => {
+  const el = (id) => ({ id, textContent: "", classList: { list: new Set(), add(...c) { c.forEach((x) => this.list.add(x)); }, remove(...c) { c.forEach((x) => this.list.delete(x)); }, contains(c) { return this.list.has(c); } } });
+  const app = el("app"), name = el("fv-name"), pathEl = el("fv-path");
+  const body = Object.assign(el("fv-body"), { replaceChildren(node) { node.parentNode = body; } });
+  const nodes = { "#app": app, "#fv-body": body, "#fv-name": name, "#fv-path": pathEl };
+  const panes = [], dismissed = [], feedback = [], bars = [];
   const h = harness({
     shared: {
-      trackOverlay(key, show, hide) { tracked.push({ key, show, hide }); },
-      untrackOverlay(key) { untracked.push(key); },
+      $: (sel) => nodes[sel],
+      fileSeq: 0, fvCur: {}, quoteSelection: { clear() {} },
+      abortFileLoad() {}, closeFeedbackMenu() {}, syncFileBar(prefix, opts) { bars.push(opts); },
+      tx: (key, zh) => zh, toast() {}, feedbackContext: () => "collie", loadTargetDefault() {},
+      drawFeedback() { feedback.push(h.shared.fvCur); },
+      showFilePane(path, fromHistory, options) { panes.push([path, fromHistory, options]); app.classList.add("has-file"); },
+      dismissFile() { dismissed.push(true); app.classList.remove("has-file"); },
     },
   });
-  const root = { id: "lark-artifact-reader" };
+  const root = el("lark-artifact-reader");
   h.visibility(true, root);
-  h.visibility(true, root);
-  assert.equal(tracked.length, 1);
-  assert.equal(tracked[0].key, root);
-  assert.equal(tracked[0].show, null);
+  assert.equal(root.parentNode, body);
+  assert.equal(panes.length, 1);
+  assert.equal(panes[0][2].lark, true);
+  assert.equal(h.shared.fvCur, null);
+  assert.deepEqual(feedback, [null]); // the quote bar follows: no file to quote
+  h.visibility(true, root); // already showing
+  assert.equal(panes.length, 1);
 
-  // This is the same hide callback closeRouteOverlays invokes on history Back.
-  tracked[0].hide();
+  // The title shows in the file reader's own header, the browser link in its
+  // header actions, and the body quotes like a file: by section, to the block.
+  const block = (tagName, id, text) => ({ tagName, dataset: { lkBlock: id }, textContent: text });
+  const blocks = [block("H2", "h1", "背景"), block("P", "p1", "第一段"), block("P", "p2", "第二段")];
+  const content = { querySelectorAll: (sel) => sel === "[data-lk-block]" ? blocks : [] };
+  const tab = { title: "Doc", kind: "docx", format: "xml",
+    response: { url: "https://team.feishu.cn/docx/D1#old", browser_url: "https://team.feishu.cn/docx/D1?web", revision_id: 7 } };
+  feedback.length = 0;
+  h.reader.deps.onRender({ title: "Doc", subtitle: "飞书文档", tab, body: content });
+  assert.equal(name.textContent, "Doc");
+  assert.equal(pathEl.textContent, "飞书文档");
+  assert.equal(bars.at(-1).wideHref, "https://team.feishu.cn/docx/D1?web");
+  assert.equal(bars.at(-1).wideTitle, "在浏览器中打开");
+  const cur = h.shared.fvCur;
+  assert.equal(cur.kind, "lark");
+  assert.equal(cur.node, "飞书文档");
+  assert.equal(cur.path, "https://team.feishu.cn/docx/D1");
+  assert.equal(cur.root, content);
+  assert.deepEqual(blocks.map((b) => b.dataset.sourceLine), ["1", "2", "3"]);
+  assert.equal(JSON.stringify(cur.quoteAt(3)), JSON.stringify({ kind: "lark", heading: "背景", url: "https://team.feishu.cn/docx/D1#p2" }));
+  assert.equal(feedback.length, 1); // the quote bar redraws for the new content
+
+  // Closing the last tab closes the file reader.
+  h.visibility(false, root);
+  assert.equal(dismissed.length, 1);
+
+  // Closing the file reader, or showing a file in it, closes the tabs.
+  h.visibility(true, root);
+  h.shared.releaseLarkPane(true);
+  h.shared.releaseLarkPane(true);
   assert.equal(h.reader.closeCalls, 1);
   h.visibility(false, root);
-  assert.deepEqual(untracked, [root]);
-  h.visibility(false, root);
-  assert.deepEqual(untracked, [root]);
+  assert.equal(dismissed.length, 1);
 });

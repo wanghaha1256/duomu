@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get renderKBMap() { return renderKBMap; },
@@ -110,6 +110,15 @@ collieApp.register(function* (shared) {
       : `<div class="kb-map-canvas-wrap" id="kb-map-canvas">${canvasInner}
           ${zoom}
         </div>`;
+    const sameMode = body._kbMapMode === st.map.mode;
+    const restoreView = globalThis.duomuViewState?.captureViewState(body, {
+      scroll: sameMode ? ["#kb-map-canvas", "#kb-map-inspector"] : null,
+      focusAttrs: [
+        (el) => (el.dataset?.kbMapMode ? `[data-kb-map-mode="${CSS.escape(st.map.mode)}"]` : ""),
+        (el) => (/^kb-z-(in|out|fit)$/.test(el.id || "") ? `#${el.id}` : ""),
+      ],
+    });
+    body._kbMapMode = st.map.mode;
     body.innerHTML = `<div class="kb-map-shell">
       <div class="kb-map-bar">
         <button type="button" class="btn small ghost" id="kb-map-back">${ico("chevron-left")}<span>${esc(h().tt("kb.backToLibrary", "返回档案库"))}</span></button>
@@ -128,6 +137,7 @@ collieApp.register(function* (shared) {
     if (topics) {
       // Back and the view switch work while the map loads.
       bindDelegated();
+      restoreView?.();
       try {
         await shared.renderKBTopics(isCurrent);
       } catch (err) {
@@ -153,7 +163,10 @@ collieApp.register(function* (shared) {
     }
     drawCanvas();
     await drawInspector();
-    if (isCurrent()) bindDelegated();
+    if (isCurrent()) {
+      restoreView?.();
+      bindDelegated();
+    }
   }
 
   function drawCanvas() {

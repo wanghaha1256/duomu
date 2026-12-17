@@ -31,7 +31,7 @@ function strip({ pending = [], pinned = [], agents = [], open = false } = {}) {
     jumpToEntry: (id) => jumps.push(id), location: { hash: "#/collie" },
     followHash: (hash) => { ctx.location.hash = hash; },
   });
-  vm.runInContext(section("  function panePrompts()", "  async function dismissPending("), ctx);
+  vm.runInContext(section("  function panePrompts(", "  async function dismissPending("), ctx);
   vm.runInContext(section('  $("#pending-wrap").addEventListener("click"', '  document.addEventListener("click", (ev) => {\n    if (pendingOpen'), ctx);
   ctx.renderPendingBar();
   const act = (selector, el, modifiers = {}) => {
@@ -159,4 +159,19 @@ test("the demo serves family and outbound approval projections", async () => {
     if (mode === "family") assert.equal(body.approval.choices[2].family, "lark-cli:base");
     else assert.equal(body.approval.command_boundary, "outbound");
   }
+});
+
+test("pin-only bar applies unified --pin-accent styling regardless of pinned item count", () => {
+  const composerCSS = readFileSync(new URL("../../web/app-composer.css", import.meta.url), "utf8");
+  assert.doesNotMatch(composerCSS, /:has\(\s*>\s*\[data-unpin\]\s*\)/, "pin-only styling must not branch on single-pin [data-unpin]");
+  assert.doesNotMatch(composerCSS, /\.pending-wrap\.pin-only\s+\.pending-bar:hover|\.pending-wrap\.pin-only\.open\s+\.pending-bar/, "pin-only bar must not diverge on hover or open");
+  const wrapRule = composerCSS.match(/\.pending-wrap\.pin-only\s*\{([^}]*)\}/);
+  assert.ok(wrapRule, "expected .pending-wrap.pin-only token override");
+  assert.match(wrapRule[1], /--pin:\s*var\(--pin-accent\)/, "pin-only bar and list share --pin-accent");
+  assert.match(composerCSS, /\.pending-wrap\.pin-only\s+\.pin-body\s*\{/, "pin-only pin icon body fill applies regardless of count");
+
+  const single = strip({ pinned: [pin] });
+  const multi = strip({ pinned: [pin, { id: "e2", summary: "Second pin", at: "12:05" }] });
+  assert.match(single.bar.innerHTML, /class="pending-pin-ico".*class="pending-label">已钉住<\/span><span class="pending-sep">·<\/span><span class="pending-sum">Read this<\/span>/);
+  assert.match(multi.bar.innerHTML, /class="pending-pin-ico".*class="pending-label">已钉住 \(2\)<\/span><span class="pending-sep">·<\/span><span class="pending-sum">Second pin<\/span>/);
 });

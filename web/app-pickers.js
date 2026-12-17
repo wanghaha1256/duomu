@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get pickPop() { return pickPop; },
@@ -15,6 +15,7 @@ collieApp.register(function* (shared) {
   // Every <select> keeps its value (forms read it as before) but shows a quiet
   // button and a menu that matches the app; on a phone the menu is a sheet.
   // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
+  // A <select> may carry data-icon (Lucide icon name) for its button only.
   const pickPop = document.createElement("div");
   pickPop.className = "pick-pop"; pickPop.hidden = true; pickPop.setAttribute("role", "listbox");
   const pickBack = document.createElement("div");
@@ -23,14 +24,26 @@ collieApp.register(function* (shared) {
   let pickOpen = null;
   const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${shared.GLYPHS[o.dataset.glyph] || ""}</span>`
     : o.dataset.dot ? `<span class="pi"><span class="dot ${(0, shared.esc)(o.dataset.dot)}"></span></span>` : "";
+  const selIcon = (sel) => {
+    const svg = sel.dataset.icon ? (0, shared.ico)(sel.dataset.icon) : "";
+    return svg ? `<span class="pi">${svg}</span>` : "";
+  };
   function syncPick(sel) {
     const b = sel._pick;
     if (!b) return;
     const o = sel.selectedOptions[0];
-    b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${(0, shared.esc)(o.dataset.short || o.textContent)}</span>` : "";
+    const label = o ? (o.dataset.short || o.textContent) : "";
+    b.querySelector(".pv").innerHTML = o ? (optIcon(o) || selIcon(sel)) + `<span class="pt">${(0, shared.esc)(label)}</span>` : "";
     b.disabled = sel.disabled;
     b.hidden = sel.hidden;
     if (sel.title) b.title = sel.title;
+    if (sel.dataset.icon) {
+      const prefix = sel.dataset.title || sel.title;
+      const sep = globalThis.DuomuI18n?.isEn?.() ? ": " : "：";
+      if (prefix && label) b.setAttribute("aria-label", `${prefix}${sep}${label}`);
+      else if (prefix) b.setAttribute("aria-label", prefix);
+      else b.removeAttribute("aria-label");
+    }
   }
   function enhance(sel) {
     if (sel._pick || "native" in sel.dataset) return;
@@ -95,7 +108,7 @@ collieApp.register(function* (shared) {
     }
     if (sel._modelRetry) {
       html += `<button type="button" class="po" role="option" aria-selected="false" data-model-retry>
-        <span class="pl"><span>${globalThis.CollieI18n?.t("pick.retryModels") ?? "重试加载模型"}</span><small>${sel._modelRetry.hasModels ? (globalThis.CollieI18n?.t("pick.retryCached") ?? "正显示上次可用的模型") : (globalThis.CollieI18n?.t("pick.retryEmpty") ?? "没读到模型列表")}</small></span></button>`;
+        <span class="pl"><span>${globalThis.DuomuI18n?.t("pick.retryModels") ?? "重试加载模型"}</span><small>${sel._modelRetry.hasModels ? (globalThis.DuomuI18n?.t("pick.retryCached") ?? "正显示上次可用的模型") : (globalThis.DuomuI18n?.t("pick.retryEmpty") ?? "没读到模型列表")}</small></span></button>`;
     }
     pickPop.innerHTML = html;
     const sheet = (0, shared.narrow)();
@@ -141,7 +154,7 @@ collieApp.register(function* (shared) {
     if (o.hasAttribute("data-model-retry")) {
       if (!sel._modelRetry) return;
       o.disabled = true;
-      o.querySelector(".pl > span").textContent = globalThis.CollieI18n?.t("pick.loadingModels") ?? "正在加载模型…";
+      o.querySelector(".pl > span").textContent = globalThis.DuomuI18n?.t("pick.loadingModels") ?? "正在加载模型…";
       await sel._modelRetry.load();
       if (pickOpen === sel) {
         if (sel.isConnected && !sel.hidden && !sel.disabled) openPick(sel, sel._group);

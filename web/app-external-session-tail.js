@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get resetTailView() { return resetTailView; },
@@ -8,13 +8,15 @@ collieApp.register(function* (shared) {
   // the record, so the cache is cleared alongside every view reset.
   const tails = new Map(); // history id -> tail payload, or null when none exists
   let tailMode = "chat";
+  const modeScroll = { chat: 0, screen: 0 };
+  const extViewer = () => (0, shared.$)("#v-ext > .viewer");
 
   const isHistoryView = () => shared.view === "ext" && shared.extCur?.startsWith("h:");
   const historyID = () => (shared.extCur?.startsWith("h:") ? shared.extCur.slice(2) : "");
 
   function reasonLabel(reason) {
     const key = reason === "hibernated" ? "hist.tailReasonHibernated" : "hist.tailReasonStopped";
-    return globalThis.CollieI18n?.t(key) ?? (reason === "hibernated" ? "自动休眠回收前留存" : "停止会话前留存");
+    return globalThis.DuomuI18n?.t(key) ?? (reason === "hibernated" ? "自动休眠回收前留存" : "停止会话前留存");
   }
 
   function syncTailSeg() {
@@ -52,8 +54,8 @@ collieApp.register(function* (shared) {
     pre.textContent = data.text;
     (0, shared.$)("#x-tail-reason").textContent = reasonLabel(data.reason);
     const time = (0, shared.fullTime)(data.captured_at);
-    (0, shared.$)("#x-tail-time").textContent = globalThis.CollieI18n?.t("hist.tailCapturedAt", { time }) ?? `留存于 ${time}`;
-    (0, shared.$)("#x-tail-lines").textContent = globalThis.CollieI18n?.t("hist.tailLines", { n: data.lines }) ?? `最后 ${data.lines} 行`;
+    (0, shared.$)("#x-tail-time").textContent = globalThis.DuomuI18n?.t("hist.tailCapturedAt", { time }) ?? `留存于 ${time}`;
+    (0, shared.$)("#x-tail-lines").textContent = globalThis.DuomuI18n?.t("hist.tailLines", { n: data.lines }) ?? `最后 ${data.lines} 行`;
   }
 
   async function ensureTail(id) {
@@ -81,17 +83,22 @@ collieApp.register(function* (shared) {
 
   async function setTailMode(mode) {
     if (!isHistoryView() || mode === tailMode) return;
+    const viewer = extViewer();
+    if (viewer) modeScroll[tailMode] = viewer.scrollTop;
     tailMode = mode;
     applyTailMode();
     if (mode === "screen") {
       const id = historyID();
       if (id) await ensureTail(id);
     }
+    if (viewer && tailMode === mode) viewer.scrollTop = modeScroll[mode] || 0;
   }
 
   function resetTailView() {
     tails.clear();
     tailMode = "chat";
+    modeScroll.chat = 0;
+    modeScroll.screen = 0;
     const pre = (0, shared.$)("#x-tail-pre");
     if (pre) pre.textContent = "";
     // Hide stale tail pieces so switching to another history record cannot
@@ -106,5 +113,7 @@ collieApp.register(function* (shared) {
   (0, shared.$$)("#x-mode-seg button").forEach((b) => {
     b.addEventListener("click", () => { void setTailMode(b.dataset.xMode); });
   });
-  (0, shared.$)("#x-tail-back").addEventListener("click", () => { void setTailMode("chat"); });
+  (0, shared.$)("#x-tail-back").addEventListener("click", () => {
+    void setTailMode("chat").then(() => (0, shared.$)('#x-mode-seg [data-x-mode="chat"]')?.focus?.({ preventScroll: true }));
+  });
 });

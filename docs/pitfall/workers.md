@@ -1,44 +1,64 @@
-# Worker（Collie 派出的 agent）的坑
+# Worker（Duomu 派出的 agent）的坑
 
 ## resume 要走启动时的 alias
 
 alias 可以把 agent 指到另一个配置目录（例如 `CLAUDE_CONFIG_DIR`），会话记录存在那里。用裸 `claude --resume <id>` 续上一个经 alias 启动的 worker，找不到会话，报 `No conversation found with session ID`，agent 退回 shell。
 
 - `Spawn` 把实际用的 alias 记在 `Worker.Alias`（`""` 表示没用；`nil` 是记录这个字段之前的 worker，只能走默认）。
-- `spawn --resume` 没指定 `--alias` / `--no-alias` 时沿用它（`spawnBody.carryOver`，`internal/collie/superapi.go`）。
+- `spawn --resume` 没指定 `--alias` / `--no-alias` 时沿用它（`spawnBody.carryOver`，`internal/duomu/superapi.go`）。
 
 ## 选了 alias 就不传 --model
 
 alias 往往自带网关，网关只认它自己的模型（`ccx` 配 Fable 会被网关 409 拒掉）。所以模型跟随 alias，只有思考强度可选：
 
-- 启动时 `aliasArgs` 丢掉任何 `--model` / `-m` / `-c model=`（`internal/collie/aliases_parse.go`）；`Spawn` 和 `launchAgent` 记下的模型是 alias 的。
-- 设置保存时有 alias 就清掉对应模型（`Settings.aliasesOwnModels`）；`collie spawn --alias X --model Y` 忽略 `--model`，返回 `model_ignored` 提示改用 `--no-alias`。
-- 页面上派活栏、设置、新建对话框的模型选择器置灰，显示 alias 实际跑的模型（`followAlias`，`web/app.js`）。这个模型由 node 读 alias 时算好放在 `runs`：先看 alias 钉的 `--model` / `ANTHROPIC_MODEL`，没有就读它指向的配置（`CLAUDE_CONFIG_DIR` 的 settings.json、`CODEX_HOME` 的 config.toml 及 `-p` profile），`sonnet` 这类族名再按 `ANTHROPIC_DEFAULT_*_MODEL` 换成实际模型（`aliasRuns`，`internal/collie/aliases_model.go`）。都读不到时显示 agent 自己的默认模型。
+- 启动时 `aliasArgs` 丢掉任何 `--model` / `-m` / `-c model=`（`internal/duomu/aliases_parse.go`）；`Spawn` 和 `launchAgent` 记下的模型是 alias 的。
+- 设置保存时有 alias 就清掉对应模型（`Settings.aliasesOwnModels`）；`duomu spawn --alias X --model Y` 忽略 `--model`，返回 `model_ignored` 提示改用 `--no-alias`。
+- 页面上派活栏、设置、新建对话框的模型选择器置灰，显示 alias 实际跑的模型（`followAlias`，`web/app.js`）。这个模型由 node 读 alias 时算好放在 `runs`：先看 alias 钉的 `--model` / `ANTHROPIC_MODEL`，没有就读它指向的配置（`CLAUDE_CONFIG_DIR` 的 settings.json、`CODEX_HOME` 的 config.toml 及 `-p` profile），`sonnet` 这类族名再按 `ANTHROPIC_DEFAULT_*_MODEL` 换成实际模型（`aliasRuns`，`internal/duomu/aliases_model.go`）。都读不到时显示 agent 自己的默认模型。
 
 ## 起不来的 worker 不留终端
 
-启动失败（`startAgentAs` 报错）或 agent 退回 shell（tick 判定 `workerDead`）时，先读屏幕尾部写进事件和给 Router 的消息，再关掉它的工作区。不关的话，侧栏会留一个空 shell，没人会去用它。
+启动失败（`startAgentAs` 报错）或 agent 退回 shell（tick 判定 `workerDead`，或回报过之后 CLI 退出被判 gone）时，先读屏幕尾部写进事件和给 Router 的消息，再关掉它的工作区。不关的话，空 shell 会一直挂在那台电脑上，没人会去用它。
 
-代码见 `internal/collie/worker_spawn.go` 的 `Spawn`，以及 `internal/collie/worker_lifecycle.go` 的 `workerDead` 和 `paneTail`。
+- 启动当场关不掉的（机器断连），或结束后仍记着窗格的（`leftoverPane`），由 `finishLaunchCleanup` 在机器应答后经 `stopWorkerSessionGuarded` 关。瞬时错误下一轮重试；窗格被证明在用（前台还有进程、提示符后有未发送的输入）才保留，标记 `ShellCleanup=done` 不再重试。
+- gone 的 worker 保留窗格 ID，等 herdr 重启后接回：窗格不在列表里就只标记 done，不清 ID；窗格里又有 agent 就交给 tick 复活。
+- 关之前核对工作区仍是这个 worker 的：标签等于 worker 名、只有一个窗格（`workerOwnsWorkspace`）。herdr 重启会复用 ID，旧记录不能关掉人新开的终端。
+- 空 shell 只看屏幕最后一行是不是空提示符（`shellPromptEmpty`），前台进程组必须是 shell 自己（`shellOnlyPane`）。
+- 判断 agent 还在不在先看进程，再看屏幕：被 `kill -9` 的 CLI 来不及清屏，最后一帧（转圈的 “thinking”、输入框）会一直留在 shell 提示符上方。前台只剩 shell（`paneGen` 的 bare shell）就算 agent 已退出，不再用屏幕、会话记录或标题把它判活（`checkPaneLiveness`，`internal/duomu/worker_liveness.go`）；否则 worker 会一直显示 working，窗格也不会被回收。读不到进程信息时仍按原来的屏幕判断。
+- 关窗格带不走 agent 的工具进程：Claude 的 Bash 工具把命令放进独立会话、不挂终端，CLI 被 `kill -9` 后它们被 init（Linux 上常是 `systemd --user`）收养，SIGHUP 到不了。Duomu 每次自己关掉 worker 窗格后（`closeWorkerPane`），在那台电脑上结束同时带着该 worker 的 `DUOMU_WORKER_INSTANCE_ID` 和该窗格 `HERDR_PANE_ID` 的进程：先 SIGTERM，3 秒后对仍在、仍带标记的进程 SIGKILL（`internal/duomu/worker_orphans.go`）。
+  - 在后台做，有自己的时限：不拖慢 tick，调用方没时间了也照样补 SIGKILL。远端经 node 的 `POST /api/worker-orphans`，只挂在 node 给 hub 的隧道路由（`NodeRoutes`），hub 对浏览器的接口里没有；旧 node 没这个路由就跳过。
+  - 人的终端没有实例 ID，别的 worker 实例 ID 不同，同一 worker 换了窗格则窗格 ID 不同，都不会被结束；也不会结束调用方自己和它的祖先进程。人自己在界面上关掉的窗格不走这条路，留给人处理。
+  - worker 在窗格里直接 `nohup` / `setsid` 起的常驻进程同样带着这两个变量，会随窗格一起结束。要跨 worker 存活就交给服务管理器（systemd、launchd、docker）启动，或启动前 `unset DUOMU_WORKER_INSTANCE_ID`。
+  - macOS 读不到系统自带程序（`/bin/sh`、`/bin/sleep` 等，受 SIP 保护）的环境，这类残留不会被认出来，只会漏杀、不会误杀；自己装的工具（node、claude、Homebrew 程序、编译产物）都能认出。
+- 侧栏只隐藏还在运行的 worker 启动中的 shell（`isWorkerShellLocked`）。已结束 worker 的残留不隐藏：它该被关掉，关不掉就要让人看见。
+
+代码见 `internal/duomu/worker_spawn.go` 的 `Spawn`，`internal/duomu/worker_lifecycle.go` 的 `workerDead`，`internal/duomu/worker_failure.go` 的 `finishLaunchCleanup`，`internal/duomu/worker_cleanup.go`。
+
+## 临时 hub 退出时带走它起的 agent
+
+生产 hub 退出时不关它起的 Router 和 worker，部署和自更新后要接回它们。临时或测试用的 hub 不会再回来，它起的 agent 会在共用的 herdr 里成为孤儿：误起的临时 hub 留下的「collie · router」，本地验证 hub 留下的扩展 bot agent，都会一直占着内存。
+
+- `DUOMU_HOME` 在系统临时目录下（`ephemeralHome`），或带 `-ephemeral` / `DUOMU_EPHEMERAL=1` 时，hub 收到 SIGINT/SIGTERM 退出前关掉自己起的工作区（`closeOwnAgents`，`internal/duomu/hub_ephemeral.go`）：只关记录里的 worker 工作区（ID 对得上且标签是 worker 名），以及按名字、电脑、目录认出的自己的 Router。人的终端、别的实例的 Router、被复用的 ID 都不碰。
+- 生产 hub 不在临时目录，默认不开，交接（handover、retire）不受影响。
+- `kill -9` 跑不到这段收尾。测试脚手架要用 SIGTERM 停 hub；更稳妥的是用独立的 herdr 会话（`herdr --session NAME server`，见 `docs/pitfall/delivery.md`），结束时连会话一起停。
 
 ## 目录在 worker 那台电脑上检查
 
-例如，macOS 上的 Router 执行 `collie spawn --machine sample-node --cwd ~/x` 时，`~` 会先被本机 shell 展开成 `/Users/alex/x`。如果目标 Linux node 上没有这个目录，herdr 不报错，直接在家目录起 shell，worker 就在错的地方干活。
+例如，macOS 上的 Router 执行 `duomu spawn --machine sample-node --cwd ~/x` 时，`~` 会先被本机 shell 展开成 `/Users/alex/x`。如果目标 Linux node 上没有这个目录，herdr 不报错，直接在家目录起 shell，worker 就在错的地方干活。
 
-- CLI 把本机 `$HOME` 开头的 `--cwd` 换回 `~/…` 再发（`cliSpawn`，`internal/collie/cli.go`）。
-- hub 派到别的电脑前，经 node 的 `/api/dirs` 确认目录在不在；node 上不存在、又在别人家目录下（`/Users/<u>`、`/home/<u>`、`/data00/home/<u>`、`/root`）的路径，换到本机家目录下同一位置；hub 记得的其他电脑家目录再试一次（`resolveDir`、`resolveDirOn`，`internal/collie/cwd.go`）。仍找不到时，由目标电脑尝试在自己的家目录内创建。创建前解析家目录与最近存在的父目录的软链，并在家目录范围内执行创建（`worker_cwd.go`）。权限不足、路径冲突或越界会直接报错，远端断连或超时可重试。旧 node 仍可启动已有目录，自动创建需要更新 node。
+- CLI 把本机 `$HOME` 开头的 `--cwd` 换回 `~/…` 再发（`cliSpawn`，`internal/duomu/cli.go`）。
+- hub 派到别的电脑前，经 node 的 `/api/dirs` 确认目录在不在；node 上不存在、又在别人家目录下（`/Users/<u>`、`/home/<u>`、`/data00/home/<u>`、`/root`）的路径，换到本机家目录下同一位置；hub 记得的其他电脑家目录再试一次（`resolveDir`、`resolveDirOn`，`internal/duomu/cwd.go`）。仍找不到时，由目标电脑尝试在自己的家目录内创建。创建前解析家目录与最近存在的父目录的软链，并在家目录范围内执行创建（`worker_cwd.go`）。权限不足、路径冲突或越界会直接报错，远端断连或超时可重试。旧 node 仍可启动已有目录，自动创建需要更新 node。
 - 存在的路径原样用：例如目标机器上已经有 `/Users/alex/projects`，就直接使用该路径。
 - 新建会话页面（`launchAgent`）和终端（`openShell`）同样回退，返回带 `cwd`，回退原因放进页面会弹出的 `warning`（`withCwd`）；目录选择器（`/api/dirs`）不回退，找不到就报错，hub 也靠它判断目录在不在。
 
-## 被模型打断的 worker 由 Collie 自己续跑
+## 被模型打断的 worker 由 Duomu 自己续跑
 
-worker 一轮结束时屏幕底部是 agent 的错误，就按类型处理（`classifyStop`，`internal/collie/worker_resume.go`）：
+worker 一轮结束时屏幕底部是 agent 的错误，就按类型处理（`classifyStop`，`internal/duomu/worker_resume.go`）：
 
-- 临时故障（可重试的 `API Error`、overloaded、ECONNRESET/ECONNREFUSED、408、非 505 的 5xx、stream disconnected）和读不出重置时间的 429：Collie 按 20 秒、1 分钟、3 分钟的间隔给原 worker 发「继续」。三次都没好，再按原来的方式交给 Router 换人。
+- 临时故障（可重试的 `API Error`、overloaded、ECONNRESET/ECONNREFUSED、408、非 505 的 5xx、stream disconnected）和读不出重置时间的 429：Duomu 按 20 秒、1 分钟、3 分钟的间隔给原 worker 发「继续」。三次都没好，再按原来的方式交给 Router 换人。
 - 额度并且读得出重置时间（`resets 3pm (Asia/Shanghai)`、`Resets in 56h34m16s`、`try again at …`、`try again in 2 hours`、`可于 11:02 UTC (in 3h15m)`、`可于 03:02 UTC 后重试`、`|<unix 秒>`）：等到重置时间后一分钟再续跑，同时告诉 Router 一次，等不及的话由 Router 先 `stop` 再换人。没写时区的按 hub 本地时间算。
 - 确定性非重试错误（登录/密钥/余额如 `/login`、401/403、credit balance；确定性 4xx/505 如 400/404/409/422、不允许切换账号；地区限制；413 请求体超限）：不自动续跑，直接交给 Router 处理。
 
-专属外部会话（飞书等）的 worker 在同步等本轮答复：瞬时故障（`stopBlip`）和没有确定性耗尽标记的通用 429（`stopQuota` 但不命中硬额度）仍在原会话静默短重试，保留 `ConvTrigger` 锚点；只有硬额度（明确 `quota reached/exhausted`、用量/计费上限或已知数十小时重置）不在原地续跑，而是在 Collie 内可见报错一次并结束本轮、清理 `ConvTrigger`，由人或 Router 在额度恢复后重新派发，避免给早已离开的外部聊天补发迟到答复。重复结算且本轮已失败时各渠道都只提示一次（`workerSettled`，`internal/collie/worker_lifecycle.go`）。
+专属外部会话（飞书等）的 worker 在同步等本轮答复：瞬时故障（`stopBlip`）和没有确定性耗尽标记的通用 429（`stopQuota` 但不命中硬额度）仍在原会话静默短重试，保留 `ConvTrigger` 锚点；只有硬额度（明确 `quota reached/exhausted`、用量/计费上限或已知数十小时重置）不在原地续跑，而是在 Duomu 内可见报错一次并结束本轮、清理 `ConvTrigger`，由人或 Router 在额度恢复后重新派发，避免给早已离开的外部聊天补发迟到答复。重复结算且本轮已失败时各渠道都只提示一次（`workerSettled`，`internal/duomu/worker_lifecycle.go`）。
 
 `classifyStop` 复用 Router 的 `classifyRouterFailure` 优先级：显式 HTTP 状态码优先于正文关键词（如 `API Error: 503 ... authentication ...` 仍按临时故障重试），非重试分类与额度重置优先于通用 `api error`。
 
@@ -52,4 +72,10 @@ Router 不会每次续跑都被叫醒：下一条关于这个 worker 的事件�
 
 ## 汇报后再干活仍要完成结算
 
-`collie report` 只是当前回合的一次汇报，不能靠固定时间窗判断是否最终完成。完成边缘始终进入结算：先检查后台任务和模型错误，再用会话记录判断汇报后有没有新的实质工具、提问或用户回合；计划勾选和最后一句答复不算新工作。没有本地记录时用终端里的后续工具和持续进展回退判断。真正的收尾汇报只保留 report 事件，中途汇报后继续完成的回合还要再发一次完成事件，不能因为刚汇报过就吞掉报错或最终回复。
+`duomu report` 只是当前回合的一次汇报，不能靠固定时间窗判断是否最终完成。完成边缘始终进入结算：先检查后台任务和模型错误，再用会话记录判断汇报后有没有新的实质工具、提问或用户回合；计划勾选和最后一句答复不算新工作。没有本地记录时用终端里的后续工具和持续进展回退判断。真正的收尾汇报只保留 report 事件，中途汇报后继续完成的回合还要再发一次完成事件，不能因为刚汇报过就吞掉报错或最终回复。
+
+## 启动目录不等于工作仓库
+
+Agent 常在 `~` 或仓库根启动，再到 worktree 或另一个仓库里改代码。侧栏的项目和分支徽章按会话记录里最近一次实际工作的 checkout 算（`internal/duomu/session_workdir.go`，逐行解析在 `session_workdir_lines.go`）：写文件、`cd`、命令目录优先于会话自身目录，再优先于只读过的文件，各取最近一次；`$HOME` 本身和 Agent、Duomu 的数据目录不算项目，识别不到才回退启动目录。项目归到 checkout 所属主仓（linked worktree 读 `.git` 文件和 `commondir`），所以 worktree 不会多出一个项目；分支和 PR 取 checkout 自己的。会话记录只增量解析新追加的行，文件变小或被替换才重读尾部。侧栏里 worktree 名与分支同名时沿用图标并排，不同名时 worktree 名放在副标题开头，副标题不再写目录名。`git rev-parse --path-format` 需要 Git 2.31，读分支时不要依赖它，老 Git 的 `--git-common-dir` 是相对路径。
+
+识别时跳过 Claude 子代理（`isSidechain`）的记录；Codex 在会话默认目录（turn_context 或首行 session_meta 的 cwd）里跑的命令只算会话目录，不会因为最后一条 `duomu report` 把 worktree 会话拉回仓库根。单次追加超过读取窗口时只读最后一段，之前识别到的结果保留。

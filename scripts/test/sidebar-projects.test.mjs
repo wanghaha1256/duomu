@@ -58,7 +58,7 @@ function loadModule(storeSeed = {}, rowsSeed = [], visibleSeed) {
   };
   let register;
   const fakeI18n = { t: (_key, _vars, fallback) => fallback };
-  vm.runInNewContext(source, { collieApp: { register: (fn) => { register = fn; } }, globalThis: { CollieI18n: fakeI18n } });
+  vm.runInNewContext(source, { duomuApp: { register: (fn) => { register = fn; } }, globalThis: { DuomuI18n: fakeI18n } });
   const gen = register(shared);
   const api = gen.next().value;
   gen.next();
@@ -195,7 +195,7 @@ test("resolved project paths merge live and historical rows on the same machine"
   const groupCode = lifecycle.slice(lifecycle.indexOf("  function sideRows("), lifecycle.indexOf("  const sessionGroupTitle ="));
   const { sideRows, sideGroups } = vm.runInNewContext(groupCode + "\n({ sideRows, sideGroups })", {
     shared, repoOf, groupLabel: (_key, fallback) => fallback,
-    marks: {}, markKey: () => "", isCollieArchived: () => false, isRowPinned: () => false,
+    marks: {}, markKey: () => "", isDuomuArchived: () => false, isRowPinned: () => false,
     RANK: { done: 3, idle: 4 }, ENDED_RANK: 9,
   });
   // A pinned project is listed inside 置顶.
@@ -238,6 +238,19 @@ test("R1 C12-01: unique legacy project preferences migrate without overwriting n
   assert.deepEqual(preferred.saved.sideProjects, { [newKey]: { p: false } });
   assert.equal(preferred.saved.sideFold["p:" + newKey], false);
   assert.equal(preferred.saved.sideDerivedOpen[newKey], false);
+});
+
+test("a session working in another repository leaves its launch directory's preferences", () => {
+  const rows = [{ machine: "host-a", cwd: "/work/alpha/repo", workDir: "/work/beta/other", projectPath: "/work/beta/other" }];
+  const oldKey = "host-a\n/work/alpha/repo";
+  const seed = {
+    sideProjects: { [oldKey]: { p: true } },
+    sideFold: { ["p:" + oldKey]: true },
+    sideDerivedOpen: { [oldKey]: true },
+  };
+  const { api, saved } = loadModule(seed, rows);
+  api.migrateProjectPrefs(rows, true);
+  assert.deepEqual(saved, seed);
 });
 
 test("R1 C12-01: ambiguous legacy project preferences stay untouched", () => {
@@ -459,6 +472,23 @@ test("a project or derived fold made during a search holds for the search only",
   toggle({ target: det });
   assert.equal(saved.sideDerivedOpen, undefined);
   assert.doesNotMatch(api.renderProjectGroup(g, ctx("repo")), /class="derived-group" data-derived="\n\/repo" open/);
+});
+
+test("a project with no session on main lists its derived sessions directly under a sub-label", () => {
+  const { api } = loadModule();
+  const ctx = (rows) => ({ query: "", rows, sideFold: {}, foldOf: foldWith(), endedRank: 9, extAll: false, recentN: 8 });
+  const d1 = { id: "d1", html: '<a id="d1"></a>', rank: 1, machine: "", cwd: "/repo/.worktrees/a" };
+  const d2 = { id: "d2", html: '<a id="d2"></a>', rank: 1, machine: "", cwd: "/repo/.worktrees/b" };
+  const only = { key: "\n/repo", label: "repo", rows: [d1, d2], rootRows: [], derivedRows: [d1, d2], pinned: false };
+  const flat = api.renderProjectGroup(only, ctx(only.rows));
+  assert.doesNotMatch(flat, /class="derived-group"/, "no second fold inside the project");
+  assert.match(flat, /<ul class="list"><li class="status-sublabel" role="presentation">没有 main 上的会话 · 2\u00a0个在派生分支<\/li><a id="d1"><\/a><a id="d2"><\/a>/);
+  // A project with a session on main keeps the derived fold and no sub-label.
+  const root = { id: "r1", html: '<a id="r1"></a>', rank: 1, machine: "", cwd: "/repo" };
+  const mixed = { ...only, rows: [root, d1, d2], rootRows: [root] };
+  const html = api.renderProjectGroup(mixed, ctx(mixed.rows));
+  assert.match(html, /class="derived-group"/);
+  assert.doesNotMatch(html, /status-sublabel/);
 });
 
 test("a project on a computer that is down is marked for the read-only notice, even with one computer", () => {

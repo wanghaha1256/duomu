@@ -14,12 +14,13 @@
     .replace(/^[ \t]*```[^\n]*$/gm, "")
     .replace(/\bfile:\/\/(?:localhost(?=\/))?\/(?=[A-Za-z]:\/)/gi, "")
     .replace(/\bfile:\/\/(?:localhost(?=\/))?(?=\/)/gi, "")
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
     .replace(/\[image:[^\]\n]+\]/g, "")
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1")
     .replace(/^[ \t]*(?:[#>*•+-]+|\d+[.)])[ \t]+/gm, "")
     .replace(/\*\*|__/g, "").trim();
   const plain = (value) => value.replaceAll("`", "");
-  const basename = (path) => path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || (globalThis.CollieI18n?.t("wb.fileFallback", null, "文件") ?? "文件");
+  const basename = (path) => path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || (globalThis.DuomuI18n?.t("wb.fileFallback", null, "文件") ?? "文件");
   function paths(raw, encode, renderPath) {
     const text = clean(raw);
     let previous = 0, output = "";
@@ -65,5 +66,5 @@
   }
   const markup = (raw, esc) => paths(raw, esc, (name, path) => `<span class="wb-file-chip" title="${esc(path)}">${esc(name)}</span>`);
 
-  window.collieWorkbenchText = { preview, title, briefTitle, line, markup };
+  window.duomuWorkbenchText = { preview, title, briefTitle, line, markup };
 })();

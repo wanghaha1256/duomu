@@ -38,7 +38,7 @@ function deliveryPanel(result, linked, reader) {
     addEventListener(name, callback) { this.events[name] = callback; },
   };
   const context = vm.createContext({
-    window: { collieIcons: ctx.window.collieIcons, collieLarkReader: reader },
+    window: { duomuIcons: ctx.window.duomuIcons, duomuLarkReader: reader },
     document: { querySelector: selector => selector === "#task-delivery" ? sheet : { classList: { contains: () => false } } },
     location: { hash: "#/collie" }, AbortController, URL, URLSearchParams, CSS: { escape: String },
     MutationObserver: class {
@@ -47,12 +47,13 @@ function deliveryPanel(result, linked, reader) {
       disconnect() {}
     },
   });
+  vm.runInContext(readFileSync(new URL("../../web/lark-doc-icons.js", import.meta.url), "utf8"), context);
   vm.runInContext(readFileSync(new URL("../../web/app-lark-artifact-core.js", import.meta.url), "utf8"), context);
   vm.runInContext(readFileSync(new URL("../../web/task-delivery.js", import.meta.url), "utf8"), context);
   const trigger = { focus: () => { focused = trigger; } };
   const taskPanel = { hidden: false, querySelector: () => trigger };
   let restoredPanel;
-  const delivery = context.window.collieTaskDelivery.create(taskPanel, {
+  const delivery = context.window.duomuTaskDelivery.create(taskPanel, {
     api: async (path, options) => {
       requests.push({ path, body: options.body });
       const response = typeof result === "function" ? result() : result;
@@ -63,6 +64,7 @@ function deliveryPanel(result, linked, reader) {
     reopenPanel(state) { restoredPanel = state; taskPanel.hidden = false; },
     openDiff: (path, change) => opened.push(["diff", path, change.head]),
     openArtifact: (path, machine) => opened.push(["file", path, machine]),
+    fileHref: (path, machine) => `#/file?path=${path}&machine=${machine}`,
   });
   return {
     opened, requests, sheet, taskPanel,
@@ -162,6 +164,10 @@ test("delivery groups historical evidence and opens snapshots and diff on the ch
     ["file", "/archive/remote.md", "other"],
     ["file", "/archive/local.png", ""],
   ]);
+  // ⌘-click opens the same file in a new tab: each row carries its link.
+  assert.match(latest, /data-delivery-file="0" data-tab-url="#\/file\?path=\/current\.md&machine=worker"/);
+  assert.match(previous, /data-delivery-file="1" data-tab-url="#\/file\?path=\/archive\/remote\.md&machine=other"/);
+  assert.doesNotMatch(latest, /data-delivery-diff[^>]*data-tab-url/);
 });
 
 test("manual PR binding keeps older snapshots of the same commit folded", async () => {
@@ -228,7 +234,7 @@ test("live diff resets the prior image controller and escapes patch text", async
     $: node, fileSeq: 0, fileImageZoom: {}, fvCur: {},
     quoteSelection: { clear() {} }, closeFeedbackMenu() {}, syncFileBar() {},
     showFilePane: (path, restore, options) => { calls.push(path, restore, options.deliveryDiff, options.inPane); },
-    collieTaskDelivery: { diffEndpoint: path => "/api/super/task/delivery/diff?path=" + path },
+    duomuTaskDelivery: { diffEndpoint: path => "/api/super/task/delivery/diff?path=" + path },
     api: async path => {
       calls.push(path);
       return { change: { title: "Changed", base: "1234567", head: "7654321" }, patch: "+<script>\n", truncated: true };
@@ -275,7 +281,8 @@ test("external Feishu artifacts render per share and open the multi-tab reader",
         canonical_url: "https://team.feishu.cn/docx/doc1",
         shares: [
           { id: "shr-a", url: "https://team.feishu.cn/docx/doc1#embed-one" },
-          { id: "shr-b", url: "https://team.feishu.cn/sheets/sht1?sheet=t1&range=H4" },
+          { id: "shr-b", url: "https://team.feishu.cn/sheets/sht1?sheet=t1&range=H4",
+            browser_url: "https://team.feishu.cn/sheets/sht1?sheet=t1&range=H4&lk_jump_to_browser=true" },
         ],
       },
     ],
@@ -285,9 +292,14 @@ test("external Feishu artifacts render per share and open the multi-tab reader",
   assert.match(panel.html, /data-delivery-lark/);
   assert.match(panel.html, /data-lark-artifact="lark-doc1"/);
   assert.match(panel.html, /data-lark-share="shr-b"/);
+  // A new tab opens the browser link, which Feishu's desktop app does not take over.
+  assert.match(panel.html, /data-tab-url="https:\/\/team\.feishu\.cn\/sheets\/sht1\?sheet=t1&range=H4&lk_jump_to_browser=true"/);
+  assert.match(panel.html, /data-tab-url="https:\/\/team\.feishu\.cn\/docx\/doc1#embed-one"/);
   assert.match(panel.html, />H4</);
   const sharesHTML = panel.html.split('<div class="lk-delivery-shares">')[1];
-  assert.equal(sharesHTML.split(ctx.window.collieIcons.svg("file-text")).length - 1, 2);
+  // The artifact and its shares carry the inbox's Feishu document icon.
+  assert.equal(sharesHTML.split('data-doc-icon="docx"').length - 1, 2);
+  assert.match(panel.html, /lk-delivery-head"><svg class="lark-doc-icon" data-doc-icon="docx"/);
   panel.clickLark("lark-doc1", "shr-b");
   assert.equal(panel.sheet.open, false);
   assert.equal(calls[0][0], "gate");

@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield;
 
@@ -13,17 +13,22 @@ collieApp.register(function* (shared) {
   const submit = (0, shared.$)("#feedback-submit");
   const fileInput = (0, shared.$)("#feedback-file");
   let anchor = null, attachment = null, submitting = false, detailsOpen = false;
-  let feedbackClientID = collieShareStorage.newID();
+  let feedbackClientID = duomuShareStorage.newID();
 
   for (const el of (0, shared.$$)("[data-feedback-icon]")) el.innerHTML = shared.ico("message-square-warning");
   (0, shared.$)("#feedback-side").insertAdjacentHTML("afterbegin", shared.ico("message-square-warning"));
   (0, shared.$)("#feedback-close").innerHTML = shared.ico("x");
   (0, shared.$)("[data-feedback-guard-icon]").innerHTML = shared.ico("shield-check");
 
+  function sessionAnchorLabel(name) {
+    return (0, shared.nonMainShare.sessionSourceLabels)(name).label;
+  }
   function renderAnchor() {
     (0, shared.$)("#feedback-anchor").hidden = !anchor;
     if (!anchor) return;
-    (0, shared.$)("#feedback-anchor-id").textContent = `${(0, shared.tx)("feedback.linked", "关联消息")} #${anchor.id}`;
+    (0, shared.$)("#feedback-anchor-id").textContent = anchor.session
+      ? sessionAnchorLabel(anchor.session.name)
+      : `${(0, shared.tx)("feedback.linked", "关联消息")} #${anchor.id}`;
     (0, shared.$)("#feedback-anchor-text").textContent = anchor.summary;
   }
   function syncToggle() {
@@ -32,7 +37,7 @@ collieApp.register(function* (shared) {
     toggle.textContent = (0, shared.tx)(detailsOpen ? "feedback.collapse" : "feedback.expand", detailsOpen ? "收起明细" : "展开明细");
   }
   function collectDiagnostics() {
-    return globalThis.collieFeedbackDiagnostics.collect({
+    return globalThis.duomuFeedbackDiagnostics.collect({
       state: shared.state, sup: shared.sup, webBuild: shared.webBuild, workerStatus: shared.workerStatus,
     });
   }
@@ -75,10 +80,28 @@ collieApp.register(function* (shared) {
     fileInput.value = "";
     renderAttachment();
   }
-  function openFeedback(entryID = "", messageText = "") {
-    const entry = entryID ? (0, shared.chatEntries)().find((item) => item.id === entryID) : null;
-    const summary = (0, shared.plainLine)(entry?.text || messageText).slice(0, 240);
-    anchor = entryID ? { id: entryID, summary } : null;
+  function openFeedback(entryID = "", messageText = "", triggerEl = null) {
+    if (entryID && shared.nonMainShare?.isVirtualId?.(entryID)) {
+      const found = shared.nonMainShare.messageFor?.(entryID, triggerEl);
+      const summary = (0, shared.plainLine)(found?.msg?.text || messageText).slice(0, 240);
+      anchor = {
+        id: "",
+        summary,
+        session: {
+          kind: found?.session?.kind || "",
+          id: found?.session?.id || "",
+          name: found?.session?.name || "",
+          machine: found?.session?.machine || "",
+          index: found?.index || 0,
+          role: found?.msg?.kind === "user" ? "user" : "assistant",
+          summary,
+        },
+      };
+    } else {
+      const entry = entryID ? (0, shared.chatEntries)().find((item) => item.id === entryID) : null;
+      const summary = (0, shared.plainLine)(entry?.text || messageText).slice(0, 240);
+      anchor = entryID ? { id: entryID, summary } : null;
+    }
     renderAnchor();
     syncDiagnostics();
     (0, shared.$)("#feedback-error").hidden = true;
@@ -93,7 +116,8 @@ collieApp.register(function* (shared) {
     const message = event.target.closest("[data-feedback-entry]");
     if (message) {
       event.preventDefault();
-      openFeedback(message.dataset.feedbackEntry, message.closest(".msg")?.innerText || "");
+      const msgEl = message.closest(".msg") || message.closest(".ext-msg-wrap")?.querySelector(".msg");
+      openFeedback(message.dataset.feedbackEntry, msgEl?.innerText || "", message);
       return;
     }
     if (event.target.closest("[data-feedback-open]")) {
@@ -153,6 +177,7 @@ collieApp.register(function* (shared) {
         body: {
           description: text,
           entry: anchor?.id || "",
+          ...(anchor?.session ? { session: anchor.session } : {}),
           screenshot: screenshot.path,
           screenshot_machine: screenshot.machine,
           client_id: feedbackClientID,
@@ -162,10 +187,10 @@ collieApp.register(function* (shared) {
       form.reset();
       clearAttachment();
       anchor = null;
-      feedbackClientID = collieShareStorage.newID();
+      feedbackClientID = duomuShareStorage.newID();
       dialog.close("sent");
       location.hash = "#/collie";
-      (0, shared.toast)((0, shared.tx)("feedback.sent", "已交给 Collie 排查 · #{id} · 查明后发来确认卡", { id: result.entry }));
+      (0, shared.toast)((0, shared.tx)("feedback.sent", "已交给 Duomu 排查 · #{id} · 查明后发来确认卡", { id: result.entry }));
     } catch (err) {
       if (err.message === "unauthorized") {
         dialog.close("unauthorized");
@@ -180,7 +205,7 @@ collieApp.register(function* (shared) {
       (0, shared.busy)(submit, false, (0, shared.tx)("feedback.start", "开始排查"));
     }
   });
-  globalThis.CollieI18n?.onChange?.(() => {
+  globalThis.DuomuI18n?.onChange?.(() => {
     syncToggle();
     renderAnchor();
     if (dialog.open) syncDiagnostics();

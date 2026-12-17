@@ -1,7 +1,7 @@
-/* Collie i18n dictionary — file reader, directory, preview, quotes, feedback, lightbox, image editor, markdown, rich content, worker turns. */
+/* Duomu i18n dictionary — file reader, directory, preview, quotes, feedback, lightbox, image editor, markdown, rich content, worker turns. */
 (() => {
   "use strict";
-  const I = globalThis.CollieI18n;
+  const I = globalThis.DuomuI18n;
   if (!I) return;
 
   I.add({
@@ -44,6 +44,29 @@
     "reader.cachedPrefix": ["缓存内容 · ", "Cached · "],
     "reader.cachedTag": ["缓存内容 ·", "Cached ·"],
     "reader.htmlTooLarge": ["HTML 文件超过 20 MB，无法预览。", "HTML file exceeds 20 MB and cannot be previewed."],
+    "reader.mediaTooLarge": ["媒体文件超过 100 MB 预览大小上限{canDl}。", "Media file exceeds the 100 MB preview size limit{canDl}."],
+    "reader.structuredTooLarge": ["文件超过 20 MB，暂不支持在线结构化预览{canDl}。", "File exceeds 20 MB for structured preview{canDl}."],
+    "reader.videoAlt": ["视频预览", "Video preview"],
+    "reader.audioAlt": ["音频预览", "Audio preview"],
+    "reader.videoPlayFail": ["当前浏览器无法解码播放这个视频，可点右上角下载原件。", "This browser cannot decode this video; click Download at top-right."],
+    "reader.audioPlayFail": ["当前浏览器无法播放这个音频格式，可点右上角下载原件。", "This browser cannot play this audio format; click Download at top-right."],
+    "reader.pdfMobileHint": ["若移动端仅显示首页，可点右上角「在浏览器中打开」或下载原件。", "If only page 1 renders on mobile, use Open in browser or Download at top-right."],
+    "reader.sheetsAria": ["工作表", "Worksheets"],
+    "reader.sheetEmpty": ["这个工作表没有内容。", "This worksheet is empty."],
+    "reader.sheetSummary": ["共 {rows} 行 · {cols} 列", "{rows} rows · {cols} cols"],
+    "reader.sheetTruncated": ["表格较大，仅预览前 20 个工作表、每表前 500 行 × 50 列，完整内容请点右上角下载原件。", "Large spreadsheet: previewing up to 20 sheets, 500 rows × 50 cols. Download original for full content."],
+    "reader.archiveSummary": ["共 {n} 项", "{n} items"],
+    "reader.compressedCol": ["压缩后", "Compressed"],
+    "reader.archiveTruncated": ["压缩包条目较多，仅显示前 500 项（共 {total} 项），完整内容请点右上角下载原件。", "Large archive: showing first 500 of {total} items. Download original for full content."],
+    "reader.docEmpty": ["文档内容为空。", "This document is empty."],
+    "reader.docTruncated": ["文档较长，仅预览前 1 MB 文本，完整内容请点右上角下载原件。", "Large document: previewing the first 1 MB of text. Download original for full content."],
+    "reader.slideIndex": ["第 {n} 页", "Slide {n}"],
+    "reader.slideEmpty": ["（无文本）", "(No text)"],
+    "reader.slideTruncated": ["演示文稿较长，仅预览前 1 MB 文本，完整内容请点右上角下载原件。", "Large presentation: previewing the first 1 MB of text. Download original for full content."],
+    "reader.inboxForbidden": ["当前飞书账号没有此资源的访问权限", "Current Feishu account has no access to this resource"],
+    "reader.inboxUnavailable": ["飞书资源已失效或已被移除", "This Feishu resource has expired or been removed"],
+    "reader.inboxTooLarge": ["飞书附件超过 100 MB 大小上限", "Feishu attachment exceeds the 100 MB limit"],
+    "reader.inboxExtOffline": ["飞书扩展暂不可用", "Feishu extension is currently unavailable"],
     "reader.notText": ["这个文件不是文本{tooBig}，没法在这里预览{canDl}。", "This file is not plain text{tooBig} and cannot be previewed here{canDl}."],
     "reader.tooBigPart": ["，也太大了", " and is too large"],
     "reader.canDlPart": ["（可点右上角下载原件）", " (click Download at top-right)"],
@@ -83,8 +106,8 @@
     // File quotes & feedback
     "qt.sendTo": ["意见发到", "Send notes to"],
     "qt.menuAria": ["意见发到哪个会话", "Choose target conversation"],
-    "qt.mainChatName": ["和 Collie 对话", "Chat with Collie"],
-    "qt.mainChatSub": ["Collie 主聊天", "Collie main chat"],
+    "qt.mainChatName": ["和 Duomu 对话", "Chat with Duomu"],
+    "qt.mainChatSub": ["Duomu 主聊天", "Duomu main chat"],
     "qt.thisRun": ["这串回复", "This reply thread"],
     "qt.chooseSession": ["选择会话", "Select session"],
     "qt.quotedCount": ["已引用 <b>{cur}</b> 段{total}", "<b>{cur}</b> quote(s){total}"],
@@ -101,6 +124,7 @@
     "qt.lineSingle": ["第 {a} 行", "Line {a}"],
     "qt.lineRange": ["第 {a}–{b} 行", "Lines {a}–{b}"],
     "qt.section": ["「{heading}」一节", "Section \"{heading}\""],
+    "qt.larkBody": ["正文", "Body"],
     "qt.reportFallback": ["报告", "Report"],
     "qt.previewTag": ["{ver}（预览）", "{ver} (preview)"],
     "qt.toolbarAria": ["选中的原文", "Selected excerpt"],
@@ -139,6 +163,15 @@
     "msg.unpin": ["取消钉住", "Unpin"],
     "msg.pinned": ["已钉住", "Pinned"],
     "msg.quoteReply": ["引用回复", "Quote reply"],
+    "msg.quoteToMain": ["引用到主会话", "Quote to main chat"],
+    "msg.quoteToMainSub": ["在 Duomu 输入框里附上这段", "Attach in Duomu's input box"],
+    "msg.quotedToMainToast": ["已引用到主会话", "Quoted to main chat"],
+    "msg.quotedToMainGo": ["前往 →", "Go →"],
+    "msg.quoteFromSession": ["来自 {name} 会话", "From {name} session"],
+    "msg.quoteFromSessionPlain": ["来自 {name}", "From {name}"],
+    "msg.quoteFromSessionGeneric": ["来自其他会话", "From another session"],
+    "msg.quoteSessionWho": ["{name} 会话", "{name} session"],
+    "msg.quoteSessionWhoGeneric": ["其他会话", "Other session"],
     "msg.openInboxDraft": ["打开收件箱草稿", "Open inbox draft"],
     "msg.openInbox": ["打开收件箱", "Open inbox"],
     "msg.imageFallback": ["图片", "Image"],

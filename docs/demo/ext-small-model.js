@@ -2,7 +2,7 @@
 // CRUD, model discovery, manual model entry, and connectivity testing.
 (() => {
   "use strict";
-  const tx = (key, vars, zh) => globalThis.CollieI18n?.t(key, vars, zh)
+  const tx = (key, vars, zh) => globalThis.DuomuI18n?.t(key, vars, zh)
     ?? (vars ? String(zh).replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? "")) : zh);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -42,7 +42,7 @@
   function machineOptionsHTML(machines, cur, def) {
     const list = machineList(machines);
     const id = cur || "";
-    const M = window.collieMachines;
+    const M = window.duomuMachines;
     if (M && typeof M.choices === "function" && typeof M.options === "function") {
       const choices = M.choices(list, { keep: id });
       return M.options(choices, { cur: id, def });
@@ -102,8 +102,8 @@
     const providers = state.providers || [];
     const refCounts = state.refCounts || {};
     const draft = state.draft;
-    const cardTitle = window.collieIcons?.title
-      ? window.collieIcons.title("cpu", esc(tx("sm.providersTitle", null, "模型提供方")))
+    const cardTitle = window.duomuIcons?.title
+      ? window.duomuIcons.title("cpu", esc(tx("sm.providersTitle", null, "模型提供方")))
       : `<span class="h-t">${esc(tx("sm.providersTitle", null, "模型提供方"))}</span>`;
 
     if (!providers.length && !draft) {
@@ -296,12 +296,22 @@
       if (keyEl) state.draft.api_key = keyEl.value;
     }
 
+    const SM_FOCUS_ATTRS = [
+      "data-sm-pick", "data-sm-model-opt", "data-sm-def-model", "data-sm-field",
+      "data-sm-model-toggle", "data-sm-machine", "data-sm-clear-key", "data-sm-add-model", "data-sm-new",
+    ];
+
     function draw() {
       if (!hostEl || !hostEl.isConnected) return;
       const html = renderPanel(state);
       if (hostEl._smHtml === html) return;
+      const restore = globalThis.duomuViewState?.captureViewState(hostEl, {
+        scroll: [".mt-msel-list"],
+        focusAttrs: SM_FOCUS_ATTRS,
+      });
       hostEl._smHtml = html;
       hostEl.innerHTML = html;
+      restore?.();
     }
 
     async function refresh(force = false) {
@@ -359,7 +369,7 @@
         const closePickerOnEsc = (e) => {
           if (e.key === "Escape" && state.modelPickerOpen && hostEl && hostEl.isConnected) {
             closePickerInPlace();
-            hostEl.querySelector("[data-sm-model-toggle]")?.focus?.();
+            hostEl.querySelector("[data-sm-model-toggle]")?.focus?.({ preventScroll: true });
           }
         };
         if (typeof document !== "undefined" && document.addEventListener) {
@@ -415,7 +425,7 @@
             syncDraftFromDOM();
             state.modelPickerOpen = !state.modelPickerOpen;
             draw();
-            if (state.modelPickerOpen) el.querySelector("[data-sm-model-search]")?.focus?.();
+            if (state.modelPickerOpen) el.querySelector("[data-sm-model-search]")?.focus?.({ preventScroll: true });
             return;
           }
           if (btn.dataset.smModelOpt && state.draft) {
@@ -443,7 +453,7 @@
             state.fetchError = "";
             state.testResult = null;
             draw();
-            el.querySelector('[data-sm-field="name"]')?.focus();
+            el.querySelector('[data-sm-field="name"]')?.focus({ preventScroll: true });
             return;
           }
           if (btn.dataset.smPick) {
@@ -638,5 +648,5 @@
     return { bind, refresh, draw, syncDraft: syncDraftFromDOM, state };
   }
 
-  window.collieSmallModel = { PROTOCOLS, protoShort, makeDraftProvider, providerDisplayName, renderPanel, createController, machineOptionsHTML, resolveMachineOnLoad };
+  window.duomuSmallModel = { PROTOCOLS, protoShort, makeDraftProvider, providerDisplayName, renderPanel, createController, machineOptionsHTML, resolveMachineOnLoad };
 })();

@@ -47,7 +47,7 @@ test("dismissed opt renders an in-place ignored record with four read-only actio
   assert.match(html, /<span class="settled-pill-txt">已忽略<\/span>/);
   assert.match(html, /<span class="settled-time">23:34<\/span>/);
   assert.match(html, /aria-expanded="true"><span>收起备选<\/span>/);
-  for (const label of ["按这版实现", "先不做", "自己写", "交给 Collie"]) assert.match(html, new RegExp(`<span class="ro-opt">${label}</span>`));
+  for (const label of ["按这版实现", "先不做", "自己写", "交给 Duomu"]) assert.match(html, new RegExp(`<span class="ro-opt">${label}</span>`));
   assert.doesNotMatch(html, /is-picked|data-opt=|data-reply-dismiss=/);
 });
 
@@ -216,7 +216,7 @@ test("reply X handler stops before option sending and preserves the caller scope
 test("dismissed timestamp hydration accepts legacy ack strings and reply records only", () => {
   const start = app.indexOf("  const DISMISSED_AT_KEY");
   const end = app.indexOf("  const settledTrayOpen", start);
-  const storage = new Map([["collie.settledAckAt.v1", JSON.stringify({
+  const storage = new Map([["duomu.settledAckAt.v1", JSON.stringify({
     old: "2026-12-10T23:00:00Z",
     ignored: { at: "2026-12-10T23:34:00Z", kind: "reply" },
     unrelated: { at: "2026-12-10T23:35:00Z", kind: "other" },
@@ -235,6 +235,6 @@ test("dismissed timestamp hydration accepts legacy ack strings and reply records
   assert.equal(dismissedAt.has("unrelated"), false);
   dismissedAt.delete("old");
   persistDismissedAt();
-  const saved = JSON.parse(storage.get("collie.settledAckAt.v1"));
+  const saved = JSON.parse(storage.get("duomu.settledAckAt.v1"));
   assert.deepEqual(saved, { ignored: { at: "2026-12-10T23:34:00Z", kind: "reply" } });
 });

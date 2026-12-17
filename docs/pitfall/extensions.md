@@ -1,4 +1,4 @@
-# 扩展（`internal/collie/ext*.go`、`inbox.go`，规范在 `extensions/README.md`）
+# 扩展（`internal/duomu/ext*.go`、`inbox.go`，规范在 `extensions/README.md`）
 
 ## larkx：上游不改，只调用它现成的部分
 
@@ -9,7 +9,7 @@ LarkAgentX 锁 commit、一行不改，适配层（`extensions/larkx/pkg/`）只
 - 上游的 `send_msg` 只发纯文本（`PutMessageRequest` type 4）。富文本是适配层自己拼的 type 2 post，元素结构见 `richtext.build`。
 - 自己发出的帖子会被 websocket 推回来。发之前先记下请求的 `cid`，推回来的消息 `cid` 对上就丢掉，不必等发送返回消息 id（推送可能比返回先到）。
 - 上游的 websocket 循环只处理未压缩的 cmd 6 帧：连接时声明了 gzip，压缩的推送会被当坏帧丢掉；cmd 6000（只推 sid，机器人卡片常这样）和 cmd 14004（文档评论）也不处理。适配层用 `lark_ws.py` 的 `PushStream._session` 接收推送，借用上游的地址、心跳和应答。
-- 第一次启动要装依赖（约 20 秒到 1 分钟）。协议部分只用标准库，先握手，依赖在后台装；这期间来的扫码请求最多等 40 秒（Collie 那边等 50 秒）。
+- 第一次启动要装依赖（约 20 秒到 1 分钟）。协议部分只用标准库，先握手，依赖在后台装；这期间来的扫码请求最多等 40 秒（Duomu 那边等 50 秒）。
 - 他人定向唤起只认真实 AT 元素的位置，不能在最终正文里按显示名找 `@`。`richtext.to_text_with_mentions` 的偏移必须对应剥离、换行折叠和标题前缀之后的最终 `text`，单位是 Unicode 码点；文档评论从 parts 重建后也要核对拼接结果与正文完全一致。
 - 与 `lark-bot` 共存时，定向群消息也需要确认真人发送者：只给旧 `/ai` 开头查 `human_sender`，会让 `@我 /ai` 因“发送者未知”被保守退让。
 
@@ -17,15 +17,15 @@ LarkAgentX 锁 commit、一行不改，适配层（`extensions/larkx/pkg/`）只
 
 codeload 的 tar 包是整个仓库（几十 MB），代理出口吞吐低时下载容易超时。清单改为逐个文件锁定：`source.base`（锁 commit 的 raw 地址）+ `source.files`（路径 → sha256），只列运行需要的文件。算 sha256 时排序要用 `LC_ALL=C sort`，否则中文 locale 下顺序和 Go 的字节序不同。
 
-## 扩展拿不到 Collie 的环境变量
+## 扩展拿不到 Duomu 的环境变量
 
-扩展进程只继承白名单（`extEnvKeep`），所以测试或开发要传给它的变量（比如 `COLLIE_LARKX_FAKE=1`）得写进 `COLLIE_EXT_PASS_ENV`。
+扩展进程只继承白名单（`extEnvKeep`），所以测试或开发要传给它的变量（比如 `DUOMU_LARKX_FAKE=1`）得写进 `DUOMU_EXT_PASS_ENV`。
 
 代理变量也是继承来的，node 为了连 hub 配的代理和 `NO_PROXY` 会原样落到扩展上。例如，飞书域名在 node 的 `NO_PROXY` 中时，larkx 也会直连，直连出口不稳就可能频繁出现 `Read timed out`。某个扩展需要别的出口时，在「接入」里给它单独设「网络代理」（`ext_proxy.go`），不要为它去改 node 的代理。这项设置由 hub 下发，扩展所在的 node 也要升级到支持它的版本，旧 node 会忽略它。
 
 ## 会话的专属 agent 跟随扩展设置（包括 hub）
 
-`Spawn` 的 `Machine` 留空就是 hub 本机（`fleet.go` 的 `machine("")`）。Router 的 `collie spawn` 走 API，会填设置里的默认电脑；扩展会话自己起 agent 时，`convMachine` 读扩展自己的「运行在」设置（扩展的专属设置优先于 `worker_machine`），不推断、不兜底——扩展在 hub 上就在 hub 本机启动（若 hub 未安装对应 agent CLI，由 `Spawn` 返回缺 CLI 错误）。续接已有会话时也要保留原会话所在电脑（包括 `""` 即 hub），不要被后续改动的扩展电脑覆盖。启动失败的说明用 progress 发，不带尾标，免得出现「默认 · 默认 · 0秒」。
+`Spawn` 的 `Machine` 留空就是 hub 本机（`fleet.go` 的 `machine("")`）。Router 的 `duomu spawn` 走 API，会填设置里的默认电脑；扩展会话自己起 agent 时，`convMachine` 读扩展自己的「运行在」设置（扩展的专属设置优先于 `worker_machine`），不推断、不兜底——扩展在 hub 上就在 hub 本机启动（若 hub 未安装对应 agent CLI，由 `Spawn` 返回缺 CLI 错误）。续接已有会话时也要保留原会话所在电脑（包括 `""` 即 hub），不要被后续改动的扩展电脑覆盖。启动失败的说明用 progress 发，不带尾标，免得出现「默认 · 默认 · 0秒」。
 
 ## 同一个扩展只能跑一份
 
@@ -41,11 +41,11 @@ codeload 的 tar 包是整个仓库（几十 MB），代理出口吞吐低时下
 
 ## 回复带的文件不走 JSON 正文
 
-API 的 `decode` 把请求体限在 1 MiB，base64 的文件放在 `/api/super/reply` 里，超过约 750 KB 就成了「invalid JSON body」。`collie reply --file` 改为先把每个文件流式传到 `/api/super/reply-files`，回复里只带 id；hub 仍接受旧 CLI 的内联 `data`。超过 40 MiB 的文件改发签名下载链接（`extensions/README.md` 第 3.7 节）：channel.send 一帧最多 64 MiB，base64 后的大文件装不下。
+API 的 `decode` 把请求体限在 1 MiB，base64 的文件放在 `/api/super/reply` 里，超过约 750 KB 就成了「invalid JSON body」。`duomu reply --file` 改为先把每个文件流式传到 `/api/super/reply-files`，回复里只带 id；hub 仍接受旧 CLI 的内联 `data`。超过 40 MiB 的文件改发签名下载链接（`extensions/README.md` 第 3.7 节）：channel.send 一帧最多 64 MiB，base64 后的大文件装不下。
 
 ## 扩展来的请求不是 candidate
 
-没有给来源设规则时，`policyFor` 对未知来源默认 `candidate`（Router 只在规则或记忆要求时才处理），微信绑定人发的「你好」就被标成了 candidate。扩展消息在 Collie 侧已经过了触发规则才成为 Trigger，所以 `prepareConvDeliveryLocked` 把没有规则的 `ext:*` 改成 `respond`；「来源策略」里设了规则的仍按规则。
+没有给来源设规则时，`policyFor` 对未知来源默认 `candidate`（Router 只在规则或记忆要求时才处理），微信绑定人发的「你好」就被标成了 candidate。扩展消息在 Duomu 侧已经过了触发规则才成为 Trigger，所以 `prepareConvDeliveryLocked` 把没有规则的 `ext:*` 改成 `respond`；「来源策略」里设了规则的仍按规则。
 
 ## 验证码之后接着轮询
 
@@ -55,14 +55,14 @@ API 的 `decode` 把请求体限在 1 MiB，base64 的文件放在 `/api/super/r
 
 启用「处理这个会话」并选「任何人」后，才显示「允许危险操作」。权限按飞书会话保存，群话题继承。改回「只有我」或关闭处理会重置开关，并撤销尚未投递给 Agent 的旧 `/ai` 等 legacy 外部请求；消息看守与消息回复规则按自身范围和回复模式独立生效，不受这个会话开关影响。只关闭危险操作时，等待中的请求按受限模式处理，重新打开也不会恢复它们入队时的旧授权。
 
-飞书适配器给 Collie 的发送者标识用于识别本人，显示名和消息正文只用作请求资料。Router 和专属 Agent 共用 [每次投递的规则](../../internal/collie/lark_guard.go)，受限事件首次唤起 Router 时会把全局记忆初始化留到后续合适的请求。规则约束模型行为，已投递的请求仍按终端投递日志确认。
+飞书适配器给 Duomu 的发送者标识用于识别本人，显示名和消息正文只用作请求资料。Router 和专属 Agent 共用 [每次投递的规则](../../internal/duomu/lark_guard.go)，受限事件首次唤起 Router 时会把全局记忆初始化留到后续合适的请求。规则约束模型行为，已投递的请求仍按终端投递日志确认。
 
-Collie 代发飞书前对正文、尾标和附件名称做高置信凭证匹配。自动代发命中后在 Collie 主对话里显示会话 ID 和拦截提示。收件箱直接发送时，由当前页面显示拦截提示。Hub 审计日志记录会话、投递与拦截标识、策略版本和匹配类型。扫描涵盖文本，附件内容及 Agent 通过独立工具发送的数据在其范围之外。
+Duomu 代发飞书前对正文、尾标和附件名称做高置信凭证匹配。自动代发命中后在 Duomu 主对话里显示会话 ID 和拦截提示。收件箱直接发送时，由当前页面显示拦截提示。Hub 审计日志记录会话、投递与拦截标识、策略版本和匹配类型。扫描涵盖文本，附件内容及 Agent 通过独立工具发送的数据在其范围之外。
 
 ## 验证
 
-- `go test ./internal/collie -run 'TestExt|TestLarkxFake'`：测试扩展（测试二进制自己当 `ext-fake`）走完整流程；`TestLarkxFake` 用真实的 larkx 包（上游文件 + 自带适配层）和它的假飞书，要设的变量见 `extensions/larkx/README.md`。
-- 界面：开发实例 + `COLLIE_EXT_PASS_ENV=COLLIE_LARKX_FAKE COLLIE_LARKX_FAKE=1`，在「接入」打开飞书扩展，扫码后收件箱出现 2 个示例会话。
+- `go test ./internal/duomu -run 'TestExt|TestLarkxFake'`：测试扩展（测试二进制自己当 `ext-fake`）走完整流程；`TestLarkxFake` 用真实的 larkx 包（上游文件 + 自带适配层）和它的假飞书，要设的变量见 `extensions/larkx/README.md`。
+- 界面：开发实例 + `DUOMU_EXT_PASS_ENV=DUOMU_LARKX_FAKE DUOMU_LARKX_FAKE=1`，在「接入」打开飞书扩展，扫码后收件箱出现 2 个示例会话。
 
 ## 消息回复规则的合批与额度
 
@@ -70,4 +70,6 @@ Collie 代发飞书前对正文、尾标和附件名称做高置信凭证匹配�
 
 回复额度（`wake_policy.quota`）从出箱记录计数：排队和延后的发送一直占额度，已发和结果不明的按完成时间（`done_at`）落在窗口内才算，失败和过期不算，不能用预生成时间算窗口。出箱清理因此对规则回复按完成时间保留、排队和延后的不清，其他出箱仍按创建时间清 7 天前的（含延后和附件，`ext_store_outbox.go` 的 `trimOutbox`）。规则回复被扩展延后、24 小时仍没结果的，hub 单方面按过期处理并释放额度（`expireWatchDeferred`，时长 `watchDeferredGiveUp`）；协议没有取消发送，扩展之后仍可能发出，所以迟到的 sent 回执仍接纳（同一 ref 只记一次），计入额度和台账，之后同一审批重发被拒。过期后、迟到送达前这段时间再审批仍可能发出两笔，要彻底关掉需要协议加取消。命中、批次结算和每次真正写出箱（大模型直发、审批草稿发出）都在写入的同一事务里检查；出箱时超限会把命中记成 `quota_exceeded`（保留原摘要），之后额度恢复再发出仍会记为已回复。同一条消息的审批回复只发一次（重复确认返回 409）；带 `reminder_entry_id` 的发送以草稿记录的规则和消息为准，请求里指定别的消息返回 409。批次结算被额度跳过时，若「只触发一次」的规则已被这批的首条命中停用，会恢复启用。消息回复规则的 `hit_count` 是回复次数，存在 `ext_watch_reply_counts`，和台账在同一事务里加一；送达后、台账更新前中断的发送，启动时按出箱补账（`ext_watch_quota.go`、`ext_watch_stats.go`）。
 
-执行方式「回表情」（`exec_mode: reaction`）只用于飞书个人号：命中后不唤醒 Router、不出草稿，直接复用收件箱的表情动作（`MInboxLarkAction`）给原消息加表情，`reaction_key` 留空时用「唤起与回复」的回应表情。它不是回复：按条执行、不写出箱记录，所以不能配合批和回复额度（保存时拒收，切到回表情会清掉，界面也隐藏这两项）。多条规则给同一条消息加同一个表情只发一次，靠 `ext_watch_hits` 里 `reaction:<表情>` 这一行占坑；larkx 的 `rule_reaction` 开关（默认关）或「允许写入」任一关闭时只记一条跳过（`ext_watch_reaction.go`）。
+执行方式「回表情」（`exec_mode: reaction`）只用于飞书个人号：命中后不唤醒 Router、不出草稿，直接复用收件箱的表情动作（`MInboxLarkAction`）给原消息加表情，`reaction_key` 留空时用「唤起与回复」的回应表情。它不是回复：按条执行、不写出箱记录，所以不能配合批和回复额度（保存时拒收，切到回表情会清掉，界面也隐藏这两项）。多条规则给同一条消息加同一个表情只发一次，靠 `ext_watch_hits` 里 `reaction:<表情>` 这一行占坑；「允许写入」关闭时只记一条跳过（`ext_watch_reaction.go`）。
+
+触发条件「按表情计数」（`filter_mode: reaction_count`）不走新消息入口，由 hub 通过 `channel.settings` 下发 `watch_reactions`（各表情最低总人数阈值）与 `watch_reaction_scope`（所有启用规则的保守会话范围并集）；扩展侧（`larkx`）只在阈值和范围满足时拉取表情明细并经 `channel.reaction` 上报，且带并发上限与短期去重（收到取消表情推送时清除对应推送去重键），不做权威裁决。hub 侧以 `ev.At`（点赞到达时间）做新鲜度检查、以 `message_at`（原消息创建时间）做 `CreatedAt` 闸门（建规则前的老消息不追溯），先跑显式忽略规则再校验总人数（`reaction_min_count`）及限定名单内至少人数（`reaction_reactor_min_count`，留空时沿用 `reaction_min_count`）；若目标回表情与监听表情相同且 `mine=true`（本人已点过）记跳过，真正命中时同样共用 `ext_watch_hits` 的 `(rule_id, msg_key)` 与 `reaction:<表情>` 去重锁，保证每条消息最多跟赞一次。

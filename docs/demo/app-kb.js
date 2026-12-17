@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get kbOn() { return kbOn; },
@@ -17,7 +17,7 @@ collieApp.register(function* (shared) {
   };
 
   const { esc } = shared;
-  const tt = (key, fallback, vars) => globalThis.CollieI18n?.t(key, vars, fallback) ?? fallback;
+  const tt = (key, fallback, vars) => globalThis.DuomuI18n?.t(key, vars, fallback) ?? fallback;
 
   // Archive reads require explicit readiness. Offline and moving keep the tab
   // visible so it can explain why the archives are unavailable.
@@ -31,7 +31,11 @@ collieApp.register(function* (shared) {
 
   const state = {
     entries: [],
+    entriesTotal: 0,
+    entriesHasMore: false,
+    entriesLoadingMore: false,
     entriesLoaded: false,
+    counts: null,
     detail: new Map(),
     selectedId: "",
     // Set by cross-surface jumps (map → library): the id must survive even
@@ -57,11 +61,16 @@ collieApp.register(function* (shared) {
       return (0, shared.api)(path, { body });
     },
     overview() { return this.get("/api/kb/overview"); },
-    entries(kind) {
-      const q = kind && kind !== "all" ? "?kind=" + encodeURIComponent(kind) : "";
-      return this.get("/api/kb/entries" + q);
+    entries(kind, { offset = 0, limit = 40 } = {}) {
+      const params = new URLSearchParams();
+      if (kind && kind !== "all") params.set("kind", kind);
+      if (offset > 0) params.set("offset", String(offset));
+      if (limit && limit !== 40) params.set("limit", String(limit));
+      const qs = params.toString();
+      return this.get("/api/kb/entries" + (qs ? "?" + qs : ""));
     },
     detail(id) { return this.get("/api/kb/entries/" + encodeURIComponent(id)); },
+    timeline(id) { return this.get("/api/kb/entries/" + encodeURIComponent(id) + "/timeline"); },
     material(id) { return this.get("/api/kb/entries/" + encodeURIComponent(id) + "/material"); },
     sources(id) { return this.get("/api/kb/entries/" + encodeURIComponent(id) + "/sources"); },
     recoverSources(id, after = "") { return this.post("/api/kb/entries/" + encodeURIComponent(id) + "/sources/recover", { after }); },
@@ -206,11 +215,58 @@ collieApp.register(function* (shared) {
     return (d.getMonth() + 1) + "-" + String(d.getDate()).padStart(2, "0");
   }
 
+  function toISO(ts) {
+    if (!ts) return "";
+    if (typeof ts === "string") return Date.parse(ts) > 0 ? ts : "";
+    const ms = ts > 1e12 ? ts : ts * 1000;
+    return ms > 0 ? new Date(ms).toISOString() : "";
+  }
+
+  // Reuse inbox's shortTime/fullTime helpers so timestamps match the rest of the app.
+  function formatTime(ts) {
+    const iso = toISO(ts);
+    if (!iso) return "";
+    if (globalThis.duomuExt?.shortTime) return globalThis.duomuExt.shortTime(iso);
+    return kbAgo(typeof ts === "number" ? ts : Date.parse(iso) / 1000);
+  }
+
+  function formatFullTime(ts) {
+    const iso = toISO(ts);
+    if (!iso) return "";
+    return shared.fullTime ? shared.fullTime(iso) : iso;
+  }
+
+  function projectStatusMeta(st) {
+    switch (st) {
+      case "active": return { text: tt("kb.statusActive", "进行中"), pill: "info", badge: "info" };
+      case "paused": return { text: tt("kb.statusPaused", "已暂停"), pill: "attn", badge: "p1" };
+      case "done": return { text: tt("kb.statusDone", "已完成"), pill: "ok", badge: "ok" };
+      default: return null;
+    }
+  }
+
+  function importanceTone(imp) {
+    switch (imp) {
+      case "P0": return { tile: "t-p0", badge: "p0" };
+      case "P1": return { tile: "t-p1", badge: "p1" };
+      case "P2": return { tile: "t-p2", badge: "" };
+      default: return { tile: "", badge: "" };
+    }
+  }
+
+  function firstAvatarChar(title) {
+    const s = String(title || "").trim();
+    for (const ch of Array.from(s)) {
+      if (/[\p{L}\p{N}]/u.test(ch)) return ch.toUpperCase();
+    }
+    return Array.from(s)[0] || "?";
+  }
+
   let markdownRenderer = null;
   function renderMarkdown(text) {
     if (!text) return "";
     try {
-      markdownRenderer ||= window.collieMarkdown?.createRenderer?.({ externalContent: false, detectCodeLang: () => null });
+      markdownRenderer ||= window.duomuMarkdown?.createRenderer?.({ externalContent: false, detectCodeLang: () => null });
       if (markdownRenderer) return markdownRenderer(text);
     } catch (err) { /* fall through to preformatted */ }
     return "<p>" + esc(text).replace(/\n{2,}/g, "</p><p>").replace(/\n/g, "<br>") + "</p>";
@@ -225,7 +281,7 @@ collieApp.register(function* (shared) {
     document.body.append(dlg);
     dlg.showModal();
     dlg.addEventListener("close", () => dlg.remove(), { once: true });
-    globalThis.CollieI18n?.applyDOM(dlg);
+    globalThis.DuomuI18n?.applyDOM(dlg);
     return dlg;
   }
 
@@ -293,7 +349,7 @@ collieApp.register(function* (shared) {
           <button type="button" class="btn small primary" data-kb-reload>${esc(tt("kb.retry", "重试"))}</button></div>`;
         body.querySelector("[data-kb-reload]")?.addEventListener("click", () => void openKB());
       }
-      if (isCurrent()) globalThis.CollieI18n?.applyDOM(body);
+      if (isCurrent()) globalThis.DuomuI18n?.applyDOM(body);
       return;
     }
     if (shared.kbUnavailable()) {
@@ -316,7 +372,7 @@ collieApp.register(function* (shared) {
         <button type="button" class="btn small primary" data-kb-reload>${esc(tt("kb.retry", "重试"))}</button></div>`;
       body.querySelector("[data-kb-reload]")?.addEventListener("click", () => void openKB());
     }
-    if (isCurrent()) globalThis.CollieI18n?.applyDOM(body);
+    if (isCurrent()) globalThis.DuomuI18n?.applyDOM(body);
   }
 
   // ---- experiment row (automation → settings → experiment card) ----
@@ -355,7 +411,7 @@ collieApp.register(function* (shared) {
       <div class="kb-exp-row" id="kb-exp-row" aria-labelledby="kb-exp-title">
         <div class="kb-exp-info">
           <h4 id="kb-exp-title">${shared.ico("library")}${esc(tt("kb.experimentTitle", "知识库"))}</h4>
-          <p>${esc(tt("kb.experimentDesc", "开启后，Collie 按规则从聊天和文档中沉淀档案。"))}</p>
+          <p>${esc(tt("kb.experimentDesc", "开启后，Duomu 按规则从聊天和文档中沉淀档案。"))}</p>
         </div>
         ${shortcuts}
         <div class="kb-exp-acts">
@@ -370,7 +426,10 @@ collieApp.register(function* (shared) {
 
   function paintKBSettings(data) {
     const expMount = shared.$("#kb-exp-mount");
-    if (expMount?.isConnected) expMount.innerHTML = kbSettingsCardHTML(data);
+    if (!expMount?.isConnected) return;
+    const restore = globalThis.duomuViewState?.captureViewState(expMount, { focusAttrs: ["#id"] });
+    expMount.innerHTML = kbSettingsCardHTML(data);
+    restore?.();
   }
 
   function acceptKBSettings(data, seq = ++settingsSeq) {
@@ -481,6 +540,7 @@ collieApp.register(function* (shared) {
 
   const helpers = {
     tt, KIND_META, KIND_ORDER, kindLabel, isRawKind, highlight, groupEntries, kbAgo,
+    formatTime, formatFullTime, projectStatusMeta, importanceTone, firstAvatarChar,
     renderMarkdown, openSheet, closeSheet, api, state, kbStatus, statusMeta, beginRender, invalidateRender, hashWantsMap,
     sourceLabel, isBareProtocolTitle, entryDisplayTitle, searchHitDisplay,
   };

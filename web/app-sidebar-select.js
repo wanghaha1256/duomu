@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get syncSideSelect() { return syncSideSelect; },
@@ -7,7 +7,7 @@ collieApp.register(function* (shared) {
   // Multi-select: pick sessions in the sidebar, then mark them read or unread,
   // pin them or archive them together. Each action runs the same single-row
   // operation the row menu uses, once per picked row.
-  const t = (key, zh, vars) => globalThis.CollieI18n?.t(key, vars, zh) ?? zh;
+  const t = (key, zh, vars) => globalThis.DuomuI18n?.t(key, vars, zh) ?? zh;
   const picked = new Set();
   let selecting = false;
   // One batch at a time: each finished request re-renders the bar, replacing
@@ -65,8 +65,14 @@ collieApp.register(function* (shared) {
     `<button type="button" class="btn small ssb-act" data-sel-act="${act}"${disabled || acting ? " disabled" : ""}>${(0, shared.ico)(ICON[act])}<span>${(0, shared.esc)(label)}</span></button>`;
   function renderBar(rows) {
     if (!bar) return;
+    const hadFocus = !!(document.activeElement && bar.contains?.(document.activeElement));
+    const restore = selecting ? globalThis.duomuViewState?.captureViewState(bar, { focusAttrs: ["data-sel", "data-sel-act"] }) : null;
     bar.hidden = !selecting;
-    if (!selecting) { bar.innerHTML = ""; return; }
+    if (!selecting) {
+      bar.innerHTML = "";
+      if (hadFocus) (0, shared.$)("#side-select-btn")?.focus?.({ preventScroll: true });
+      return;
+    }
     const list = pickedRows(rows), n = list.length;
     const allPinned = n > 0 && list.every((r) => r.pinned);
     const allPicked = rows.size > 0 && n === rows.size;
@@ -81,6 +87,7 @@ collieApp.register(function* (shared) {
         actBtn("pin", allPinned ? t("side.unpin", "取消置顶") : t("side.pin", "置顶"), !n),
         actBtn("archive", t("side.archive", "归档"), !n),
       ].join("")}</div>`;
+    restore?.();
   }
 
   const undoAction = (onClick) => ({ action: { label: t("ctx.undo", "撤销"), onClick } });

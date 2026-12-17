@@ -17,11 +17,12 @@ CHAT_P2P = 1
 CHATTER_USER = 1
 CHATTER_BOT = 2  # Chatter.type: a bot or app, not a person
 TAG_BOT = "bot"  # chat_tags of a direct chat with a bot
-REQUEST_FRESH = 600  # seconds: an older message is history to Collie, never a request
-WORKING_REACTION = "OnIt"  # the reaction a request gets when Collie takes it: 「在做了」
+REQUEST_FRESH = 600  # seconds: an older message is history to Duomu, never a request
+WORKING_REACTION = "OnIt"  # the reaction a request gets when Duomu takes it: 「在做了」
 DOC_CHAT = "doc:"  # a document's comments are a chat of their own
 MEDIA_MOST = 20 << 20
 CHAT_TOPICS = 3  # Chat.ChatMode THREAD_V2: a topic group, whose unread count is new topics
+CHAT_STATE_TTL = 120  # seconds: refresh mute/fold/chat-mode state faster than display names
 READ_BATCH = 100
 CHATTER_BATCH = 50
 AT_ALL = "all"  # the user id of an @所有人
@@ -34,7 +35,7 @@ RECENT_MOST = 2000
 
 
 def is_request(text, word):
-    """text starts with the trigger word, as Collie reads it: then a space, a colon or nothing."""
+    """text starts with the trigger word, as Duomu reads it: then a space, a colon or nothing."""
     s = (text or "").lstrip()
     if not word or s[:len(word)].lower() != word.lower():
         return False
@@ -160,7 +161,7 @@ class FeishuConversations:
         self.native_inbox.invalidate(chat)
 
     def chat_info(self, chat):
-        """The chat as the signed-in person sees it (name, isRemind…), kept an hour like names."""
+        """The chat as the signed-in person sees it (name, isRemind, chatMode…), refreshed every 2 minutes."""
         if self.client is None:
             return {}
         return self.names.get("chatinfo:" + chat, lambda: self.client.get_chat_info(chat)) or {}
@@ -177,6 +178,23 @@ class FeishuConversations:
 
         got = self.names.get("feedcard:" + chat, look)
         return None if not got else got == "folded"
+
+    def refresh_folded(self, chats):
+        """Batch-refresh folded state (parentCardId) for group chats into the feedcard cache."""
+        if self.client is None:
+            return
+        ids = [str(c) for c in chats if str(c).isdigit()]
+        for i in range(0, len(ids), READ_BATCH):
+            batch = ids[i:i + READ_BATCH]
+            try:
+                cards = (self.client.api("feed.PullFeedCardsByIdsRequest", {"cardIds": batch}) or {}).get("cards") or {}
+            except Exception as e:
+                log.warning("refresh folded (%d chats): %s", len(batch), e)
+                return
+            for cid in batch:
+                card = cards.get(cid)
+                val = "" if card is None else ("folded" if int(card.get("parentCardId") or 0) else "open")
+                self.names.put("feedcard:" + cid, val)
 
     def peer(self, chat, known=""):
         """The other person of a direct chat: their id and name, None for your chat with yourself, ("", "") not known."""
@@ -265,7 +283,7 @@ class FeishuConversations:
         except Exception as e:
             log.warning("download %s: %s", msg.get("msg_id"), e)
             return None
-        name = data.get("name") or ("%s.png" % msg.get("msg_id") if msg.get("msg_type") == MSG_IMAGE else "")
+        name = data.get("name") or ""
         return {"name": name, "mime": (mime or "application/octet-stream").split(";")[0],
                 "data": base64.b64encode(buf).decode()}
 
@@ -282,7 +300,7 @@ class FeishuConversations:
         return self.native_inbox.action(params)
 
     def _quick(self, msg, got):
-        """Your own request is marked before Collie hears of it: nothing to ask, the trigger word is enough."""
+        """Your own request is marked before Duomu hears of it: nothing to ask, the trigger word is enough."""
         if not self.trigger or not self.me or str(msg.get("from_id") or "") != self.me:
             return
         # Group requests wait for the hub's routing decision.
@@ -294,7 +312,7 @@ class FeishuConversations:
             echo = bool(msg.get("cid")) and msg["cid"] in self.own_cids
         at = int(msg.get("create_time") or 0)
         at = at / 1000 if at > 10 ** 12 else at
-        # Only what Collie will take: not ignored by 来源策略, not this adapter's own post, not history.
+        # Only what Duomu will take: not ignored by 来源策略, not this adapter's own post, not history.
         if self.ignored or echo or not at or time.time() - at > REQUEST_FRESH:
             return
         text, mention, mentions = self._written_details(self.me, msg.get("content_data") or {})
@@ -378,7 +396,7 @@ class FeishuConversations:
             forward_view.authors(self, forwards, picture_url)
 
     def _written(self, sender, data):
-        """A text or post message's text as Collie gets it, and whether it @-mentions you as a request (the @ then taken out)."""
+        """A text or post message's text as Duomu gets it, and whether it @-mentions you as a request (the @ then taken out)."""
         text, mention, _ = self._written_details(sender, data)
         return text, mention
 

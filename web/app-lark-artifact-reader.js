@@ -1,23 +1,26 @@
 /* Feishu artifact reader DOM controller. The state machine and all pure
- * rendering live in collieLarkCore; this module only mounts the surface and
+ * rendering live in duomuLarkCore; this module only mounts the surface and
  * translates events into store calls. Loaded after app-lark-artifact-core.js. */
 (() => {
   "use strict";
-  const C = globalThis.collieLarkCore;
+  const C = globalThis.duomuLarkCore;
   if (!C) return;
-  const svg = (name) => globalThis.collieIcons?.svg?.(name) || "";
-  const tx = (key, zh, vars) => globalThis.CollieI18n
-    ? globalThis.CollieI18n.t(key, vars, zh)
+  const svg = (name) => globalThis.duomuIcons?.svg?.(name) || "";
+  const tx = (key, zh, vars) => globalThis.DuomuI18n
+    ? globalThis.DuomuI18n.t(key, vars, zh)
     : vars ? zh.replace(/\{(\w+)\}/g, (_, m) => vars[m] ?? "") : zh;
 
   const READ_ENDPOINT = "/api/super/lark-artifact/read";
+  const APPLY_PERM_ENDPOINT = "/api/super/lark-artifact/apply-permission";
   const MOBILE_QUERY = "(max-width: 760px), (max-height: 500px) and (pointer: coarse)";
-  const view = globalThis.collieLarkView?.createLarkView({ tx, svg });
-  const createLauncher = globalThis.collieLarkLauncher?.create;
+  const view = globalThis.duomuLarkView?.createLarkView({ tx, svg });
+  const createLauncher = globalThis.duomuLarkLauncher?.create;
   if (!view || !createLauncher) return;
+  const lookup = C.createLookup?.({ tx, lang: () => globalThis.DuomuI18n?.getLang?.() || "zh",
+    currentBody: () => (root && !root.hidden ? root.querySelector("[data-lk-body]") : null), currentScroller: () => scrollEl });
 
-  function defaultRequest(body, opts = {}) {
-    return fetch(READ_ENDPOINT, {
+  function postJSON(endpoint, body, opts = {}) {
+    return fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
@@ -28,11 +31,14 @@
       let data = {};
       try { data = await res.json(); } catch { data = {}; }
       if (!res.ok) {
-        throw Object.assign(new Error(data.error || res.statusText || "read failed"), { status: res.status });
+        throw Object.assign(new Error(data.error || res.statusText || "read failed"),
+          { status: res.status, code: data.code, data });
       }
       return data;
     });
   }
+  const defaultRequest = (body, opts) => postJSON(READ_ENDPOINT, body, opts);
+  const defaultApplyPerm = (body, opts) => postJSON(APPLY_PERM_ENDPOINT, body, opts);
 
   const store = C.createStore({
     request: (body, opts) => api(body, opts),
@@ -42,18 +48,22 @@
     },
   });
   let api = defaultRequest;
+  let applyPermApi = defaultApplyPerm;
   let messageLocator = null; // (conv, messageId) => {el}|null|Promise
   let narrow = () => {
     try { return globalThis.matchMedia?.(MOBILE_QUERY).matches; } catch { return false; }
   };
   let root, scrollEl, launcher, lastReturnTo = null;
-  let onVisibility = null, renderedVisible = false;
+  let onVisibility = null, onRender = null, renderedVisible = false;
 
   function configure(deps = {}) {
     if (typeof deps.api === "function") api = deps.api;
+    if (typeof deps.applyPerm === "function") applyPermApi = deps.applyPerm;
     if (typeof deps.locateMessage === "function") messageLocator = deps.locateMessage;
     if (typeof deps.narrow === "function") narrow = deps.narrow;
     if (typeof deps.onVisibility === "function") onVisibility = deps.onVisibility;
+    // The host shows the title in its own header and quotes from the body.
+    if (typeof deps.onRender === "function") onRender = deps.onRender;
   }
 
   function ensureDom() {
@@ -61,38 +71,51 @@
     root = document.createElement("section");
     root.className = "lk-reader";
     root.id = "lark-artifact-reader";
-    root.setAttribute("role", "dialog");
-    root.setAttribute("aria-modal", "false");
     root.setAttribute("aria-label", tx("larkReader.title", "飞书阅读器"));
     root.hidden = true;
     root.innerHTML = `
-      <header class="lk-head">
-        <button type="button" class="btn ghost lk-back" data-lk-back>${svg("undo-2")}<span data-lk-back-label>${tx("larkReader.back", "返回")}</span></button>
-        <div class="lk-title"><strong data-lk-title></strong><small data-lk-subtitle></small></div>
-        <button type="button" class="icon-btn lk-close" data-lk-close aria-label="${C.esc(tx("larkReader.close", "关闭"))}">${svg("x")}</button>
-      </header>
       <nav class="lk-tabs" data-lk-tabs role="tablist" aria-label="${C.esc(tx("larkReader.tabs", "阅读标签"))}" hidden></nav>
       <div class="lk-scroll" data-lk-scroll tabindex="-1">
         <div class="lk-inner" data-lk-body></div>
       </div>
       <footer class="lk-actions">
         <button type="button" class="btn primary" data-lk-app>${svg("smartphone")}<span>${tx("larkReader.openApp", "在飞书 APP 中打开")}</span></button>
-        <button type="button" class="btn" data-lk-web>${svg("external-link")}<span>${tx("larkReader.openBrowser", "在浏览器中打开")}</span></button>
       </footer>`;
     document.body.appendChild(root);
     scrollEl = root.querySelector("[data-lk-scroll]");
     launcher = createLauncher({ tx, narrow: () => narrow() });
 
     root.addEventListener("click", onClick);
+    root.addEventListener("input", onPermInput);
+    root.addEventListener("change", onPermInput);
     root.addEventListener("scroll", onScroll, true);
+    // Capture: image errors do not bubble.
+    root.addEventListener("error", onMediaError, true);
     scrollEl.addEventListener("scroll", () => store.rememberView({ scrollY: scrollEl.scrollTop }), { passive: true });
-    document.addEventListener("keydown", onKeydown);
+    // Capture: a sheet opened from a document steps back before the hosting
+    // reader's own Escape closes the whole panel.
+    document.addEventListener("keydown", onKeydown, true);
     store.subscribe(render);
+  }
+
+  // An image or whiteboard Feishu would not hand over (expired grant, offline
+  // computer, failed download) falls back to Feishu's grey block.
+  function onMediaError(event) {
+    const img = event.target;
+    if (!img?.matches?.("img[data-lk-media]")) return;
+    const fig = img.closest("figure");
+    const fallback = fig?.querySelector("template[data-lk-fallback]");
+    if (fallback) fig.replaceWith(fallback.content.cloneNode(true));
   }
 
   function onScroll(event) {
     const grid = event.target.closest?.(".lk-grid-scroll");
     if (grid) store.rememberView({ scrollX: grid.scrollLeft, gridY: grid.scrollTop });
+  }
+
+  function errorLaunchTarget(err) {
+    const shareMeta = C.requestShareMeta?.(err?.request);
+    return shareMeta ? { shareMeta } : null;
   }
 
   function render(state) {
@@ -104,30 +127,39 @@
     }
     if (!state.visible) return;
     const tabsNav = root.querySelector("[data-lk-tabs]");
+    const restoreTabs = globalThis.duomuViewState?.captureViewState(tabsNav, { focusAttrs: ["data-lk-tab"] });
+    const focusedSheet = globalThis.duomuSheetGrid.hasSheetTabFocus(root);
     tabsNav.hidden = state.keys.length === 0;
     tabsNav.innerHTML = view.tabsHTML(state);
-    const backLabel = root.querySelector("[data-lk-back-label]");
+    restoreTabs?.();
     const current = store.current();
-    const isChild = !!current?.parentKey;
-    backLabel.textContent = isChild ? tx("larkReader.backToDoc", "返回文档") : tx("larkReader.back", "返回");
-
     const body = root.querySelector("[data-lk-body]");
-    const titleEl = root.querySelector("[data-lk-title]");
-    const subEl = root.querySelector("[data-lk-subtitle]");
+    const actionsBar = root.querySelector(".lk-actions");
 
     if (!current) {
-      titleEl.textContent = tx("larkReader.title", "飞书阅读器");
-      subEl.textContent = "";
+      const errTarget = errorLaunchTarget(state.error);
+      if (actionsBar) {
+        actionsBar.hidden = !!(state.error && !errTarget);
+        const isPerm403 = state.error?.status === 403 &&
+          (state.error?.code === "permission_denied" || !!state.error?.permissionApply?.supported);
+        const appBtn = actionsBar.querySelector?.("[data-lk-app]");
+        appBtn?.classList?.toggle("primary", !isPerm403);
+      }
       body.innerHTML = state.error ? view.errorHTML(state)
         : `<div class="lk-loading" role="status">${svg("loader-circle")}<span>${C.esc(tx("larkReader.loading", "正在读取飞书内容…"))}</span></div>`;
+      const errTitle = state.error?.request?.title || tx("larkReader.title", "飞书阅读器");
+      onRender?.({ title: errTitle, subtitle: "", tab: null, body, shareMeta: errTarget?.shareMeta || null });
       return;
     }
+    if (actionsBar) {
+      actionsBar.hidden = false;
+      actionsBar.querySelector?.("[data-lk-app]")?.classList?.toggle("primary", true);
+    }
 
-    titleEl.textContent = view.tabTitle(current);
-    subEl.textContent = view.kindLabel(current) + (current.response?.location?.sheet_title ? ` · ${current.response.location.sheet_title}` : "");
     const isSheet = current.format === "csv" || current.kind === "sheet";
     const loadError = state.error && state.error.key !== current.key ? view.errorHTML(state, true) : "";
     body.innerHTML = loadError + (isSheet ? view.sheetHTML(current) : view.docHTML(current)) + view.sourceBox(current);
+    if (!isSheet) lookup?.fill();
 
     // Restore per-tab scroll / cell after the new tree is attached.
     scrollEl.scrollTop = current.scrollY || 0;
@@ -136,6 +168,7 @@
       grid.scrollLeft = current.scrollX || 0;
       grid.scrollTop = current.gridY || 0;
     }
+    if (focusedSheet) globalThis.duomuSheetGrid.restoreSheetTabFocus(body, true);
     if (isSheet && current.cell) {
       const btn = body.querySelector(`[data-lk-cell="${C.esc(current.cell)}"]`);
       if (btn) btn.setAttribute("aria-pressed", "true");
@@ -143,6 +176,8 @@
       if (cur) cur.textContent = current.cell;
     }
     revealBlock(current, body);
+    onRender?.({ title: view.tabTitle(current), tab: current, body, subtitle: view.kindLabel(current) +
+      (current.response?.location?.sheet_title ? ` · ${current.response.location.sheet_title}` : "") });
   }
 
   function revealBlock(tab, body) {
@@ -154,7 +189,9 @@
     tab.pendingBlock = null;
     const target = body.querySelector(`[data-lk-block="${cssEscape(block)}"]`) ||
       body.querySelector(`[data-lk-embed="${cssEscape(block)}"]`);
-    if (!target) return;
+    if (target) scrollToTarget(target);
+  }
+  function scrollToTarget(target) {
     requestAnimationFrame(() => {
       const container = scrollEl;
       const top = target.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop - 12;
@@ -173,14 +210,24 @@
     return child ? C.childTabKey(child) : "";
   }
 
+  function onPermInput(event) {
+    const target = event.target;
+    if (!target || !root?.contains?.(target)) return;
+    if (target.hasAttribute?.("data-lk-perm-select")) {
+      store.setPermDraft({ perm: target.value });
+    } else if (target.hasAttribute?.("data-lk-perm-remark")) {
+      store.setPermDraft({ remark: target.value });
+    }
+  }
+
   function onClick(event) {
-    const hit = event.target.closest("[data-lk-close],[data-lk-back],[data-lk-tab],[data-lk-tab-x],[data-lk-cell],[data-lk-embed-open],[data-lk-source-jump],[data-lk-app],[data-lk-web],[data-lk-retry]");
+    const hit = event.target.closest("[data-lk-tab],[data-lk-tab-x],[data-lk-cell],[data-lk-embed-open],[data-lk-source-jump],[data-lk-app],[data-lk-retry],[data-lk-toc],[data-lk-sheet],[data-lk-perm-submit],[data-lk-perm-reapply]");
     if (!hit || !root.contains(hit)) return;
-    if (hit.hasAttribute("data-lk-close")) return closeReader();
-    if (hit.hasAttribute("data-lk-back")) {
-      const cur = store.current();
-      if (cur?.parentKey && store.backToParent(cur.key)) return;
-      return closeReader();
+    if (hit.hasAttribute("data-lk-sheet")) { store.openSheet(hit.getAttribute("data-lk-sheet")); return; }
+    if (hit.hasAttribute("data-lk-toc")) {
+      const target = root.querySelector(`[data-lk-body] .lk-doc [data-lk-block="${cssEscape(hit.getAttribute("data-lk-toc"))}"]`);
+      if (target) scrollToTarget(target);
+      return;
     }
     if (hit.hasAttribute("data-lk-tab-x")) {
       const key = hit.getAttribute("data-lk-tab-x");
@@ -209,8 +256,12 @@
     }
     if (hit.hasAttribute("data-lk-source-jump")) return goToSource();
     if (hit.hasAttribute("data-lk-retry")) return retry();
-    if (hit.hasAttribute("data-lk-app")) return launcher.app(store.current());
-    if (hit.hasAttribute("data-lk-web")) return launcher.browser(store.current());
+    if (hit.hasAttribute("data-lk-perm-submit")) return applyPermission();
+    if (hit.hasAttribute("data-lk-perm-reapply")) {
+      store.setPermState({ reapplying: true, error: "" });
+      return;
+    }
+    if (hit.hasAttribute("data-lk-app")) return launcher.app(store.current() || errorLaunchTarget(store.snapshot().error));
   }
 
   function moveTabFocus(event) {
@@ -230,15 +281,29 @@
   }
 
   function onKeydown(event) {
-    if (!root || root.hidden) return;
+    if (!root || root.hidden || !root.isConnected) return;
     if (moveTabFocus(event)) return;
-    if (event.key !== "Escape") return;
+    const remarkInput = event.key === "Enter" && !event.isComposing && event.target.closest?.("[data-lk-perm-remark]");
+    if (remarkInput && root.contains(remarkInput)) {
+      event.preventDefault();
+      applyPermission();
+      return;
+    }
+    const cell = (event.key === "Enter" || event.key === " ") && event.target.closest?.("[data-lk-cell]");
+    if (cell && root.contains(cell)) {
+      event.preventDefault();
+      cell.click();
+      return;
+    }
+    if (event.key !== "Escape" || event.defaultPrevented) return;
     if (launcher?.isOpen()) return;
     if (document.querySelector("dialog[open]")) return; // let other layers handle
-    event.stopPropagation();
     const cur = store.current();
-    if (cur?.parentKey && store.backToParent(cur.key)) return;
-    closeReader();
+    if (cur?.parentKey && store.backToParent(cur.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    // Otherwise the file reader closes itself.
   }
 
   async function goToSource() {
@@ -289,6 +354,39 @@
     return store.open(request);
   }
 
+  async function applyPermission() {
+    const snap = store.snapshot();
+    const err = snap.error;
+    if (!err || err.status !== 403 || !err.request?.body || err.permForm?.submitting) return null;
+    const perm = err.permForm?.perm === "edit" ? "edit" : "view";
+    const remark = String(err.permForm?.remark || "").trim();
+    const gen = snap.generation;
+    const key = err.key;
+    store.setPermState({ submitting: true, error: "", perm, remark });
+    const reqBody = { ...err.request.body, perm };
+    delete reqBody.sheet;
+    if (remark) reqBody.remark = remark;
+    let res;
+    try {
+      res = await applyPermApi(reqBody, {});
+    } catch (applyErr) {
+      const cur = store.snapshot();
+      if (cur.generation !== gen || cur.error?.key !== key) return null;
+      store.setPermState({
+        submitting: false,
+        error: applyErr?.message || tx("larkReader.permApplyFailed", "权限申请发送失败，请稍后重试"),
+      });
+      return null;
+    }
+    const cur = store.snapshot();
+    if (cur.generation !== gen || cur.error?.key !== key) return null;
+    const applied = res?.applied && typeof res.applied === "object"
+      ? res.applied
+      : { perm, remark, applied_at: Math.floor(Date.now() / 1000) };
+    store.setPermState({ applied });
+    return applied;
+  }
+
   function captureReturnTo(opener) {
     lastReturnTo = opener ? {
       el: opener,
@@ -322,7 +420,7 @@
   const openMessage = opener(store.openMessage);
   const openLink = opener(store.openLink);
   function openChild(key) { ensureDom(); return store.openChild(key); }
-  function close() { return closeReader(); }
+  function close(restoreFocus = true) { return closeReader(restoreFocus); }
   function disable() { setEnabled(false); }
   // false until the extension list has been seen once; an empty task
   // artifact list only hides the reader, it does not report the state.
@@ -457,7 +555,7 @@
     return null;
   }
 
-  globalThis.collieLarkReader = {
+  globalThis.duomuLarkReader = {
     configure, openTask, openMessage, openLink, openChild, close, disable,
     extensionKnown: () => extensionKnown,
     // Whether Feishu links should open here now (larkx confirmed on).

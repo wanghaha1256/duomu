@@ -1,4 +1,4 @@
-"""larkx: your own Feishu account in Collie's 收件箱 (extensions/larkx/README.md).
+"""larkx: your own Feishu account in Duomu's 收件箱 (extensions/larkx/README.md).
 
 The protocol side needs only the standard library, so the host hears back at
 once; LarkAgentX and its packages load in the background on first start.
@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ sys.path.insert(0, HERE)
 
 import deps  # noqa: E402
 import peer  # noqa: E402
+import recall_cache  # noqa: E402
 from pending_messages import RETRYABLE_RECEIVE, PendingMessages  # noqa: E402
 
 ID = "larkx"
@@ -36,8 +38,8 @@ log = logging.getLogger("larkx")
 class Extension(PendingMessages):
     contribution = ID
 
-    def __init__(self):
-        self.peer = peer.Peer(self.handle)
+    def __init__(self, wr=None):
+        self.peer = peer.Peer(self.handle, wr=wr)
         self.mu = threading.Lock()
         self.write_mu = threading.Lock()
         self.version = ""
@@ -61,6 +63,8 @@ class Extension(PendingMessages):
         self.pending_wake = threading.Event()
         self.trigger, self.other_trigger = "", ""
         self.working_reaction = ""
+        self.watch_reactions = {}
+        self.watch_reaction_scope = None
         self.other_trigger_enabled = False
         self.defer_group = False
         self.ignored = False
@@ -119,8 +123,12 @@ class Extension(PendingMessages):
             except Exception as e:
                 raise peer.Error("internal", str(e))
         if method == "connector.inbox.media":
-            return self._backend().history.media(params.get("chat_id") or "", params.get("message_id") or "",
-                                                 params.get("key") or "")
+            chat_id = params.get("chat_id") or ""
+            mid = params.get("message_id") or ""
+            key = params.get("key") or ""
+            if params.get("prefer_path") and self.data:
+                return self._backend().history.media_to_file(chat_id, mid, key, self.data)
+            return self._backend().history.media(chat_id, mid, key)
         if method == "connector.inbox.action":
             try:
                 return self._backend().inbox_action(params)
@@ -139,11 +147,20 @@ class Extension(PendingMessages):
             self.working_reaction = params.get("working_reaction") or ""
             self.other_trigger = params.get("other_trigger") or ""
             self.other_trigger_enabled, self.defer_group = bool(params.get("other_trigger_enabled")), bool(params.get("defer_group"))
+            raw_watch = params.get("watch_reactions")
+            self.watch_reactions = (
+                {str(k): int(v) for k, v in raw_watch.items() if k and isinstance(v, (int, float)) and int(v) >= 1}
+                if isinstance(raw_watch, dict) else {}
+            )
+            raw_scope = params.get("watch_reaction_scope")
+            self.watch_reaction_scope = dict(raw_scope) if isinstance(raw_scope, dict) else None
             if self.backend is not None:
                 self.backend.trigger, self.backend.ignored = self.trigger, self.ignored
                 self.backend.working_reaction = self.working_reaction
                 self.backend.other_trigger = self.other_trigger
                 self.backend.other_trigger_enabled, self.backend.defer_group = self.other_trigger_enabled, self.defer_group
+                self.backend.watch_reactions = dict(self.watch_reactions)
+                self.backend.watch_reaction_scope = dict(self.watch_reaction_scope) if self.watch_reaction_scope else None
             return {}
         raise peer.Error("unknown_method", method)
 
@@ -152,12 +169,13 @@ class Extension(PendingMessages):
             raise peer.Error("wrong_protocol", "this extension speaks protocol %d" % PROTOCOL)
         ext = p.get("extension") or {}
         self.version = ext.get("version", "")
-        self.data = ext.get("data_dir") or os.environ.get("COLLIE_EXTENSION_DATA", ".")
+        self.data = ext.get("data_dir") or os.environ.get("DUOMU_EXTENSION_DATA") or os.environ.get("COLLIE_EXTENSION_DATA", ".")
         cfg = p.get("config") or {}
         self.region = cfg.get("region") or "feishu"
         self.doc_config = {"doc_read_back": cfg.get("doc_read_back")}
         self.self_mention = cfg.get("self_mention", True) is not False
         self.group_topics = cfg.get("group_topics", True) is not False
+        self.show_recalled = cfg.get("show_recalled") is True
         self.sent = self._read_sent()
         self.pending = self._read_pending()
         threading.Thread(target=self._flush_loop, daemon=True).start()
@@ -379,6 +397,15 @@ class Extension(PendingMessages):
             backend.other_trigger = self.other_trigger
             backend.other_trigger_enabled, backend.defer_group = self.other_trigger_enabled, self.defer_group
             backend.self_mention, backend.group_topics = self.self_mention, self.group_topics
+            backend.watch_reactions = dict(self.watch_reactions)
+            backend.watch_reaction_scope = dict(self.watch_reaction_scope) if self.watch_reaction_scope else None
+            # Kept whether or not the switch is on, so turning it back on also
+            # shows what was recalled meanwhile; the switch only gates display.
+            backend.show_recalled = self.show_recalled
+            try:
+                backend.recall_cache = recall_cache.RecallCache(self.data)
+            except (OSError, sqlite3.Error) as e:
+                log.warning("recall cache: %s", e)
             with self.mu:
                 self.backend = backend
             self.loaded.set()
@@ -419,8 +446,8 @@ class Extension(PendingMessages):
             self.wake_outbox()
 
     def _load(self):
-        fake = os.environ.get("COLLIE_LARKX_FAKE") == "1"
-        path = os.environ.get("COLLIE_LARKX_DEPS") or deps.ensure(os.path.join(PKG, "requirements.txt"), self.data)
+        fake = (os.environ.get("DUOMU_LARKX_FAKE") or os.environ.get("COLLIE_LARKX_FAKE")) == "1"
+        path = os.environ.get("DUOMU_LARKX_DEPS") or os.environ.get("COLLIE_LARKX_DEPS") or deps.ensure(os.path.join(PKG, "requirements.txt"), self.data)
         sys.path.insert(1, path)
         import lark
         from doc_inbox import DocumentInbox
@@ -483,6 +510,7 @@ class Extension(PendingMessages):
                 if state == "up" and hasattr(backend, "doc_feed"):
                     threading.Thread(target=self.documents.reconcile, args=(backend, stop), daemon=True).start()
 
+            backend.on_reaction = lambda ev: self._reaction_received(ev, stop)
             backend.listen(lambda m: self._received(m, stop), linked, stop)
         except Exception as e:
             log.error("listening stopped: %s", e)
@@ -511,6 +539,16 @@ class Extension(PendingMessages):
             log.warning("handing over message %s: %s", m.get("id"), e.message)
             return False
 
+    def _reaction_received(self, ev, stop=None):
+        if stop is not None and stop.is_set():
+            return False
+        try:
+            self.peer.call("channel.reaction", {"contribution": ID, "event": ev})
+            return True
+        except peer.Error as e:
+            log.warning("handing over reaction %s/%s: %s", ev.get("message_id"), ev.get("key"), e.message)
+            return False
+
     def changed(self):
         self.peer.notify("connector.changed", {"contribution": ID, "scope": "status"})
 
@@ -518,9 +556,20 @@ class Extension(PendingMessages):
         self.peer.notify("connector.changed", {"contribution": ID, "scope": "outbox"})
 
 
+def _isolate_protocol_stdout():
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return os.fdopen(proto_fd, "wb")
+
+
 def main():
+    proto_out = _isolate_protocol_stdout()
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(message)s")
-    Extension().peer.serve()
+    try:
+        Extension(wr=proto_out).peer.serve()
+    finally:
+        proto_out.close()
 
 
 if __name__ == "__main__":

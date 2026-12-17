@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get withOfflineCache() { return withOfflineCache; },
@@ -14,7 +14,7 @@ collieApp.register(function* (shared) {
   // the sidebar shows the last rows it saw from that computer, read-only, until
   // it answers again. The last rows are kept in this browser, so a reload while
   // the computer is down still shows them.
-  const t = (key, zh, vars) => globalThis.CollieI18n?.t(key, vars, zh) ?? zh;
+  const t = (key, zh, vars) => globalThis.DuomuI18n?.t(key, vars, zh) ?? zh;
   const STORE_KEY = "sideOfflineCache";
   const MAX_ROWS = 200;
   const MAX_AGE_MS = 30 * 24 * 3600 * 1000;
@@ -26,7 +26,7 @@ collieApp.register(function* (shared) {
   // which status section it falls in and what it says. Glyphs are rebuilt from
   // the kind; nothing navigable is kept.
   const ROW_FIELDS = ["id", "src", "machine", "kind", "surface", "bucket", "rank", "human", "term", "name",
-    "cwd", "projectDir", "projectPath", "pinned", "status", "rawStatus", "live", "ended", "quietAsk", "session", "key",
+    "cwd", "workDir", "projectDir", "projectPath", "pinned", "fresh", "status", "rawStatus", "live", "ended", "quietAsk", "session", "key",
     "humanAt", "startedAt", "doneSince", "endedAt", "ws", "wsNum"];
   const LOOK_FIELDS = ["name", "sub", "subTime", "dot", "owned", "ended", "scheduled", "git"];
   const pick = (from, fields) => Object.fromEntries(fields.filter((k) => from[k] !== undefined).map((k) => [k, from[k]]));

@@ -2,7 +2,7 @@
    then confirm what it receives — the editable first goal, the recent turns to
    keep and the note. It lives inside the shared #router-picker sheet; the
    submit state machine stays in app-handover-switch.js. */
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get handoverPreviewHTML() { return handoverPreviewHTML; },
@@ -156,7 +156,7 @@ collieApp.register(function* (shared) {
       const run = loading = shared.api("/api/handover/preview", { body: shared.buildHandoverBody(source, {}, "", false) });
       try {
         const res = await run;
-        if (run !== loading || auth !== shared.signOutVersion || !form.isConnected) return;
+        if (run !== loading || auth !== shared.signOutVersion || form._handoverPreview !== ctl) return;
         loading = null;
         loaded = { brief: res.brief || {}, revision: res.revision, max: res.max_chars };
         render();

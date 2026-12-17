@@ -18,8 +18,8 @@ function loadModule(shared = {}) {
     },
     matchMedia: () => ({ matches: false }),
     globalThis: undefined,
-    collieApp: { register(gen) { registrations.push(gen); } },
-    CollieI18n: { t: (key, fallback) => fallback },
+    duomuApp: { register(gen) { registrations.push(gen); } },
+    DuomuI18n: { t: (key, params) => (typeof params === "string" ? params : undefined) },
   });
   context.globalThis = context;
   vm.runInContext(readWeb("app-share-nonmain.js"), context, { filename: "app-share-nonmain.js" });
@@ -78,16 +78,16 @@ test("assistant name follows the session's agent kind", () => {
   const agy = loadModule({ current: "w1", find: () => ({ kind: "agy" }) });
   assert.equal(agy.nonMainShare.contextFor(agy.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Antigravity");
   const claude = loadModule({ current: "w1", find: () => ({ kind: "claude" }) });
-  assert.equal(claude.nonMainShare.contextFor(claude.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Collie");
+  assert.equal(claude.nonMainShare.contextFor(claude.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Duomu");
   const none = loadModule({});
-  assert.equal(none.nonMainShare.contextFor(none.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Collie");
+  assert.equal(none.nonMainShare.contextFor(none.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Duomu");
 });
 
 test("external assistant name comes from the external session kind", () => {
   const msgs = [assistantMsg("a")];
   const threadEl = { id: "x-thread", _renderedMsgs: msgs };
   const mod = loadModule({ extCur: "cd-2", ext: [{ id: "cd-2", kind: "claude" }] });
-  assert.equal(mod.nonMainShare.contextFor(mod.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Collie");
+  assert.equal(mod.nonMainShare.contextFor(mod.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Duomu");
   const mod2 = loadModule({ extCur: "x3", ext: [{ id: "x3", kind: "codex" }] });
   assert.equal(mod2.nonMainShare.contextFor(mod2.nonMainShare.virtualId(msgs[0]), { closest: () => threadEl }).assistantName, "Codex");
 });
@@ -108,7 +108,7 @@ test("contextFor builds the share-card context from the rendered thread (pane)",
   assert.equal(ctx.target.role, "collie");
   assert.equal(ctx.entries.length, 3);
   assert.equal(ctx.topic, "暗色模式改造");
-  assert.equal(ctx.assistantName, "Collie");
+  assert.equal(ctx.assistantName, "Duomu");
   assert.equal(ctx.userLabel, "我");
   assert.equal(ctx.thread, null);
 });
@@ -158,14 +158,61 @@ test("shareActHTML reuses the main chat button glyph, class and i18n label", () 
   assert.match(html, /<polyline points="16 6 12 2 8 6"\/>/);
 });
 
-test("thread renderer and page wiring opt non-main threads into the shared share pipeline", () => {
+test("messageFor resolves the message, 1-based index and session metadata for pane, external and history threads", () => {
+  const msgs = [
+    userMsg("question"),
+    { kind: "tool", name: "Read", input: "f", output: "ok", tool_done: true },
+    { kind: "assistant", text: "answer", at: 1765809480000 },
+  ];
+  const paneThread = { id: "thread", _renderedMsgs: msgs };
+  const paneMod = loadModule({
+    current: "w6:p1@macbook",
+    find: () => ({ pane_id: "w6:p1@macbook", name: "release-notes", machine: "macbook", kind: "claude" }),
+    title: () => "release-notes",
+  });
+  const id = paneMod.nonMainShare.virtualId(msgs[2]);
+  const found = paneMod.nonMainShare.messageFor(id, { closest: () => paneThread });
+  assert.equal(found.msg, msgs[2]);
+  assert.equal(found.index, 2);
+  assert.deepEqual({ ...found.session }, { kind: "pane", id: "w6:p1@macbook", name: "release-notes", machine: "macbook" });
+  assert.equal(paneMod.nonMainShare.virtualEntries(msgs)[1].at, new Date(1765809480000).toISOString());
+
+  const histThread = { id: "x-thread", _renderedMsgs: msgs };
+  const histMod = loadModule({
+    extCur: "h:h1",
+    historyEntry: () => ({ id: "h1", title: "升级 Go 到 1.25", machine: "devbox" }),
+    histName: (h) => h.title,
+  });
+  const hFound = histMod.nonMainShare.messageFor(histMod.nonMainShare.virtualId(msgs[0]), { closest: () => histThread });
+  assert.equal(hFound.index, 1);
+  assert.deepEqual({ ...hFound.session }, { kind: "history", id: "h1", name: "升级 Go 到 1.25", machine: "devbox" });
+
+  assert.deepEqual({ ...histMod.nonMainShare.sessionSourceLabels("release-notes") }, {
+    label: "来自 release-notes 会话",
+    who: "release-notes 会话",
+  });
+  assert.deepEqual({ ...histMod.nonMainShare.sessionSourceLabels("已结束的会话") }, {
+    label: "来自 已结束的会话",
+    who: "已结束的会话",
+  });
+  assert.deepEqual({ ...histMod.nonMainShare.sessionSourceLabels("Ended session") }, {
+    label: "来自 Ended session",
+    who: "Ended session",
+  });
+  assert.deepEqual({ ...histMod.nonMainShare.sessionSourceLabels("") }, {
+    label: "来自其他会话",
+    who: "其他会话",
+  });
+});
+
+test("thread renderer and page wiring opt non-main threads into the unified side-session action row", () => {
   const renderSource = readFileSync(new URL("web/app-pane-thread-render.js", ROOT), "utf8");
-  assert.match(renderSource, /shareBlocks: true/);
-  assert.match(renderSource, /nonMainShare\.shareActHTML/);
+  assert.match(renderSource, /shareBlocks: !!virtualId/);
   assert.match(renderSource, /nonMainShare\.virtualId/);
-  assert.match(renderSource, /shareAction = share && !useExternalRow/);
+  assert.match(renderSource, /shared\.extMessageRow/);
   const pageSource = readFileSync(new URL("web/index.html", ROOT), "utf8");
   assert.match(pageSource, /<script src="\/app-share-nonmain\.js"><\/script>/);
   const actionsSource = readFileSync(new URL("web/app-file-feedback-message-actions.js", ROOT), "utf8");
   assert.match(actionsSource, /nonMainShare\?\.isVirtualId/);
+  assert.match(actionsSource, /sideMsgActs/);
 });

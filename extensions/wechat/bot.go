@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TaoSama/collie/internal/extproto"
+	"github.com/TaoSama/duomu/internal/extproto"
 )
 
 // start serves c: a gateway over the data directory's state. A new login
@@ -220,7 +220,7 @@ func Main(args []string) int {
 	fs := flag.NewFlagSet("ext-wechat", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: collie ext-wechat\n\nRuns Collie's WeChat extension: extproto on stdin and stdout, logs on stderr.")
+		fmt.Fprintln(os.Stderr, "usage: duomu ext-wechat\n\nRuns Duomu's WeChat extension: extproto on stdin and stdout, logs on stderr.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {

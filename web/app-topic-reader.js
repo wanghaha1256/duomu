@@ -1,6 +1,6 @@
 // Topic composer destination preview (Plan A box-top strip + quote pill) and
 // the beside topic/goal reader (borrows the run pane from app-reply-thread.js).
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get topicReaderEntries() { return reading?.kind === "topic" ? readerEntries : []; },
@@ -15,9 +15,8 @@ collieApp.register(function* (shared) {
     get chatTopicRevisionChanged() { return reloadTopicForRevision; },
   };
 
-  const T = window.collieTopics;
+  const T = window.duomuTopics;
   const { esc } = shared;
-  const READER_W = 420;
   const PANE_CLOSE_MS = 360;
   const $ = (s, el) => (0, shared.$)(s, el);
   const rt = () => shared.topicRuntime;
@@ -102,7 +101,7 @@ collieApp.register(function* (shared) {
         ? (quoteOverrides
           ? r.tx("topic.placeholderQuote", "随引用发到「{name}」…", { name: destT.name })
           : r.tx("topic.placeholderSend", "发到「{name}」…", { name: destT.name }))
-        : r.tx("collie.composerPlaceholder", "告诉 Collie 你要做什么…");
+        : r.tx("collie.composerPlaceholder", "告诉 Duomu 你要做什么…");
     }
   }
   // Single source of truth for the topic reader input placeholder: a manually
@@ -140,16 +139,14 @@ collieApp.register(function* (shared) {
     r.closePending();
     r.closeBar(false);
     if (!fromHistory) {
-      const st = history.state || {}, fileGone = yieldFile ? { file: undefined } : {};
-      if ((shared.runOpen && st.run) || (reading && st.reader)) {
-        history.replaceState({ ...st, ...fileGone, run: undefined, runStart: undefined, reader: req, readerStart: st.readerStart ?? st.runStart ?? shared.navCur }, "");
-      } else if (panelStep) {
-        history.replaceState({ ...st, ...fileGone, reader: req, readerStart: shared.navCur }, "");
-      } else (0, shared.layerStep)({ reader: req, readerStart: shared.navCur + 1 });
+      lender.stepReader(req, yieldFile, panelStep);
       readerShut = -1;
     }
     readerIdx = history.state?.readerStart ?? shared.navCur;
-    if (!sameReader(req, reading) && typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
+    if (!shared.runOpen && !sameReader(req, reading)) {
+      if (typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
+      if (typeof shared.clearExpandedMsgActs === "function") (0, shared.clearExpandedMsgActs)("run-thread");
+    }
     if (reading?.kind === "topic") $("#run-composer")?._saveDraft?.();
     lender.yieldRun(); clearTimeout(readerTimer); reading = req;
     const isTopic = req.kind === "topic";
@@ -166,7 +163,7 @@ collieApp.register(function* (shared) {
         runInput.placeholder = topicReaderPlaceholder(r, req.name);
       }
     }
-    (0, shared.setBesideW)("run", shared.store.get("runW", 0) || READER_W);
+    lender.setWidth();
     pane.hidden = false; pane.classList.toggle("is-topic", isTopic);
     $("#app").classList.add("has-run"); runBody.scrollTop = 0;
     const closeBtn = [...(pane.querySelectorAll?.("[data-run-close]") || [])].find((b) => b.offsetParent !== null) || pane.querySelector?.("[data-run-close]");
@@ -183,7 +180,7 @@ collieApp.register(function* (shared) {
   }
   function syncReader(st) {
     const req = st?.reader;
-    if (!req) { closeReader(); return false; }
+    if (!req || (req.kind !== "topic" && req.kind !== "file")) return false;
     if ((st.readerStart ?? shared.navCur) === readerShut) {
       history.replaceState({ ...st, reader: undefined, readerStart: undefined, closedPane: true }, "");
       closeReader();
@@ -195,6 +192,7 @@ collieApp.register(function* (shared) {
   }
   function closeReader(handover = false) {
     if (!reading) return;
+    if (typeof shared.clearExpandedMsgActs === "function") (0, shared.clearExpandedMsgActs)("run-thread");
     if (typeof shared.optCompose !== "undefined") shared.optCompose?.onCloseRun?.();
     if (reading.kind === "topic") $("#run-composer")?._saveDraft?.();
     reading = null; readerEntries = []; readerBase = []; readerLoaded = ""; readerSig = "";
@@ -203,13 +201,13 @@ collieApp.register(function* (shared) {
     if (runComposer) runComposer.hidden = false;
     const runInput = $("#run-input"), r = rt();
     if (runInput && r) runInput.placeholder = r.tx("collie.replyPlaceholder", "回复…");
+    const back = readerBackFocus; readerBackFocus = null;
     if (handover) return;
     $("#app").classList.remove("has-run");
-    const back = readerBackFocus; readerBackFocus = null;
     if (back?.isConnected && back.offsetParent !== null) back.focus?.({ preventScroll: true });
     else if (back && r?.bar && !r.bar.hidden) r.bar.querySelector?.("[data-ptx-bar-toggle]")?.focus?.({ preventScroll: true });
     clearTimeout(readerTimer);
-    readerTimer = setTimeout(() => { if (reading || shared.runOpen) return; pane.hidden = true; runBox.innerHTML = ""; }, PANE_CLOSE_MS);
+    readerTimer = setTimeout(() => { if (lender.isBorrowed() || shared.runOpen) return; pane.hidden = true; runBox.innerHTML = ""; }, PANE_CLOSE_MS);
   }
   function renderTopicReader({ scrollBottom = false } = {}) {
     const r = rt();
@@ -252,7 +250,7 @@ collieApp.register(function* (shared) {
     const html = T.topicMetaHTML(t, merged.length, r.okr, esc) + T.topicEntriesHTML(merged, {
       esc, hhmm: shared.hhmm, quoteLine: shared.quoteLine, talkHTML: shared.talkHTML,
       pinIds: drawn.pinIds, replyOpts: drawn.replyOpts, workerLinks: drawn.workerLinks,
-      receiptHTML: typeof globalThis.collieDeliveryReceipts !== "undefined" && typeof shared.receiptHTML === "function" ? shared.receiptHTML : null,
+      receiptHTML: typeof globalThis.duomuDeliveryReceipts !== "undefined" && typeof shared.receiptHTML === "function" ? shared.receiptHTML : null,
       allEntries: drawn.allEntries, showDates: t.scheduled,
     }) + older;
     if (html === readerSig && !scrollBottom) return;
@@ -260,7 +258,10 @@ collieApp.register(function* (shared) {
     if (html !== readerSig) {
       readerSig = html;
       if (typeof shared.replaceThreadPreservingOptWrite === "function") shared.replaceThreadPreservingOptWrite(runBox, html, "run");
-      else window.collieRichText.replaceThread(runBox, html);
+      else {
+        window.duomuRichText.replaceThread(runBox, html);
+        if (typeof shared.syncExpandedMsgActs === "function") (0, shared.syncExpandedMsgActs)(runBox);
+      }
     }
     if (t.scheduled) {
       if (scrollBottom) runBody.scrollTop = 0;
@@ -295,11 +296,11 @@ collieApp.register(function* (shared) {
     const t = r.topics.get(name) || { name, color: r.savedColors?.get(name) || T.colorOf(name), state: "done", count: 0 };
     const meta = (n) => T.topicMetaHTML(t, n, r.okr, esc);
     $("#run-title").innerHTML = `${T.dot(t)}<span>${esc(t.name)}</span>`;
-    runBox.innerHTML = meta(t.count) + `<div class="tp-empty" role="status">${esc(globalThis.CollieI18n?.t("common.loading") ?? "加载中…")}</div>`;
+    runBox.innerHTML = meta(t.count) + `<div class="tp-empty" role="status">${esc(globalThis.DuomuI18n?.t("common.loading") ?? "加载中…")}</div>`;
     let entries, color, before;
     try { ({ entries, color, before } = await shared.api(topicURL(name))); }
     catch (err) {
-      if (reading === req && gen === readerLoadGen) runBox.innerHTML = meta(t.count) + `<div class="tp-empty" role="status">${esc(globalThis.CollieI18n?.t("task.readErr", { err: err.message || String(err) }) ?? `读取失败：${err.message || String(err)}`)}</div>`;
+      if (reading === req && gen === readerLoadGen) runBox.innerHTML = meta(t.count) + `<div class="tp-empty" role="status">${esc(globalThis.DuomuI18n?.t("task.readErr", { err: err.message || String(err) }) ?? `读取失败：${err.message || String(err)}`)}</div>`;
       return;
     }
     if (reading !== req || gen !== readerLoadGen) return;

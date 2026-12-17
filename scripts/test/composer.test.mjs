@@ -139,9 +139,9 @@ function composer({
     vm.runInContext(readFileSync(new URL(`../../web/${file}.js`, import.meta.url), "utf8"), context);
     Object.assign(context, context.window);
   }
-  context.fileQuotes = context.window.collieFileQuotes;
+  context.fileQuotes = context.window.duomuFileQuotes;
   vm.runInContext(shareStorage + share, context);
-  const disk = context.collieShareStorage;
+  const disk = context.duomuShareStorage;
   const writes = [];
   disk.epoch = epoch;
   disk.getDraft = async (key) => readDraft(records, key);
@@ -157,7 +157,7 @@ function composer({
   return {
     input, box, form, quoteUI, messages, toastActions, writes, disk,
     loaded: form._selectDraft().loading,
-    change(key) { windowEvents.emit("storage", { key: "collie.compose-change", newValue: JSON.stringify({ key }) }); },
+    change(key) { windowEvents.emit("storage", { key: "duomu.compose-change", newValue: JSON.stringify({ key }) }); },
     open(id, node) { pane = id; machine = node; return form._selectDraft().loading; },
     add(f) { input.emit("paste", { clipboardData: { files: [f] } }); },
     camera() { attach.emit("click"); menu.camera(); return photo; },

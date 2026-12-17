@@ -16,7 +16,7 @@ function load(file, shared = {}, extra = {}) {
     document: { querySelectorAll: () => [], createElement: () => ({}) },
     MutationObserver: class { observe() {} },
     addEventListener: noop,
-    collieApp: {
+    duomuApp: {
       register(fn) {
         const gen = fn(shared);
         Object.defineProperties(shared, Object.getOwnPropertyDescriptors(gen.next().value));
@@ -75,9 +75,47 @@ test("side chat answers go back to the session itself, not to whatever the threa
   const s = load("app-chat-aside.js", { view: "", ext, find: (id) => (id === "w2:p1" ? { pane_id: id } : null), store: { get: () => null } });
   assert.deepEqual({ ...s.asideCarryTarget({ kind: "super", owner: "collie" }) }, { main: true });
   assert.deepEqual({ ...s.asideCarryTarget({ kind: "pane", owner: "pane:w2:p1" }) }, { session: "pane" });
-  assert.deepEqual({ ...s.asideCarryTarget({ kind: "pane", owner: "pane:w9:p1" }) }, { toCollie: true }, "an exited pane");
+  assert.deepEqual({ ...s.asideCarryTarget({ kind: "pane", owner: "pane:w9:p1" }) }, { toDuomu: true }, "an exited pane");
   assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:x1" }) }, { session: "ext" });
-  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:x2" }) }, { toCollie: true });
-  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:h:s-9" }) }, { toCollie: true });
-  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:gone" }) }, { toCollie: true });
+  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:x2" }) }, { toDuomu: true });
+  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:h:s-9" }) }, { toDuomu: true });
+  assert.deepEqual({ ...s.asideCarryTarget({ kind: "ext", owner: "ext:gone" }) }, { toDuomu: true });
+});
+
+test("a late preview answer from an earlier opening does not fill the current one", async () => {
+  // Stand-in elements: one per selector, any other method a no-op.
+  const fake = (init = {}) => {
+    const cache = new Map();
+    const el = {
+      hidden: false, value: "", textContent: "", innerHTML: "", dataset: {}, children: [],
+      classList: { toggle() {}, add() {}, remove() {} },
+      querySelector(sel) { if (!cache.has(sel)) cache.set(sel, fake()); return cache.get(sel); },
+      querySelectorAll: () => [],
+      ...init,
+    };
+    return new Proxy(el, { get: (o, k) => (k in o || typeof k === "symbol" ? o[k] : () => {}) });
+  };
+  const answers = [];
+  const shared = {
+    esc: (s) => s, AGENT_LABEL: {}, shortKind: (k) => k, signOutVersion: 0,
+    buildHandoverBody: (source) => ({ source_id: source.id }),
+    api: () => new Promise((resolve) => answers.push(resolve)),
+  };
+  const s = load("app-handover-preview.js", shared);
+  const form = fake({ elements: {}, isConnected: true, closest: () => fake() });
+  const goal = () => form.querySelector(".set-grid").querySelector(".handover-brief").querySelector(".handover-brief-body")
+    .querySelector('[name="handover_goal"]');
+  const answer = (i, text) => answers[i]({ brief: { goal: text, turns: [] }, revision: text, max_chars: 4000 });
+  const settle = () => new Promise((resolve) => setTimeout(resolve));
+
+  s.startHandoverPreview(form, { id: "A", kind: "claude" }, { onChange() {} }).goStep(2);
+  const b = s.startHandoverPreview(form, { id: "B", kind: "claude" }, { onChange() {} });
+  b.goStep(2);
+  answer(1, "B goal");
+  await settle();
+  goal().value = "B edited";
+  answer(0, "A goal");
+  await settle();
+  assert.equal(goal().value, "B edited");
+  assert.equal(b.selection().revision, "B goal");
 });

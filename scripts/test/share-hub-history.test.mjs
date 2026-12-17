@@ -119,7 +119,7 @@ test("share groups index live targets once and opening rechecks availability", a
       shells: [{ get pane_id() { paneReads++; return "shell"; } }] },
     shareHostDown: (id) => id === "offline",
     sideGroups: (rows) => [{ rows }], machineName: () => "", KIND_LABEL: {}, tilde: () => "",
-    targetNow: () => ({ machine: "" }), GLYPHS: { collie: "" },
+    sup: { router: { machine: "" } }, GLYPHS: { collie: "" },
     sessionGlyph: () => "", base: () => "", $: () => ({ _draftInfo() {} }),
   });
   const { shareGroups, openShareTarget } = vm.runInContext([
@@ -146,7 +146,7 @@ test("share picker groups a remembered session by its assigned project", () => {
     { id: "legacy", cwd: "/work/old" },
   ].map((row) => ({ ...row, src: "ext", kind: "codex", machine: "", presentation: {} }));
   const { rememberShareTargets, shareGroups } = vm.runInNewContext([
-    section("  const STATUS_GROUPS =", "  // Another app's session Collie can only read"),
+    section("  const STATUS_GROUPS =", "  // Another app's session Duomu can only read"),
     section("  function sideGroups(", "  const sessionGroupTitle ="),
     section("  let knownShareTargets =", "  const openShareTarget ="),
     "({ rememberShareTargets, shareGroups })",
@@ -176,4 +176,17 @@ test("share picker groups a remembered session by its assigned project", () => {
   assert.deepEqual(Array.from(legacy.rows, (row) => row.id), ["legacy"]);
   assert.equal(moved.rows[0].displayDir, "/work/old");
   assert.equal(saved.get("share-targets")[0].projectDir, "/work/new");
+});
+
+test("sharing to Duomu's chat uses the draft on the Router's computer, not the dispatch pick", () => {
+  const { mainChatTarget, describeFeedback } = vm.runInNewContext([
+    section("  const mainChatTarget =", "    if (id.startsWith(\"p:\")) {"),
+    "  return null; }",
+    "({ mainChatTarget, describeFeedback })",
+  ].join("\n"), {
+    sup: { router: { machine: "router-box" } }, targetNow: () => ({ machine: "worker-box" }),
+    runs: { threads: new Map([["r1", {}]]) }, $: () => ({}),
+  });
+  assert.equal(mainChatTarget().node, "router-box");
+  assert.equal(describeFeedback("run:r1").node, "router-box");
 });

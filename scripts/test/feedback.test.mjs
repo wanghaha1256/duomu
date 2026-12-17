@@ -16,7 +16,7 @@ function diagnosticsEnvironment(ua = "Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36
   };
   vm.createContext(context);
   vm.runInContext(read("feedback-diagnostics.js"), context);
-  return { diagnostics: context.collieFeedbackDiagnostics, listeners, context };
+  return { diagnostics: context.duomuFeedbackDiagnostics, listeners, context };
 }
 
 test("feedback entries, dialog, scripts, and icon are wired once", () => {
@@ -37,7 +37,7 @@ test("feedback entries, dialog, scripts, and icon are wired once", () => {
 
   const context = { window: {} };
   vm.runInNewContext(read("icons.js"), context);
-  const svg = context.window.collieIcons.svg("message-square-warning");
+  const svg = context.window.duomuIcons.svg("message-square-warning");
   assert.match(svg, /M21 15a2 2 0 0 1-2 2H7l-4 4/);
   assert.match(svg, /M12 7v2/);
   assert.match(svg, /M12 13h\.01/);
@@ -50,7 +50,7 @@ test("message feedback follows share-image and precedes the timestamp", () => {
   assert.ok(start >= 0 && end > start);
   const context = {
     esc: String, sepTime: () => "17:12", ico: (name) => `[${name}]`, ICON_PIN: "[pin]",
-    CollieI18n: { t: (key) => key },
+    DuomuI18n: { t: (key) => key },
   };
   const html = vm.runInNewContext(app.slice(start, end) + '\nmsgActs({ id: "e123" }, "2026-12-10T17:12:00Z", false)', context);
   const markers = ["data-copy=", "data-re=", "data-pin=", "data-share-card=", "data-feedback-entry=", '<span class="t">'];
@@ -59,6 +59,35 @@ test("message feedback follows share-image and precedes the timestamp", () => {
   assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
   assert.doesNotMatch(html, /data-feedback="/);
   assert.match(html, /\[message-square-warning\]/);
+});
+
+test("side-session action rows reuse copy, quote-to-main, share, feedback and time without pin", () => {
+  const app = readAppSource();
+  const start = app.indexOf("  const ICON_COPY");
+  const end = app.indexOf("  // What a message answers", start);
+  assert.ok(start >= 0 && end > start);
+  const context = {
+    esc: String, sepTime: () => "22:38", ico: (name) => `[${name}]`, ICON_PIN: "[pin]",
+    DuomuI18n: { t: (_key, _p, fb) => fb || _key },
+  };
+  const { assistantHTML, userHTML } = vm.runInNewContext(
+    app.slice(start, end) + '\n({ assistantHTML: sideMsgActs("nm:7", { user: false, at: 1765809480000, done: false }), userHTML: sideMsgActs("nm:6", { user: true, at: 1765809480000, done: true }) })',
+    context,
+  );
+  const assistantMarkers = ["data-copy=", "data-quote-main=", "re-dest", "nav-badge-tip", "data-share-card=", "data-feedback-entry=", '<span class="t">'];
+  const assistantPos = assistantMarkers.map((m) => assistantHTML.indexOf(m));
+  assert.ok(assistantPos.every((p) => p >= 0), assistantHTML);
+  assert.deepEqual(assistantPos, [...assistantPos].sort((a, b) => a - b));
+  assert.doesNotMatch(assistantHTML, /data-pin=/);
+  assert.match(assistantHTML, /\[arrow-up-right\]/);
+  assert.match(assistantHTML, /\[message-square-warning\]/);
+
+  const userMarkers = ['<span class="t">', "data-copy=", "data-quote-main="];
+  const userPos = userMarkers.map((m) => userHTML.indexOf(m));
+  assert.ok(userPos.every((p) => p >= 0), userHTML);
+  assert.deepEqual(userPos, [...userPos].sort((a, b) => a - b));
+  assert.doesNotMatch(userHTML, /data-pin=|data-share-card=|data-feedback-entry=/);
+  assert.match(userHTML, /\[check\]/);
 });
 
 test("diagnostics uses a closed whitelist, bounded workers, and no route query", () => {
@@ -105,8 +134,8 @@ test("successful authentication can clear pre-login diagnostic probes", () => {
   diagnostics.clear();
   assert.equal(diagnostics.collect().errors.length, 0);
   const auth = read("app-auth-state.js");
-  assert.equal((auth.match(/collieFeedbackDiagnostics\?\.clear\(\)/g) || []).length, 2, "login and pair must clear before the authenticated boot");
-  assert.doesNotMatch(read("app.js"), /collieFeedbackDiagnostics\?\.clear\(\)/, "authenticated boot failures must remain available for feedback");
+  assert.equal((auth.match(/duomuFeedbackDiagnostics\?\.clear\(\)/g) || []).length, 2, "login and pair must clear before the authenticated boot");
+  assert.doesNotMatch(read("app.js"), /duomuFeedbackDiagnostics\?\.clear\(\)/, "authenticated boot failures must remain available for feedback");
 });
 
 test("diagnostic redaction removes credentials without dropping API metadata", () => {
@@ -121,7 +150,7 @@ test("diagnostic redaction removes credentials without dropping API metadata", (
 
 test("feedback submission keeps retry id, router-scoped screenshot, and existing option flow", () => {
   const source = read("app-feedback.js");
-  assert.match(source, /feedbackClientID = collieShareStorage\.newID\(\)/);
+  assert.match(source, /feedbackClientID = duomuShareStorage\.newID\(\)/);
   assert.match(source, /client_id: feedbackClientID/);
   assert.match(source, /"\/api\/super\/feedback", \{\s+hub: false,/);
   assert.match(source, /query\.set\("machine", machine\)/);
@@ -139,7 +168,7 @@ test("feedback submission keeps retry id, router-scoped screenshot, and existing
   assert.doesNotMatch(hubs, /(?<![.\w])performance\.now\(\)/);
   assert.match(hubs, /recordAPI\(path, method, res\.status/);
   assert.match(hubs, /recordAPI\(path, method, 0/);
-  const go = readFileSync(new URL("../../internal/collie/feedback.go", import.meta.url), "utf8");
+  const go = readFileSync(new URL("../../internal/duomu/feedback.go", import.meta.url), "utf8");
   assert.match(go, /--opt "提交 issue" --opt "修改后提交" --opt "不提交"/);
   assert.match(go, /clientID := clip\(body\.ClientID/);
 });

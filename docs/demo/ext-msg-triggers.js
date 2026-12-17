@@ -3,15 +3,31 @@
 // ledger run inside a single-rule sheet dialog.
 (() => {
   "use strict";
-  const tx = (key, vars, zh) => globalThis.CollieI18n?.t(key, vars, zh)
+  const tx = (key, vars, zh) => globalThis.DuomuI18n?.t(key, vars, zh)
     ?? (vars ? String(zh).replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? "")) : zh);
 
+  const MT_FOCUS_ATTRS = [
+    (el) => {
+      const open = el.getAttribute?.("data-mt-open");
+      if (!open) return "";
+      const tab = el.getAttribute?.("data-mt-tab");
+      const base = `[data-mt-open="${CSS.escape(open)}"]` + (tab ? `[data-mt-tab="${CSS.escape(tab)}"]` : "");
+      return el.classList?.contains?.("mt-rule-row-main") ? `.mt-rule-row-main${base}` : `.mt-row-ops ${base}`;
+    },
+    "data-mt-batch-mode", "data-mt-quota-mode", "data-mt-filter-mode", "data-mt-exec-mode", "data-mt-mode",
+    "data-mt-scope", "data-mt-opt", "data-mt-field", "data-mt-tab", "data-mt-lf", "data-mt-win",
+    "data-mt-inline", "data-mt-logs", "data-mt-chat",
+    "data-mt-toggle-enabled", "data-mt-toggle-footer", "data-mt-toggle-writes",
+    "data-mt-chat-q", "data-mt-new",
+    (el) => (el.closest?.(".mt-reaction") ? ".mt-reaction .emoji-current" : ""),
+  ];
+
   function view() {
-    return window.collieMsgTriggersView || {};
+    return window.duomuMsgTriggersView || {};
   }
 
   function chats() {
-    return window.collieMsgTriggerChats || null;
+    return window.duomuMsgTriggerChats || null;
   }
 
   function createController(deps) {
@@ -26,7 +42,6 @@
       readiness: {},
       smEnabled: false,
       feishuNoWrites: false,
-      ruleReactionOn: false,
       defaultReaction: "",
       groups: [],
       draft: null,
@@ -43,6 +58,8 @@
     };
     let hostEl = null;
     let sheetEl = null;
+    let sheetOpener = null;
+    let sheetOpenerSel = "";
     let refreshSeq = 0;
     let hitsSeq = 0;
     let ctxSig = "";
@@ -63,6 +80,9 @@
       const filterEl = sheetEl?.querySelector('[data-mt-field="filter_prompt"]');
       const exactEl = sheetEl?.querySelector('[data-mt-field="filter_exact"]');
       const patternEl = sheetEl?.querySelector('[data-mt-field="filter_pattern"]');
+      const reactMinEl = sheetEl?.querySelector('[data-mt-field="reaction_min_count"]');
+      const reactListMinEl = sheetEl?.querySelector('[data-mt-field="reaction_reactor_min_count"]');
+      const reactorsEl = sheetEl?.querySelector('[data-mt-field="reaction_reactors"]');
       const llmEl = sheetEl?.querySelector('[data-mt-field="llm_prompt"]');
       const fixedEl = sheetEl?.querySelector('[data-mt-field="fixed_reply"]');
       const batchQuietEl = sheetEl?.querySelector('[data-mt-field="batch_quiet"]');
@@ -71,10 +91,14 @@
       const quotaMaxEl = sheetEl?.querySelector('[data-mt-field="quota_max"]');
       const incBotEl = sheetEl?.querySelector('[data-mt-opt="include_bot"]');
       const incMutedEl = sheetEl?.querySelector('[data-mt-opt="include_muted"]');
+      const incTopicEl = sheetEl?.querySelector('[data-mt-opt="include_topic_groups"]');
       if (nameEl) state.draft.name = nameEl.value;
       if (filterEl) state.draft.filter_prompt = filterEl.value;
       if (exactEl) state.draft.filter_exact = exactEl.value;
       if (patternEl) state.draft.filter_pattern = patternEl.value;
+      if (reactMinEl) state.draft.reaction_min_count = reactMinEl.value;
+      if (reactListMinEl) state.draft.reaction_reactor_min_count = reactListMinEl.value;
+      if (reactorsEl) state.draft.reaction_reactors = reactorsEl.value;
       if (llmEl) state.draft.llm_prompt = llmEl.value;
       if (fixedEl) state.draft.fixed_reply = fixedEl.value;
       if (batchQuietEl) state.draft.batch_quiet = batchQuietEl.value;
@@ -83,6 +107,7 @@
       if (quotaMaxEl) state.draft.quota_max = quotaMaxEl.value;
       if (incBotEl) state.draft.include_bot = !!incBotEl.checked;
       if (incMutedEl) state.draft.include_muted = !!incMutedEl.checked;
+      if (incTopicEl) state.draft.include_topic_groups = !!incTopicEl.checked;
     }
 
     function resetHits() {
@@ -137,15 +162,27 @@
       if (want("card")) {
         const h = view().renderCompactCard(state);
         if (slots.card._mtHtml !== h) {
+          const restore = globalThis.duomuViewState?.captureViewState(slots.card, { focusAttrs: MT_FOCUS_ATTRS });
           slots.card._mtHtml = h;
           slots.card.innerHTML = h;
+          restore?.();
         }
       }
       if (want("sheet") && sheetEl) {
         const h = view().renderRuleSheet(state);
         if (sheetEl._mtHtml !== h) {
+          const nextView = state.modal && state.draft
+            ? `${state.draft.isNew ? "__new" : (state.draft.id || "")}:${state.modal.tab === "logs" && !state.draft.isNew ? "logs" : "config"}`
+            : "";
+          const sameView = !!nextView && sheetEl._mtView === nextView;
+          const restore = globalThis.duomuViewState?.captureViewState(sheetEl, {
+            scroll: sameView ? [".mt-sheet-body", ".mt-chat-chips", ".mt-msel-list"] : null,
+            focusAttrs: MT_FOCUS_ATTRS,
+          });
           sheetEl._mtHtml = h;
+          sheetEl._mtView = nextView;
           sheetEl.innerHTML = h;
+          restore?.();
         }
       }
     }
@@ -171,6 +208,9 @@
     }
 
     function actuallyCloseSheet() {
+      const opener = sheetOpener, openerSel = sheetOpenerSel;
+      sheetOpener = null;
+      sheetOpenerSel = "";
       if (sheetEl && sheetEl.open) sheetEl.close();
       state.modal = null;
       state.draft = null;
@@ -179,6 +219,9 @@
       chats()?.reset(state);
       resetHits();
       draw(["sheet"]);
+      const cardSlot = hostEl?.querySelector?.('[data-mt-slot="card"]');
+      const target = opener?.isConnected ? opener : (openerSel ? cardSlot?.querySelector?.(openerSel) : null);
+      target?.focus?.({ preventScroll: true });
     }
 
     function closeSheet() {
@@ -219,6 +262,11 @@
       const proceed = () => {
         const rule = ruleID ? state.rules.find((r) => r.id === ruleID) : null;
         if (ruleID && !rule) return;
+        if (!state.modal && typeof document !== "undefined") {
+          sheetOpener = document.activeElement;
+          const cardSlot = hostEl?.querySelector?.('[data-mt-slot="card"]');
+          sheetOpenerSel = globalThis.duomuViewState?.captureFocus(cardSlot, MT_FOCUS_ATTRS) || "";
+        }
         syncDraftFromDOM();
         state.draft = rule ? view().ruleToDraft(rule, state.providers) : view().ruleToDraft(null, state.providers);
         state.draftDirty = false;
@@ -283,19 +331,18 @@
     }
 
     function contextSig() {
-      return JSON.stringify([state.feishuNoWrites, state.groups, state.ruleReactionOn, state.defaultReaction]);
+      return JSON.stringify([state.feishuNoWrites, state.groups, state.defaultReaction]);
     }
 
     function applyContext(ctx) {
       state.feishuNoWrites = !!ctx.noWrites;
       state.groups = normalizeGroups(ctx.groups);
-      state.ruleReactionOn = !!ctx.ruleReaction;
       state.defaultReaction = ctx.defaultReaction || "";
     }
 
     function updateContext(ctx = {}) {
       reopenSheetIfNeeded();
-      const nextSig = JSON.stringify([!!ctx.noWrites, normalizeGroups(ctx.groups), !!ctx.ruleReaction, ctx.defaultReaction || ""]);
+      const nextSig = JSON.stringify([!!ctx.noWrites, normalizeGroups(ctx.groups), ctx.defaultReaction || ""]);
       if (nextSig === ctxSig) return;
       ctxSig = nextSig;
       syncDraftFromDOM();
@@ -360,14 +407,23 @@
             clearNotice();
             draw(["sheet"]);
             // The redraw replaces the picker; keep keyboard focus on it.
-            sheetEl?.querySelector?.(".mt-reaction .emoji-current")?.focus({ preventScroll: true });
+            sheetEl?.querySelector?.(".mt-reaction:not(.mt-reaction-trigger) .emoji-current")?.focus({ preventScroll: true });
+            return;
+          }
+          if (e.target.name === "reaction_trigger_key" && state.draft) {
+            syncDraftFromDOM();
+            state.draft.reaction_trigger_key = e.target.value;
+            state.draftDirty = true;
+            clearNotice();
+            draw(["sheet"]);
+            sheetEl?.querySelector?.(".mt-reaction-trigger .emoji-current")?.focus({ preventScroll: true });
             return;
           }
           const opt = e.target.closest("[data-mt-opt]");
           if (opt && state.draft) {
             syncDraftFromDOM();
             const k = opt.dataset.mtOpt;
-            if (k === "include_bot" || k === "include_muted") {
+            if (k === "include_bot" || k === "include_muted" || k === "include_topic_groups") {
               state.draft[k] = !!opt.checked;
               state.draftDirty = true;
               clearNotice();
@@ -477,8 +533,13 @@
           if (btn.dataset.mtScope && state.draft) {
             syncDraftFromDOM();
             const k = btn.dataset.mtScope;
-            if (k === "dm" || k === "group" || k === "at_me") {
+            if (k === "dm" || k === "group" || k === "all_groups" || k === "at_me") {
               state.draft.scopes[k] = !state.draft.scopes[k];
+              if (k === "all_groups" && state.draft.scopes.all_groups) {
+                state.draft.scopes.group = false;
+              } else if (k === "group" && state.draft.scopes.group) {
+                state.draft.scopes.all_groups = false;
+              }
               state.draftDirty = true;
               clearNotice();
               draw(["sheet"]);
@@ -487,9 +548,13 @@
           }
           if (btn.dataset.mtFilterMode && state.draft) {
             syncDraftFromDOM();
-            const next = ["exact", "regex"].includes(btn.dataset.mtFilterMode) ? btn.dataset.mtFilterMode : "llm";
+            const next = ["exact", "regex", "reaction_count"].includes(btn.dataset.mtFilterMode) ? btn.dataset.mtFilterMode : "llm";
             if (state.draft.filter_mode !== next) {
               state.draft.filter_mode = next;
+              if (next === "reaction_count") {
+                if (!state.draft.reaction_trigger_key) state.draft.reaction_trigger_key = "THUMBSUP";
+                if (!state.draft.reaction_min_count) state.draft.reaction_min_count = 3;
+              }
               state.draftDirty = true;
               clearNotice();
               draw(["sheet"]);
@@ -545,21 +610,6 @@
             state.draftDirty = true;
             clearNotice();
             draw(["sheet"]);
-            return;
-          }
-          if (btn.hasAttribute("data-mt-toggle-reaction")) {
-            const next = !state.ruleReactionOn;
-            deps.busy(btn);
-            try {
-              const ok = await deps.setRuleReaction(next);
-              if (ok !== false) {
-                state.ruleReactionOn = next;
-                ctxSig = contextSig();
-                draw(["sheet"]);
-              }
-            } finally {
-              deps.busy(btn, false);
-            }
             return;
           }
           if (btn.hasAttribute("data-mt-toggle-writes")) {
@@ -645,7 +695,7 @@
     };
   }
 
-  window.collieMsgTriggers = {
+  window.duomuMsgTriggers = {
     ruleToDraft: (...a) => view().ruleToDraft(...a),
     draftToPayload: (...a) => view().draftToPayload(...a),
     validatePayload: (...a) => view().validatePayload(...a),

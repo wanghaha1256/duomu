@@ -60,7 +60,7 @@ function loadTab({ storage, locks = null, nowFn = () => Date.now(), randFn = () 
   class FakeDate extends Date { static now() { return nowFn(); } }
   const registeredFns = [];
   const sandbox = {
-    collieApp: { register(fn) { registeredFns.push(fn); } },
+    duomuApp: { register(fn) { registeredFns.push(fn); } },
     window: {}, document: { visibilityState: "visible", addEventListener() {} },
     navigator: locks ? { locks } : {},
     addEventListener() {}, BroadcastChannel: undefined,
@@ -71,8 +71,8 @@ function loadTab({ storage, locks = null, nowFn = () => Date.now(), randFn = () 
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(rendererSrc, sandbox);
-  const realRender = sandbox.window.collieHeaderStatus.render;
-  sandbox.window.collieHeaderStatus = { render(slots, opts) { lastHTML = realRender(slots, opts); return lastHTML; } };
+  const realRender = sandbox.window.duomuHeaderStatus.render;
+  sandbox.window.duomuHeaderStatus = { render(slots, opts) { lastHTML = realRender(slots, opts); return lastHTML; } };
   vm.runInNewContext(cacheSrc, sandbox);
   vm.runInNewContext(src, sandbox);
 
@@ -162,11 +162,11 @@ test("R2#3 Web Locks serialize prune and legacy migration against concurrent Tab
 
   let releaseGate;
   const gate = new Promise((r) => { releaseGate = r; });
-  const hold = locks.request("collie-header-status-cache", () => gate);
+  const hold = locks.request("duomu-header-status-cache", () => gate);
   const bWrite = tabB.exports.fetchHeaderStatus({ fresh: true });
   const aPrune = tabA.shared.hsCache.pruneExpiredStorage(tabA.shared.store, now);
   releaseGate();
-  await Promise.all([hold, bWrite, aPrune, locks.drain("collie-header-status-cache")]);
+  await Promise.all([hold, bWrite, aPrune, locks.drain("duomu-header-status-cache")]);
 
   assert.equal(hasCache(storageA), true, "Tab A prune must NOT delete Tab B fresh 86%");
   assert.equal(getCacheRaw(storageA).includes("86%"), true);
@@ -182,12 +182,12 @@ test("R2#3 Web Locks serialize prune and legacy migration against concurrent Tab
 
   let releaseGate2;
   const gate2 = new Promise((r) => { releaseGate2 = r; });
-  const hold2 = locks.request("collie-header-status-cache", () => gate2);
+  const hold2 = locks.request("duomu-header-status-cache", () => gate2);
   const bWrite2 = tabB2.exports.fetchHeaderStatus({ fresh: true });
   // Tab A cold-hydrates legacy 82% while Tab B's write is queued ahead on the lock.
   tabA2.exports.fetchHeaderStatus();
   releaseGate2();
-  await Promise.all([hold2, bWrite2, locks.drain("collie-header-status-cache")]);
+  await Promise.all([hold2, bWrite2, locks.drain("duomu-header-status-cache")]);
 
   const finalRaw = getCacheRaw(storageB);
   assert.equal(typeof finalRaw, "string");
@@ -432,8 +432,8 @@ test("R5 app-core store.keys uses single Object.keys(localStorage) snapshot with
 
   const registered = [];
   const sandbox = {
-    collieApp: { register(fn) { registered.push(fn); } }, collieIcons: {},
-    window: { collieMarkdown: {} }, document: { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+    duomuApp: { register(fn) { registered.push(fn); } }, duomuIcons: {},
+    window: { duomuMarkdown: {} }, document: { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
     localStorage: fakeLS, navigator: { maxTouchPoints: 0 },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     addEventListener() {}, setTimeout() {}, clearTimeout() {},

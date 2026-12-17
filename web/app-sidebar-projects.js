@@ -1,4 +1,4 @@
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get sideQuery() { return sideQuery; },
@@ -36,7 +36,7 @@ collieApp.register(function* (shared) {
   let composing = false;
   const isSideComposing = () => composing;
 
-  const t = (key, fallback, params) => globalThis.CollieI18n?.t(key, params, fallback) ?? fallback;
+  const t = (key, fallback, params) => globalThis.DuomuI18n?.t(key, params, fallback) ?? fallback;
   const queryTerms = () => [...new Set(sideQuery.trim().toLowerCase().split(/\s+/).filter(Boolean))];
 
   // Escape first, then wrap the matched slices so user typing can't become HTML.
@@ -75,7 +75,8 @@ collieApp.register(function* (shared) {
       if (!root) continue;
       const key = rowProjectKey(row), machine = row.machine || "", label = (0, shared.base)(root);
       const project = { key, machine, root, label };
-      if (includeOriginalPaths) {
+      // A session that works in another checkout leaves its launch directory's preferences.
+      if (includeOriginalPaths && !row.workDir) {
         const originalRoot = shared.repoOf(row.projectDir || row.cwd);
         if (originalRoot) add(originals, machine + "\n" + originalRoot, project);
       }
@@ -102,6 +103,8 @@ collieApp.register(function* (shared) {
   }
   // A worktree session lives below its repository and folds under it.
   const isDerivedRow = (row) => {
+    // A session that moved into a checkout is grouped by its repository.
+    if (row.workDir) return row.workDir !== (row.projectPath || row.workDir);
     const cwd = String(row.cwd || "").replace(/\/+$/, "");
     return !!cwd && cwd !== shared.repoOf(cwd);
   };
@@ -233,7 +236,7 @@ collieApp.register(function* (shared) {
     shared.store.set(DERIVED_KEY, map);
   }
 
-  const tSide = (key, zh, vars) => globalThis.CollieI18n?.t(key, vars, zh) ?? zh;
+  const tSide = (key, zh, vars) => globalThis.DuomuI18n?.t(key, vars, zh) ?? zh;
 
   // The computer a project lives on, as a dot and its name: green while it is
   // up, hollow while its sessions are only the last cached view.
@@ -282,8 +285,15 @@ collieApp.register(function* (shared) {
     // labelLeaderSessions moves tree children out of g.rows; keep the same
     // membership when splitting root and derived sections for rendering.
     const live = new Set(g.rows);
-    const root = g.rootRows.filter((r) => live.has(r));
-    const derived = g.derivedRows.filter((r) => live.has(r));
+    const ownRows = g.rootRows.filter((r) => live.has(r));
+    const branchRows = g.derivedRows.filter((r) => live.has(r));
+    // With no session of its own, an open project would show only a folded
+    // 派生分支 head and read as folded itself: list its derived sessions
+    // directly under a sub-label that says so, and the project's own fold is
+    // the only one.
+    const derivedOnly = !ownRows.length && branchRows.length;
+    const root = ownRows.length ? ownRows : branchRows;
+    const derived = ownRows.length ? branchRows : [];
     const open = root.filter((r) => r.rank < endedRank), ended = root.filter((r) => r.rank >= endedRank);
     let shown = extAll ? ended : ended.slice(0, recentN);
     const cur = shared.view === "ext" && shared.extCur && ended.find((r) => r.id === shared.extCur && !shown.includes(r));
@@ -300,7 +310,7 @@ collieApp.register(function* (shared) {
     // Keep the collapse entry whenever the history overflows, in both states.
     const more = ended.length > recentN
       ? `<li><button type="button" class="more-row" data-act="ext-more">${(0, shared.esc)(extAll
-        ? (globalThis.CollieI18n?.t("side.showLess") ?? "收起")
+        ? (globalThis.DuomuI18n?.t("side.showLess") ?? "收起")
         : tSide("side.moreCount", `还有 ${ended.length - recentN} 个`, { n: ended.length - recentN }))}</button></li>` : "";
     const derivedHTML = derived.length ? `<details class="derived-group" data-derived="${(0, shared.esc)(g.key)}" ${derivedExpanded ? "open" : ""}>
       <summary>${shared.ico("git-branch")}<span>${(0, shared.esc)(tSide("side.derivedBranches", `派生分支 · ${derived.length}`, { n: derived.length }))}</span>${shared.ico("chevron-right", "dg-chev")}</summary>
@@ -311,7 +321,7 @@ collieApp.register(function* (shared) {
     const offline = (0, shared.machineOnline)(g.machine) ? "" : ` data-machine-offline="${(0, shared.esc)((0, shared.machineName)(g.machine))}"`;
     return `<details class="group proj"${offline} data-fold="${(0, shared.esc)(fk)}" data-dflt="0" ${folded ? "" : "open"}>
       <summary${g.title ? ` title="${(0, shared.esc)(g.title)}"` : ""}><h2>${shared.FOLDER_SVG}<span class="gname">${query ? (0, shared.highlightSide)(g.label) : (0, shared.esc)(g.label)}</span>${projectMachineHTML(g)}${projectAgentsHTML(g.rows)}</h2>${acts}</summary>
-      <ul class="list">${shownRows.map((r) => r.html).join("")}${more}</ul>
+      <ul class="list">${derivedOnly ? `<li class="status-sublabel" role="presentation">${(0, shared.esc)(tSide("side.derivedOnly", `没有 main 上的会话 · ${branchRows.length}\u00a0个在派生分支`, { n: branchRows.length }))}</li>` : ""}${shownRows.map((r) => r.html).join("")}${more}</ul>
       ${derivedHTML}
     </details>`;
   }

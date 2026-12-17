@@ -6,7 +6,7 @@
 // a stable key and a content signature: unchanged rows keep their DOM nodes
 // (rich iframes, selections, hover and open trays survive), and topic headers
 // are produced as ordinary rows in the same list.
-collieApp.register(function* (shared) {
+duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get chatRowKeys() { return KEYS; },
@@ -33,7 +33,7 @@ collieApp.register(function* (shared) {
   // Keyed by entry object so pending messages without a server id still get
   // their topic attributes.
   function computeTopicDecorations(entries) {
-    const T = window.collieTopics;
+    const T = window.duomuTopics;
     const byTopic = T?.effectiveTopics ? T.effectiveTopics(entries) : new Map();
     const meta = new Map();
     let prev = "";
@@ -80,6 +80,17 @@ collieApp.register(function* (shared) {
     });
   }
 
+  // Carry the mobile tap-to-reveal (.show-time) state onto a replacement row
+  // before insertion so the action bar never flickers or shrinks for a frame.
+  function migrateShowTime(previous, fresh) {
+    const oldMsg = previous.querySelector?.(".msg.show-time");
+    if (!oldMsg) return;
+    const nextMsg = fresh.querySelector?.(".msg");
+    if (nextMsg && (!oldMsg.dataset?.id || !nextMsg.dataset?.id || oldMsg.dataset.id === nextMsg.dataset.id)) {
+      nextMsg.classList.add("show-time");
+    }
+  }
+
   // Apply the new row list with node reuse wherever key + signature match.
   // Unchanged nodes stay connected inside the same parent the whole time:
   // detaching a row through a DocumentFragment would reload its sandboxed
@@ -111,6 +122,7 @@ collieApp.register(function* (shared) {
         kept.add(existing);
       } else if (existing) {
         migrateRichDetails(existing, freshNodes[i]);
+        migrateShowTime(existing, freshNodes[i]);
       }
     });
     // Pass 2: drop every non-kept child first (same-key old nodes, removed

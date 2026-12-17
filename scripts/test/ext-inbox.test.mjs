@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const ctx = { window: { addEventListener() {} }, document: { addEventListener() {} } };
-ctx.collieInboxMessage = ctx.window.collieInboxMessage = {
+ctx.duomuInboxMessage = ctx.window.duomuInboxMessage = {
   render: (v) => String(v?.text || ""),
   legacyPreview: (s) => String(s || ""),
   plainText: (s) => esc(s),
@@ -16,7 +16,7 @@ vm.runInNewContext(readFileSync(new URL("../../web/machines.js", import.meta.url
 vm.runInNewContext(readFileSync(new URL("../../web/inbox-group-receipts.js", import.meta.url), "utf8"), ctx);
 vm.runInNewContext(readFileSync(new URL("../../web/inbox-lark-render.js", import.meta.url), "utf8"), ctx);
 vm.runInNewContext(readFileSync(new URL("../../web/inbox-lark.js", import.meta.url), "utf8"), ctx);
-ctx.collieInboxLark = ctx.window.collieInboxLark;
+ctx.duomuInboxLark = ctx.window.duomuInboxLark;
 for (const file of ["markdown.js", "inbox-emoji.js"]) {
   vm.runInNewContext(readFileSync(new URL(`../../web/${file}`, import.meta.url), "utf8"), ctx);
 }
@@ -24,9 +24,9 @@ vm.runInNewContext(readFileSync(new URL("../../web/lark-doc-icons.js", import.me
 vm.runInNewContext(readFileSync(new URL("../../web/ext-conv.js", import.meta.url), "utf8"), ctx);
 vm.runInNewContext(readFileSync(new URL("../../web/ext-inbox.js", import.meta.url), "utf8"), ctx);
 vm.runInNewContext(readFileSync(new URL("../../web/ext.js", import.meta.url), "utf8"), ctx);
-const ext = ctx.window.collieExt;
+const ext = ctx.window.duomuExt;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-ctx.collieInboxLark.init(esc);
+ctx.duomuInboxLark.init(esc);
 ext.init({
   esc,
   hhmm: String, calendarDate: String, fullTime: (t) => String(t ?? ""),
@@ -307,7 +307,7 @@ test("Feishu receipts render only confirmed outgoing human DM messages", () => {
 test("group read progress is interactive only on available outgoing human messages", () => {
   const conv = { kind: "group" };
   const row = { id: "82", mine: true, group_read: { read: 6, unread: 9 } };
-  const render = (m) => ctx.collieInboxLark.messageReceipt(conv, m);
+  const render = (m) => ctx.duomuInboxLark.messageReceipt(conv, m);
   assert.match(render(row), /data-lark-readers style="--receipt-progress:0.4turn"/);
   assert.match(render(row), /aria-label="已读 6 · 未读 9"/);
   assert.match(render({ ...row, group_read: { read: 15, unread: 0 } }), /<svg/);
@@ -350,7 +350,7 @@ test("closing the failure banner persists that ref and a new failure still appea
     sendShortcut: () => "",
   };
   const runModule = (file) => vm.runInNewContext(readFileSync(new URL("../../web/" + file, import.meta.url), "utf8"), {
-    collieApp: { register: (module) => module(shared) },
+    duomuApp: { register: (module) => module(shared) },
   });
   const opts = runModule("app-inbox-message-position.js").next().value;
   const render = () => ext.convHTML({ conv, outbox }, "/ai", opts.inboxDetailOpts());
@@ -413,7 +413,7 @@ test("lark-bot group header shows the dedicated Agent label without the worker t
 });
 
 test("the worker name stays a followable link inside conversation settings", () => {
-  const convApi = ctx.window.collieExtConv.create({
+  const convApi = ctx.window.duomuExtConv.create({
     esc, hhmm: String, fullTime: String, md: (s) => String(s ?? ""),
     workerHref: (w) => `#/workers/${w}`,
     ico: () => "", logo: () => "", extLabel: (e, l) => l || e, kindLabel: () => "群",
@@ -464,4 +464,18 @@ test("archived messages reuse the thread's bubbles without live conversation act
   const undated = ext.archivedMessagesHTML(conv, [{ id: "m9", sender_name: "Lin", text: "old line" }]);
   assert.doesNotMatch(undated, /conv-day|<time/, "a line without its send time shows no date or time");
   assert.match(undated, /<b>Lin<\/b>/);
+});
+
+test("a recalled message with a kept original shows it in place, marked as recalled", () => {
+  const conv = { id: "larkx:31", ext: "larkx", chat: "31", kind: "dm" };
+  const at = "2026-11-27T15:00:00+08:00";
+  const placeholder = { id: "85", at, text: "撤回了一条消息", view: { kind: "recalled", text: "撤回了一条消息" } };
+  const kept = { ...placeholder, view: { ...placeholder.view, original: { kind: "post", text: "原消息" } } };
+  const html = ext.convHTML({ conv, msgs: [kept], lark: {} }, "/ai");
+  assert.match(html, /class="msg conv-bubble recalled im-rich"/);
+  assert.match(html, /<div class="im-recalled">原消息<span class="im-recalled-tag">（已撤回）<\/span><\/div>/);
+  assert.doesNotMatch(html, /撤回了一条消息/);
+  const plain = ext.convHTML({ conv, msgs: [placeholder], lark: {} }, "/ai");
+  assert.match(plain, /撤回了一条消息/);
+  assert.doesNotMatch(plain, /recalled|im-recalled/);
 });

@@ -51,8 +51,8 @@ function loadAppCore({ userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15
     localStorage: storage,
     matchMedia: (q) => (q.includes("hover: none") ? touchMQ : makeMediaQuery(false)),
     addEventListener() {},
-    collieIcons: { svg: () => "", title: () => "" },
-    collieMarkdown: {
+    duomuIcons: { svg: () => "", title: () => "" },
+    duomuMarkdown: {
       createRenderer: () => () => "",
       esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
       unesc: (s) => String(s ?? ""),
@@ -60,9 +60,9 @@ function loadAppCore({ userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15
       replaceBareLinks: (s) => s,
       replaceBareURLs: (s) => s,
     },
-    collieFileQuotes: {},
-    collieExt: { logo: () => "" },
-    collieApp: {
+    duomuFileQuotes: {},
+    duomuExt: { logo: () => "" },
+    duomuApp: {
       register(fn) {
         const g = fn(shared);
         Object.defineProperties(shared, Object.getOwnPropertyDescriptors(g.next().value));
@@ -136,7 +136,7 @@ function createRenderHarness({ mobile = false, touch = false, stored = {}, worke
   });
   const nodes = {
     "#crew": crew,
-    "#collie-menu [data-act=\"crew-strip\"]": crewBtn,
+    "#duomu-menu [data-act=\"crew-strip\"]": crewBtn,
     "#super-thread": superThread,
     "#super-working": makeNode({ hidden: true }),
     "#router-kind": makeNode(),
@@ -149,10 +149,10 @@ function createRenderHarness({ mobile = false, touch = false, stored = {}, worke
   };
   const store = {
     get(k, d) {
-      try { const v = storage.getItem("collie." + k); return v == null ? d : JSON.parse(v); } catch { return d; }
+      try { const v = storage.getItem("duomu." + k); return v == null ? d : JSON.parse(v); } catch { return d; }
     },
-    set(k, v) { storage.setItem("collie." + k, JSON.stringify(v)); },
-    del(k) { storage.removeItem("collie." + k); },
+    set(k, v) { storage.setItem("duomu." + k, JSON.stringify(v)); },
+    del(k) { storage.removeItem("duomu." + k); },
   };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const shared = {
@@ -173,12 +173,12 @@ function createRenderHarness({ mobile = false, touch = false, stored = {}, worke
     STATUS_LABEL: { working: "工作中", idle: "空闲", blocked: "等你确认", retrying: "重试中", error: "运行出错" },
     holdChatQuoteRender: () => false,
     leaveHistory() {},
-    captureCollieAnchor: () => null,
-    applyCollieAnchor() {},
+    captureDuomuAnchor: () => null,
+    applyDuomuAnchor() {},
     machineName: () => "",
     quietRouterBackground: () => false,
-    collieDot: () => "idle",
-    collieStatus: () => "空闲",
+    duomuDot: () => "idle",
+    duomuStatus: () => "空闲",
     routerQueueSummary: () => "",
     ctxHTML: () => "",
     renderRouterModel() {},
@@ -224,8 +224,8 @@ function createRenderHarness({ mobile = false, touch = false, stored = {}, worke
     performance: { now: () => 0 },
     addEventListener(type, fn) { if (type === "storage") storageListeners.push(fn); },
     matchMedia: () => makeMediaQuery(false),
-    collieDeliveryReceipts: { banner: () => "" },
-    collieApp: {
+    duomuDeliveryReceipts: { banner: () => "" },
+    duomuApp: {
       register(fn) {
         const g = fn(shared);
         Object.defineProperties(shared, Object.getOwnPropertyDescriptors(g.next().value));
@@ -254,8 +254,8 @@ function createRenderHarness({ mobile = false, touch = false, stored = {}, worke
 
 test("HTML menu placement and CSS rules remove auto-hiding while reinforcing crew-strip flex layout", () => {
   const html = readWeb("index.html");
-  const menu = html.match(/<div class="menu" id="collie-menu" hidden>([\s\S]*?)<\/div>/)?.[1];
-  assert.ok(menu, "#collie-menu must exist");
+  const menu = html.match(/<div class="menu" id="duomu-menu" hidden>([\s\S]*?)<\/div>/)?.[1];
+  assert.ok(menu, "#duomu-menu must exist");
   const restartIdx = menu.indexOf('data-act="router-restart"');
   const crewIdx = menu.indexOf('data-act="crew-strip"');
   const pauseIdx = menu.indexOf('data-act="pause"');
@@ -281,7 +281,7 @@ test("i18n dictionary provides exact bilingual labels and updates only the label
   const doc = {
     documentElement: { lang: "zh-CN", dataset: {} },
     body: {},
-    title: "Collie",
+    title: "Duomu",
     querySelectorAll: (sel) => (sel === "[data-i18n]" ? [labelSpan] : []),
     querySelector: () => null,
   };
@@ -296,11 +296,11 @@ test("i18n dictionary provides exact bilingual labels and updates only the label
   vm.runInContext(readWeb("i18n.js"), ctx, { filename: "i18n.js" });
   vm.runInContext(readWeb("i18n-chat.js"), ctx, { filename: "i18n-chat.js" });
 
-  assert.equal(ctx.CollieI18n.t("collie.menuCrewStrip"), "顶部显示派出的 Agent");
-  ctx.CollieI18n.setLang("en");
-  assert.equal(ctx.CollieI18n.t("collie.menuCrewStrip"), "Show spawned agents at the top");
+  assert.equal(ctx.DuomuI18n.t("collie.menuCrewStrip"), "顶部显示派出的 Agent");
+  ctx.DuomuI18n.setLang("en");
+  assert.equal(ctx.DuomuI18n.t("collie.menuCrewStrip"), "Show spawned agents at the top");
   assert.equal(labelSpan.textContent, "Show spawned agents at the top");
-  ctx.CollieI18n.setLang("zh");
+  ctx.DuomuI18n.setLang("zh");
   assert.equal(labelSpan.textContent, "顶部显示派出的 Agent");
 });
 
@@ -333,12 +333,12 @@ test("crewStrip preference persists independently per device, prevents first-pai
   assert.equal(fresh.crewBox.hidden, false);
   assert.equal(fresh.crewBtn.getAttribute("aria-checked"), "true");
 
-  // Desktop toggle writes only collie.crewStrip.desktop
+  // Desktop toggle writes only duomu.crewStrip.desktop
   fresh.shared.toggleCrewStrip();
   assert.equal(fresh.crewBox.hidden, true);
   assert.equal(fresh.crewBtn.getAttribute("aria-checked"), "false");
-  assert.equal(fresh.storage.getItem("collie.crewStrip.desktop"), "false");
-  assert.equal(fresh.storage.getItem("collie.crewStrip.mobile"), null);
+  assert.equal(fresh.storage.getItem("duomu.crewStrip.desktop"), "false");
+  assert.equal(fresh.storage.getItem("duomu.crewStrip.mobile"), null);
 
   // Mobile endpoint remains shown even when desktop is hidden
   fresh.setMobile(true);
@@ -347,22 +347,22 @@ test("crewStrip preference persists independently per device, prevents first-pai
   assert.equal(fresh.crewBtn.getAttribute("aria-checked"), "true");
 
   // First-paint hidden state applies immediately during module init when stored false
-  const preHidden = createRenderHarness({ mobile: true, stored: { "collie.crewStrip.mobile": "false" } });
+  const preHidden = createRenderHarness({ mobile: true, stored: { "duomu.crewStrip.mobile": "false" } });
   assert.equal(preHidden.crewBox.hidden, true);
   assert.equal(preHidden.crewBtn.getAttribute("aria-checked"), "false");
 
   // Cross-tab storage sync ignores the other endpoint's key and reacts to own key & clear
-  preHidden.storage.setItem("collie.crewStrip.desktop", "false");
-  preHidden.fireStorage("collie.crewStrip.desktop");
+  preHidden.storage.setItem("duomu.crewStrip.desktop", "false");
+  preHidden.fireStorage("duomu.crewStrip.desktop");
   assert.equal(preHidden.crewBox.hidden, true);
 
-  preHidden.storage.setItem("collie.crewStrip.mobile", "true");
-  preHidden.fireStorage("collie.crewStrip.mobile");
+  preHidden.storage.setItem("duomu.crewStrip.mobile", "true");
+  preHidden.fireStorage("duomu.crewStrip.mobile");
   assert.equal(preHidden.crewBox.hidden, false);
   assert.equal(preHidden.crewBtn.getAttribute("aria-checked"), "true");
 
-  preHidden.storage.setItem("collie.crewStrip.mobile", "false");
-  preHidden.fireStorage("collie.crewStrip.mobile");
+  preHidden.storage.setItem("duomu.crewStrip.mobile", "false");
+  preHidden.fireStorage("duomu.crewStrip.mobile");
   assert.equal(preHidden.crewBox.hidden, true);
 
   preHidden.storage.clear();
@@ -371,7 +371,7 @@ test("crewStrip preference persists independently per device, prevents first-pai
   assert.equal(preHidden.crewBtn.getAttribute("aria-checked"), "true");
 
   // Hybrid device switching touchMQ updates visibility to match the active device class
-  const hybrid = createRenderHarness({ mobile: false, stored: { "collie.crewStrip.desktop": "true", "collie.crewStrip.mobile": "false" } });
+  const hybrid = createRenderHarness({ mobile: false, stored: { "duomu.crewStrip.desktop": "true", "duomu.crewStrip.mobile": "false" } });
   assert.equal(hybrid.crewBox.hidden, false);
   hybrid.setMobile(true);
   hybrid.touchMQ.fireChange(true);
@@ -400,17 +400,17 @@ test("repeated SSE renders with unchanged workers perform zero #crew DOM rebuild
   assert.equal(h.crewSetCount, 2);
 });
 
-test("clicking the menu toggle closes #collie-menu and invokes toggleCrewStrip", async () => {
+test("clicking the menu toggle closes #duomu-menu and invokes toggleCrewStrip", async () => {
   const docListeners = [];
   let toggleCalls = 0;
-  const menu = { id: "collie-menu", hidden: false };
+  const menu = { id: "duomu-menu", hidden: false };
   const opener = { setAttribute(name, value) { this[name] = value; } };
   const btn = {
     dataset: { act: "crew-strip" },
     closest: (sel) => (sel === "[data-act]" ? btn : null),
   };
   const shared = {
-    $: (sel) => sel === '[data-menu="collie-menu"]' ? opener : { addEventListener() {} },
+    $: (sel) => sel === '[data-menu="duomu-menu"]' ? opener : { addEventListener() {} },
     $$: (sel) => (sel === ".menu" ? [menu] : []),
     trackOverlay() {},
     untrackOverlay() {},
@@ -422,7 +422,7 @@ test("clicking the menu toggle closes #collie-menu and invokes toggleCrewStrip",
     window: null, globalThis: null,
     document: { addEventListener(type, fn) { if (type === "click") docListeners.push(fn); } },
     location: { hash: "#/collie" },
-    collieApp: {
+    duomuApp: {
       register(fn) {
         const g = fn(shared);
         g.next();
@@ -437,7 +437,7 @@ test("clicking the menu toggle closes #collie-menu and invokes toggleCrewStrip",
   vm.runInContext(readWeb("app-menus.js"), ctx, { filename: "app-menus.js" });
 
   for (const fn of docListeners) await fn({ target: btn });
-  assert.equal(menu.hidden, true, "clicking toggle must close #collie-menu");
+  assert.equal(menu.hidden, true, "clicking toggle must close #duomu-menu");
   assert.equal(opener["aria-expanded"], "false");
   assert.equal(toggleCalls, 1, "clicking toggle must invoke toggleCrewStrip once");
 });

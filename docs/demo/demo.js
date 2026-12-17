@@ -1,10 +1,10 @@
-// Collie demo mode: the real web app, driven by made-up data in the browser.
+// Duomu demo mode: the real web app, driven by made-up data in the browser.
 // It replaces fetch("/api/…") and EventSource before app.js loads, so every
 // screen works without a hub. Nothing leaves the page.
 (() => {
   "use strict";
-  window.__collieDemo = true;
-  window.__collieDemoCitations = {
+  window.__duomuDemo = true;
+  window.__duomuDemoCitations = {
     "notes/release-checklist.md#L42-L56": {
       label: "记忆 · 灰度放量清单",
       title: "支付通道灰度放量核对清单",
@@ -130,8 +130,13 @@
     agent({ pane_id: "w4:p1", workspace_id: "w4", name: "agy-1", kind: "agy", status: "waiting", cwd: "/home/alex/code/shop-api", topic: "整理数据库迁移脚本", git: { ...shopMainGit, detached: "b70cd21", branch: undefined }, run: ["", ""] }),
     agent({ pane_id: "w5:p1", workspace_id: "w5", name: "fix-flaky-test", kind: "codex", status: "working", cwd: "/home/alex/code/shop-api/.claude/worktrees/pagination", topic: "修复订单分页测试的偶发失败", git: { worktree: "pagination", branch: "fix/orders-pagination-test-flaky-on-concurrent-writes", prs: [demoPR("shop-api", 418, "merged", "Stabilize the pagination test"), demoPR("shop-api", 425, "open", "Cover concurrent writes")] }, run: ["gpt-6.1-sol", "medium"], context: { used: 48000, window: 272000 } }),
     agent({ pane_id: "w8:p1", workspace_id: "w8", name: "codex-2", kind: "codex", status: "done", cwd: "/home/alex/code/shop-api/.claude/worktrees/orders-index", topic: "给订单列表加复合索引", git: { worktree: "orders-index", branch: "feat/orders-index", prs: [demoPR("shop-api", 429, "draft", "Index pending orders")] }, run: ["gpt-6.1-sol", "high"] }),
+    // Started at the repository root, now working in a linked worktree.
+    agent({ pane_id: "w20:p1", workspace_id: "w20", name: "search-cache", kind: "claude", status: "working", cwd: "/home/alex/code/shop-api", work_dir: "/home/alex/code/shop-api/.claude/worktrees/search-cache", project_path: "/home/alex/code/shop-api", topic: "给商品搜索加缓存层", git: { worktree: "search-cache", branch: "feat/search-cache", prs: [demoPR("shop-api", 431, "open", "Cache product search")] }, run: ["claude-opus-5-5[1m]", "high"] }),
     agent({ pane_id: "w6:p1@macbook", workspace_id: "w6@macbook", name: "release-notes", kind: "claude", status: "done", cwd: "/Users/alex/code/shop-web", topic: "整理 v1.4 发布说明", run: ["sonnet", "low"] }),
     agent({ pane_id: "w9:p1", workspace_id: "w9", name: "codex-3", kind: "codex", status: "idle", cwd: "/home/alex/code/shop-web", topic: "在 Linux 上跑一遍 e2e 回归", git: shopMainGit, run: ["gpt-6.1-sol", "medium"] }),
+    // Just opened, nothing sent yet: they wait on top until their first message.
+    agent({ pane_id: "w16:p1", workspace_id: "w16", name: "claude-2", kind: "claude", status: "idle", cwd: "/home/alex/code/shop-web", fresh: true, run: ["sonnet", "medium"] }),
+    agent({ pane_id: "w17:p1", workspace_id: "w17", name: "codex-4", kind: "codex", status: "idle", cwd: "/home/alex/code/shop-api", fresh: true, run: ["gpt-6.1-sol", "medium"] }),
     // Feishu message-task panes, grouped into the virtual sidebar folder.
     agent({ pane_id: "w10:p1", workspace_id: "w10", name: "larkx-weekly", kind: "claude", status: "working", cwd: "/home/alex/code/shop-web", topic: "整理周报数据并回传群里", run: ["sonnet", "medium"] }),
     agent({ pane_id: "w11:p1", workspace_id: "w11", name: "larkx-orders", kind: "codex", status: "idle", cwd: "/home/alex/code/shop-api", topic: "核对订单导出字段", run: ["gpt-6.1-sol", "medium"] }),
@@ -206,8 +211,8 @@
   const handoverCalls = [];
   // Every attempt including a 409 interrupt gate (which creates nothing).
   const handoverAttempts = [];
-  window.__collieHandoverCalls = handoverCalls;
-  window.__collieHandoverAttempts = handoverAttempts;
+  window.__duomuHandoverCalls = handoverCalls;
+  window.__duomuHandoverAttempts = handoverAttempts;
   const entry = (role, text, o = {}) => ({ id: "e" + (++seq), role, thread: "chat:main", text, at: o.at || new Date().toISOString(), ...o });
   const delivered = (at, machine_name, pane_id, dispatched = false) => ({
     state: dispatched ? "in_session" : "delivered", machine_name, pane_id,
@@ -230,7 +235,7 @@
   const entries = [
     entry("user", "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。\n\n附件：\n/home/alex/.collie/uploads/20261119/a1b2c3-ci-failure.png\n/home/alex/.collie/uploads/20261119/d4e5f6-query-plan.png", { at: ago(15) }),
     entry("collie", "好，分两路并行：\n\n- **fix-flaky-test**（Codex · devbox）查 `TestOrdersPagination` 为什么偶发失败\n- **release-notes**（Claude · macbook）按 v1.3 以来的提交写发布说明\n\n有结果我再告诉你。", { at: ago(14.5) }),
-    entry("event", "派出 fix-flaky-test（codex · devbox）", { tone: "spawn", ref: "fix-flaky-test", at: ago(14) }),
+    entry("event", "派出 fix-flaky-test（codex）", { tone: "spawn", ref: "fix-flaky-test", at: ago(14) }),
     entry("event", "派出 release-notes（claude · macbook）", { tone: "spawn", ref: "release-notes", at: ago(14) }),
     entry("user", "另外首页首屏好像有点慢，有空看看。", { at: ago(7.2) }),
     entry("collie", "顺便问一下，`shop-api/migrations` 整理完了（41 → 33 个文件），那 3 个从没在生产跑过的旧回滚脚本怎么处理？", { at: ago(6.5), options: ["移到 archive 留档", "直接删掉"] }),
@@ -249,7 +254,7 @@
   const autoPickDeadlines = new Map();
   if (autoPickDemo) {
     const autoPickOptions = ["补一轮修清再合（推荐）", "先合入，边角另开", "这次不合"];
-    const fired = entry("collie", "第 3 轮评审的主链路已通过，剩 1 处极端并发边界。可以补一轮修清再合入，也可以先合入再单独跟进；这张是到点后由 Collie 自动选择的示例。", {
+    const fired = entry("collie", "第 3 轮评审的主链路已通过，剩 1 处极端并发边界。可以补一轮修清再合入，也可以先合入再单独跟进；这张是到点后由 Duomu 自动选择的示例。", {
       at: ago(26),
       options: autoPickOptions,
       auto_pick: {
@@ -297,6 +302,115 @@
     }
   }
   const pinnedIds = [entries[1].id];
+  const agoMs = (min) => Date.now() - min * 60000;
+  let bmSeq = 100;
+  const demoBookmarks = workerPreview ? [] : [
+    {
+      id: "bm-1",
+      title: "订单分页稳定排序 SQL 写法",
+      content: "同一秒创建的订单只按 `created_at` 排序，顺序不稳定。已在 `~/code/shop-api/internal/orders/list.go:362-385` 补上 `id DESC` 作为第二排序键：\n\n```go\nconst listSQL = `\n\tSELECT id, user_id, status, total_cents, created_at\n\tFROM orders\n\tWHERE user_id = $1\n\tORDER BY created_at DESC, id DESC\n\tLIMIT $2 OFFSET $3`\n```",
+      excerpt_anchor: "ORDER BY created_at DESC, id DESC",
+      note: "后续列表接口统一加主键兜底排序，避免翻页重复或漏行。",
+      tags: ["sql", "排查"],
+      source_entry_id: "e110",
+      source_topic: "订单分页与发布",
+      source_role: "collie",
+      source_at: agoMs(2.5),
+      source_query: "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。",
+      source_query_entry_id: "e101",
+      source_query_who: "你",
+      selection_mode: "excerpt",
+      pinned: true,
+      created_at: agoMs(2),
+      updated_at: agoMs(2),
+      source_status: "ok",
+      source_query_status: "ok",
+    },
+    {
+      id: "bm-2",
+      title: "v1.4 升级注意事项（配置改名 + Node 22）",
+      content: "发布说明写好了：6 条改动，其中 **配置项改名** 和 **Node 22 起步** 需要在升级说明里提醒。升级指南放在团队文档（https://docs.example.com/shop-web/upgrade-guide-v1-4#node-22，第 2 节）。详见 `~/code/shop-web/CHANGELOG.md`。",
+      excerpt_anchor: "",
+      note: "",
+      tags: ["发布", "升级"],
+      source_entry_id: "e109",
+      source_topic: "订单分页与发布",
+      source_role: "collie",
+      source_at: agoMs(5.5),
+      source_query: "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。",
+      source_query_entry_id: "e101",
+      source_query_who: "你",
+      selection_mode: "full",
+      pinned: true,
+      created_at: agoMs(5),
+      updated_at: agoMs(5),
+      source_status: "ok",
+      source_query_status: "ok",
+    },
+    {
+      id: "bm-3",
+      title: "cart.ttl → cart.expire_after 压测基线",
+      content: "`cart.ttl` 统一改成 `cart.expire_after`（兼容旧字段一个版本）。1020 并发压测跑完了，P99 从 142ms 降到 89ms。",
+      excerpt_anchor: "P99 从 142ms 降到 89ms",
+      note: "灰度放量后对照 89ms 基线验收。",
+      tags: ["压测", "配置"],
+      source_entry_id: "e69",
+      source_topic: "缓存配置与压测",
+      source_role: "collie",
+      source_at: agoMs(60 * 37.5),
+      source_query: "结算页的缓存过期配置是不是要改名？顺便把压测基线跑一下。",
+      source_query_entry_id: "e68",
+      source_query_who: "你",
+      selection_mode: "excerpt",
+      pinned: false,
+      created_at: agoMs(60 * 37),
+      updated_at: agoMs(60 * 37),
+      source_status: "ok",
+      source_query_status: "ok",
+    },
+    {
+      id: "bm-4",
+      title: "COUPON_SCOPE 空购物车 400 根因",
+      content: "`coupon_validator.go` 在空购物车时跳过了 `COUPON_SCOPE` 默认值填充，导致老客户端传空串时返回 400。已经在 `~/code/shop-api/internal/coupons/validator.go` 补上兜底并加了单测。",
+      excerpt_anchor: "",
+      note: "",
+      tags: ["排查"],
+      source_entry_id: "e63",
+      source_topic: "优惠券校验",
+      source_role: "collie",
+      source_at: agoMs(60 * 51.8),
+      source_query: "帮我查一下 shop-api 里优惠券接口 COUPON_SCOPE 校验报错的栈，看看是不是上周迁移改出来的。",
+      source_query_entry_id: "e62",
+      source_query_who: "你",
+      selection_mode: "full",
+      pinned: false,
+      created_at: agoMs(60 * 51),
+      updated_at: agoMs(60 * 51),
+      source_status: "ok",
+      source_query_status: "ok",
+    },
+    {
+      id: "bm-5",
+      title: "首屏大图高优 + 折叠区图片懒加载",
+      content: "首屏大图保留高优先级，折叠区下方的商品卡片全部加上 `loading=\"lazy\"`，首屏体积少了约 30%。",
+      excerpt_anchor: "首屏体积少了约 30%",
+      note: "",
+      tags: ["性能"],
+      source_entry_id: "e75",
+      source_topic: "首页性能优化",
+      source_role: "collie",
+      source_at: agoMs(60 * 25.4),
+      source_query: "商品图片首屏加载有点慢，让 macbook 上的 Claude 改成懒加载试试。",
+      source_query_entry_id: "e74",
+      source_query_who: "你",
+      selection_mode: "excerpt",
+      pinned: false,
+      created_at: agoMs(60 * 25),
+      updated_at: agoMs(60 * 25),
+      source_status: "ok",
+      source_query_status: "ok",
+    },
+  ];
   const pendingSummary = (t) => String(t || "").replace(/```[\s\S]*?```/g, " ").replace(/\[image:[^\]]+\]/g, " ")
     .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1").split("\n")
     .map((l) => l.replace(/^\s*(?:[#>*•\-]+|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim())
@@ -322,15 +436,15 @@
       if (e.role !== "collie" || (!e.options?.length && !e.check) || dismissed.has(e.id)) continue;
       // A fired auto-pick is settled in place and must leave the pending list.
       if (e.auto_pick?.state === "fired") continue;
-      let resolved = false, otherCollie = false;
+      let resolved = false, otherDuomu = false;
       for (let j = i + 1; j < all.length; j++) {
         const next = all[j];
         if (next.role === "user") {
           const reId = next.re?.entry || "";
           if (reId === e.id && (!e.options?.length || next.answer || e.options.includes((next.text || "").trim()))) { resolved = true; break; }
-          if (!reId && !otherCollie && !e.options?.length) { resolved = true; break; }
+          if (!reId && !otherDuomu && !e.options?.length) { resolved = true; break; }
         } else if (next.role === "collie") {
-          otherCollie = true;
+          otherDuomu = true;
         }
       }
       if (!resolved) out.push({ id: e.id, at: e.at, summary: pendingSummary(e.text), ...(e.options?.length ? { options: e.options } : {}), ...(e.check ? { check: true } : {}),
@@ -413,10 +527,10 @@
       { kind: "assistant", text: "整理完了：\n\n- 合并了 6 个只加索引的小脚本，删掉 3 个从没在生产跑过的回滚脚本\n- 从空库升级到最新验证通过（41 → 33 个文件）\n- `migrations/README.md` 写了命名规则和怎么加新脚本" },
     ],
     "w5:p1": [
-      { kind: "user", text: "[collie] 找出 TestOrdersPagination 偶发失败的原因并修好。完成后 collie report。" },
+      { kind: "user", text: "[collie] 找出 TestOrdersPagination 偶发失败的原因并修好。完成后 duomu report。", at: ago(14) },
       { ...tool("Bash", "go test -run TestOrdersPagination -count=50 ./internal/orders", "--- FAIL: 3 of 50"), error: true, tool_failure: "退出码 1" },
       tool("Read", "internal/orders/list.go", "112 lines"),
-      { kind: "assistant", text: "50 次里挂 3 次。测试在同一秒内插入多条订单，而查询只按 `created_at` 排序，同一秒的顺序数据库不保证。加上 `id` 作为第二排序键。" },
+      { kind: "assistant", text: "50 次里挂 3 次。测试在同一秒内插入多条订单，而查询只按 `created_at` 排序，同一秒的顺序数据库不保证。加上 `id` 作为第二排序键。", at: ago(11) },
       { ...tool("Edit", "internal/orders/list.go", "已加上稳定排序"), tool_files: [{
         path: "internal/orders/list.go", added: 1, removed: 1,
         lines: ["@@ -42 +42 @@", "-  ORDER BY created_at DESC", "+  ORDER BY created_at DESC, id DESC"],
@@ -425,24 +539,24 @@
       { ...tool("Bash", "go test -run TestOrdersPagination -count=200 ./internal/orders"), tool_at: Date.now() - 18000 },
     ],
     "w9:p1": [
-      { kind: "user", text: "在 Linux 上跑一遍 e2e 回归，看看暗色模式有没有影响" },
-      { kind: "assistant", text: "先装依赖，再跑全量 e2e。" },
+      { kind: "user", text: "在 Linux 上跑一遍 e2e 回归，看看暗色模式有没有影响", at: ago(25) },
+      { kind: "assistant", text: "先装依赖，再跑全量 e2e。", at: ago(24) },
       tool("Bash", "pnpm install --frozen-lockfile", "Done in 8.2s"),
       tool("Bash", "pnpm test:e2e", "42 passed"),
-      { kind: "assistant", text: "42 个 e2e 用例都过了，暗色模式的改动还没合进来，合并后再跑一次。\n\n| 套件 | 用例 | 结果 |\n|-|-|-|\n| 下单 | 18 | 通过 |\n| 购物车 | 15 | 通过 |\n| 账户 | 9 | 通过 |\n\n报告：https://ci.example.com/shop-web/pipelines/48213/jobs/e2e-linux/artifacts/report/index.html?tab=summary", turn_ms: 281000 },
+      { kind: "assistant", text: "42 个 e2e 用例都过了，暗色模式的改动还没合进来，合并后再跑一次。\n\n| 套件 | 用例 | 结果 |\n|-|-|-|\n| 下单 | 18 | 通过 |\n| 购物车 | 15 | 通过 |\n| 账户 | 9 | 通过 |\n\n报告：https://ci.example.com/shop-web/pipelines/48213/jobs/e2e-linux/artifacts/report/index.html?tab=summary", turn_ms: 281000, at: ago(19) },
     ],
     "w6:p1@macbook": [
-      { kind: "user", text: "[collie] 根据 v1.3..main 的提交写 v1.4 发布说明。完成后 collie report。" },
+      { kind: "user", text: "[collie] 根据 v1.3..main 的提交写 v1.4 发布说明。完成后 duomu report。", at: ago(13) },
       tool("Bash", "git log --oneline v1.3..main", "27 commits"),
       tool("Edit", "CHANGELOG.md", "+38"),
-      { kind: "assistant", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项（配置项 `api_url` 改名为 `api_base`；最低 Node 版本升到 22）。" },
+      { kind: "assistant", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项（配置项 `api_url` 改名为 `api_base`；最低 Node 版本升到 22）。", at: ago(6) },
       { kind: "ask", name: "wrap_up", text: "接下来怎么做？", options: ["再检查一遍", "准备发布"], turn_ms: 420000 },
     ],
     "w1:p1": [
       { kind: "user", text: "[collie] 1 个事件 · 对话 · 订单接口的分页测试偶尔会挂……" },
-      tool("Bash", "collie spawn -kind codex -name fix-flaky-test \"…\"", "spawned fix-flaky-test on devbox"),
-      tool("Bash", "collie spawn -kind claude -machine macbook -name release-notes \"…\"", "spawned release-notes on macbook"),
-      tool("Bash", "collie reply \"好，分两路并行……\"", "ok"),
+      tool("Bash", "duomu spawn -kind codex -name fix-flaky-test \"…\"", "spawned fix-flaky-test on devbox"),
+      tool("Bash", "duomu spawn -kind claude -machine macbook -name release-notes \"…\"", "spawned release-notes on macbook"),
+      tool("Bash", "duomu reply \"好，分两路并行……\"", "ok"),
     ],
   };
   const lives = {
@@ -464,7 +578,7 @@
     Object.assign(demoApproval, {
       sig: "demo-lark-family",
       origin: { ...approvalOrigin, text: "请整理本周订单进展，先读取多维表格里的订单记录，生成一份可核对的表格；字段和统计口径保留原样，发现缺数据或重复记录时先列出来，不要自行补值。整理结果先回到当前任务，不要替我对外发送。" },
-      question: "Collie 需要读取多维表格中的订单记录，核对分页测试失败时的数据。\n\n    lark-cli base +record-list --base-token demo --table-id tbl_orders --limit 50\n\n允许运行这条命令吗？",
+      question: "Duomu 需要读取多维表格中的订单记录，核对分页测试失败时的数据。\n\n    lark-cli base +record-list --base-token demo --table-id tbl_orders --limit 50\n\n允许运行这条命令吗？",
       choices: [{ label: "允许", keys: ["1"] }, { label: "允许，这个会话里不再问", keys: ["2"] },
         { label: "允许，以后 lark-cli base 命令不再问", desc: "可识别的非外发命令跨会话有效；其余仍会询问", family: "lark-cli:base" },
         { label: "不允许，告诉它怎么做", keys: ["3"] }],
@@ -474,7 +588,7 @@
   if (approvalMode === "outbound") {
     Object.assign(demoApproval, {
       sig: "demo-lark-outbound",
-      question: "Collie 准备把已核对的订单测试结论回复到原飞书话题。\n\n    lark-cli im +messages-send --chat-id oc_demo --text \"订单测试结论\"\n\n允许运行这条命令吗？",
+      question: "Duomu 准备把已核对的订单测试结论回复到原飞书话题。\n\n    lark-cli im +messages-send --chat-id oc_demo --text \"订单测试结论\"\n\n允许运行这条命令吗？",
       choices: [{ label: "允许", keys: ["1"] }, { label: "不允许，告诉它怎么做", keys: ["3"] }],
       command_boundary: "outbound",
       screen: "  Would you like to run the following command?\n\n  $ lark-cli im +messages-send --chat-id oc_demo --text \"订单测试结论\"\n\n› 1. Yes, proceed\n  2. Yes, and don't ask again for this command\n  3. No, and tell Codex what to do differently",
@@ -515,11 +629,11 @@
   ];
   if (workerPreview) Object.assign(history[0], { name: endedWorker.name, title: "补齐订单分页回归用例" });
   const extChats = {
-    "h:h1": [{ kind: "user", text: endedWorker.task }, { kind: "assistant", text: "已补齐订单分页的边界用例，回归通过。" }],
-    x1: [{ kind: "user", text: "根据这周的 commit 帮我写周报，分成已完成、进行中、下周计划。" }, { kind: "assistant", text: "**已完成**\n- 订单列表分页修复\n- 迁移脚本整理（41 → 33）\n\n关键修复：\n\n```go\nquery.Offset((page - 1) * size)\n```\n\n**进行中**\n- 首页暗色模式\n\n**下周计划**\n- v1.4 发布" }],
-    x3: [{ kind: "user", text: "排查 Redis 连接泄漏，确认根因后修复并跑回归。" }, { kind: "assistant", text: "已定位到连接池归还路径，正在对照失败请求检查连接生命周期。" }],
-    "cx-7": [{ kind: "user", text: "检查结算页有哪些无障碍问题。" }, { kind: "assistant", text: "找到 4 处：两个按钮缺少可读名称，金额颜色对比度不够，错误提示没有关联到输入框。" }],
-    "cd-2": [{ kind: "user", text: "购物车的状态现在分散在三个 context 里，合并成一个 store。" }, { kind: "assistant", text: "合并完成，三个 context 换成了一个 `useCart` store，组件改动 9 处，测试全部通过。" }],
+    "h:h1": [{ kind: "user", text: endedWorker.task, at: ago(60 * 23) }, { kind: "assistant", text: "已补齐订单分页的边界用例，回归通过。", at: ago(60 * 20) }],
+    x1: [{ kind: "user", text: "根据这周的 commit 帮我写周报，分成已完成、进行中、下周计划。", at: ago(25) }, { kind: "assistant", text: "**已完成**\n- 订单列表分页修复\n- 迁移脚本整理（41 → 33）\n\n关键修复：\n\n```go\nquery.Offset((page - 1) * size)\n```\n\n**进行中**\n- 首页暗色模式\n\n**下周计划**\n- v1.4 发布", at: ago(20) }],
+    x3: [{ kind: "user", text: "排查 Redis 连接泄漏，确认根因后修复并跑回归。", at: ago(5) }, { kind: "assistant", text: "已定位到连接池归还路径，正在对照失败请求检查连接生命周期。", at: ago(1) }],
+    "cx-7": [{ kind: "user", text: "检查结算页有哪些无障碍问题。", at: ago(75) }, { kind: "assistant", text: "找到 4 处：两个按钮缺少可读名称，金额颜色对比度不够，错误提示没有关联到输入框。", at: ago(70) }],
+    "cd-2": [{ kind: "user", text: "购物车的状态现在分散在三个 context 里，合并成一个 store。", at: ago(60) }, { kind: "assistant", text: "合并完成，三个 context 换成了一个 `useCart` store，组件改动 9 处，测试全部通过。", at: ago(55) }],
   };
   const railCurrent = (id) => Array.from({ length: 4 }, (_, i) => [
     { kind: "user", text: `${id} 当前提问 ${i + 1}：核对分页、筛选和滚动定位是否保持一致。` },
@@ -550,7 +664,7 @@
   const activityLogFacts = [
     activityLogFact("al-demo-1", 2, "alert", "res_warn", "warn", "hub", "", "hub 资源预警：可用内存 4.2 GiB / 32.0 GiB (13.1%)，1m 负载 14.8 / 8 核", {
       merged_count: 3,
-      detail: { source: "资源采样", action: "已记录并检查空闲会话，未唤醒 Collie", basis: "发生时采集的资源读数", raw: "可用内存 4.2 GiB / 32.0 GiB (13.1%)；1m 负载 14.80 / 8 核\n过去 45 分钟内同级波动已折叠 3 次" },
+      detail: { source: "资源采样", action: "已记录并检查空闲会话，未唤醒 Duomu", basis: "发生时采集的资源读数", raw: "可用内存 4.2 GiB / 32.0 GiB (13.1%)；1m 负载 14.80 / 8 核\n过去 45 分钟内同级波动已折叠 3 次" },
     }),
     activityLogFact("al-demo-2", 5, "saved", "auto_approve", "ok", "macbook", "release-notes", "自动同意权限申请（release-notes · go test ./...）：Yes and always allow", {
       detail: { source: "权限自动同意", action: "已选择 Yes and always allow", basis: "发生时记录的会话、命令摘要与所选选项", raw: "go test ./internal/orders/... -count=1" },
@@ -562,7 +676,7 @@
       surfaced: "已升级提示主会话状态条", detail: { source: "资源采样", action: "已暂停新派活并检查空闲会话", basis: "发生时采集的资源读数", raw: "可用内存 2.1 GiB / 32.0 GiB (6.6%)；PSI full=18.4" },
     }),
     activityLogFact("al-demo-5", 16, "saved", "quiet_ask", "ok", "macbook", "release-notes", "替 release-notes 完成终端确认：Yes, I trust this folder", {
-      surfaced: "计入「节省的注意力 → 静默代答」", detail: { source: "Collie 代答的终端确认", action: "自动选择 Yes, I trust this folder", basis: "对话记录中的窗格、选项、答案与作答时间", raw: "Yes, I trust this folder" },
+      surfaced: "计入「节省的注意力 → 静默代答」", detail: { source: "Duomu 代答的终端确认", action: "自动选择 Yes, I trust this folder", basis: "对话记录中的窗格、选项、答案与作答时间", raw: "Yes, I trust this folder" },
     }),
     activityLogFact("al-demo-6", 24, "auto", "worker_gc", "info", "hub", "fix-flaky-test", "空闲会话 fix-flaky-test 已无损休眠（下次可原会话续跑）", {
       detail: { source: "空闲休眠回收", action: "关闭终端并保留原会话续跑信息", basis: "休眠成功后记录", raw: "空闲达到回收时限，未发送中的草稿或后台任务" },
@@ -616,7 +730,7 @@
   const demoBookAnswer = "这周读完了 **2 本**，还有 **1 本**在读。摘要没有列出书名。\n\n建议先读完手头这本，再从想读清单里挑下一本。";
   const wb = {
     extensions: [wbFixture],
-    groups: [{ id: "fav", title: "收藏" }, { id: "life", title: "生活" }, { id: "collie", title: "Collie" }],
+    groups: [{ id: "fav", title: "收藏" }, { id: "life", title: "生活" }, { id: "collie", title: "Duomu" }],
     modules: [
       { id: "books", title: "读书", icon: "📚", group: "life", kind: "web", url: "https://example.com/books", embed: "tab", feed: "https://example.com/agent.md", share: "keep", has_token: true, snap_at: later(-600) },
       { id: "ledger", title: "账本", icon: "📒", group: "life", kind: "web", url: "https://example.com/ledger", embed: "tab", feed: "https://example.com/ledger.md", share: "read", sensitive: true, has_token: true },
@@ -653,7 +767,7 @@
       memFile("notes/shop-web.md", "# shop-web\n- 仓库 ~/code/shop-web（macbook），Vite + React，`pnpm dev`\n- 发布说明写在 CHANGELOG.md，按「需要注意 / 改动」两段\n- 首页明暗主题基准图：![首页暗色预览](~/code/shop-web/docs/preview-dark.png)", 60 * 30),
       memFile("notes/agents.md", "# agent 经验\n- Codex 在 devbox 上跑 shop-api 的测试更稳，Claude 偶尔会改错测试本身\n- 界面相关的活给 macbook 上的 Claude\n- macbook 上没装 Antigravity", 60 * 9),
       memFile("notes/machines.md", "# 电脑\n- devbox：Linux，claude / codex / agy 都有\n- macbook：claude、codex；周末常关机", 60 * 24 * 3),
-      memFile("messages.md", "# What Collie recently told the human (written by the hub, oldest first)\n\n- 11-19 09:45 [chat:main] 好，分两路并行：fix-flaky-test 查分页测试，release-notes 写发布说明。\n- 11-19 09:53 [chat:main] shop-api/migrations 整理完了（41 → 33 个文件），那 3 个旧回滚脚本怎么处理？\n- 11-19 09:54 [chat:main] 发布说明写好了：6 条改动，要我直接开 PR 吗？", 5, 2867),
+      memFile("messages.md", "# What Duomu recently told the human (written by the hub, oldest first)\n\n- 11-19 09:45 [chat:main] 好，分两路并行：fix-flaky-test 查分页测试，release-notes 写发布说明。\n- 11-19 09:53 [chat:main] shop-api/migrations 整理完了（41 → 33 个文件），那 3 个旧回滚脚本怎么处理？\n- 11-19 09:54 [chat:main] 发布说明写好了：6 条改动，要我直接开 PR 吗？", 5, 2867),
     ],
   };
   const shopAPI = { id: "shop-api", name: "shop-api" }, shopWeb = { id: "shop-web", name: "shop-web" };
@@ -672,7 +786,7 @@
     "tasks/v1.4-release.md": { status: "waiting", detail: "确认是否直接开 PR", next_at: later(60 * 18), version: 1 },
     "tasks/e2e-linux.md": { status: "review", detail: "核对 3 条截图差异", next_at: later(30), version: 1 },
   };
-  // Mock follow-up deliveries: a scheduled review handed to Collie, plus a
+  // Mock follow-up deliveries: a scheduled review handed to Duomu, plus a
   // queued nudge and one confirmed in the worker's session. All mock data.
   const followupDeliveries = {
     "tasks/e2e-linux.md": [
@@ -790,14 +904,14 @@
       const name = worker?.name || ref.name || ref.token.slice(1), machine = worker?.machine ?? ref.machine ?? "";
       const status = worker?.status || ref.status || "unknown", summary = worker?.last_report || ref.summary || "";
       const statusLabel = { working: "进行中", blocked: "待确认", idle: "空闲", done: "已完成", gone: "已离开" }[status] || status;
-      const show = worker ? `看全文用 collie show ${worker.name}` : "看全文请打开对应会话";
+      const show = worker ? `看全文用 duomu show ${worker.name}` : "看全文请打开对应会话";
       lines.push(`会话 ${ref.token} = ${name} | ${machine || "hub"} | ${statusLabel} | 最近汇报：${summary} | ${show}`);
     }
     return lines.length ? `${text}\n\n[引用上下文]\n${lines.join("\n")}\n[/引用上下文]` : text;
   }
-  function collieSay(text, re, client_id, answer) {
+  function duomuSay(text, re, client_id, answer) {
     const q = re && entries.find((e) => e.id === re);
-    const mine = entry("user", text, { client_id, ...(q ? { re: { entry: q.id, who: "Collie", text: q.text }, ...(answer ? { answer: true } : {}) } : {}) });
+    const mine = entry("user", text, { client_id, ...(q ? { re: { entry: q.id, who: "Duomu", text: q.text }, ...(answer ? { answer: true } : {}) } : {}) });
     mine.receipt = { state: "sending", received: mine.at };
     entries.push(mine);
     pushAll();
@@ -805,11 +919,11 @@
       mine.receipt = delivered(mine.at, "macbook", "w1:p1");
       routerStatus = "working";
       pushAll();
-      collieAnswer(text);
+      duomuAnswer(text);
     }, 650);
     return mine.id;
   }
-  async function collieAnswer(text) {
+  async function duomuAnswer(text) {
     await wait(1400);
     const name = "task-" + ["deps", "tests", "docs", "perf"][demoN++ % 4];
     entries.push(entry("collie", `收到。这件事我交给 **${name}**（Codex · devbox）去做，它会在 \`~/code/shop-api\` 里动手；有结果或需要你拍板时我再说。`));
@@ -835,6 +949,9 @@
   }
   async function promptPane(id, text) {
     (chats[id] ||= []).push({ kind: "user", text });
+    // The first message gives it a log, so it is no longer a fresh session.
+    const sent = agents.find((x) => x.pane_id === id);
+    if (sent) delete sent.fresh;
     setStatus(id, "working"); lives[id] = { status: "working", tail: "Thinking…", meta: "3s" }; pushAll();
     await wait(1800);
     chats[id].push(tool("Read", "README.md", "52 lines"));
@@ -942,7 +1059,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
 
   // ───────────────────────────── extensions (接入, 收件箱)
   const larkx = { manifest_version: 1, id: "larkx", name: "飞书（以你本人身份）", version: "0.4.69", icon_url: "ext-icons/larkx.png", engines: { collie_protocol: 1 }, runtime: { command: "bin/larkx" },
-    description: "用你自己的飞书账号和 agent 对话：扫码登录后，飞书会话出现在收件箱。你在任意会话里发一条以触发词开头的消息，Collie 先给它点个「在做了」，做完以你的名义回复，格式照常显示，末尾带一段尾标。",
+    description: "用你自己的飞书账号和 agent 对话：扫码登录后，飞书会话出现在收件箱。你在任意会话里发一条以触发词开头的消息，Duomu 先给它点个「在做了」，做完以你的名义回复，格式照常显示，末尾带一段尾标。",
     warning: "用的是飞书网页版接口，飞书升级后可能失效；登录状态只存在运行它的那台电脑上；用公司账号前先确认公司规定。",
     contributes: { connector: { id: "larkx", capabilities: ["status", "login", "archive", "actions", "bot_dm_text", "send_images"],
       actions: [
@@ -959,22 +1076,21 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       hide_meego_story: { type: "boolean", title: "Meego 需求同步群不显示", description: "Meego 为需求建的群：群描述是需求链接，群名带「[需求同步群]」。群名太长被截短时也认得出。", default: true, "x-hide": ["tag:meego-story", "name:[需求同步群]"] },
       hide_meego_bug: { type: "boolean", title: "Meego 缺陷同步群不显示", description: "Meego 为缺陷建的群：群描述是缺陷链接，群名带「[缺陷同步群]」。群名太长被截短时也认得出。", default: true, "x-hide": ["tag:meego-issue", "name:[缺陷同步群]"] },
       main_pending_chat: { type: "boolean", title: "私聊和 @我 未读纳入主对话待回复", description: "开启后，飞书单聊未读与群里 @我 的未读会进入主对话顶部待办条和一键清除；普通群未读、免打扰会话不纳入。关闭时主对话不显示任何飞书待办，也不产生相关调用。", default: false, "x-collie-only": true },
-      main_pending_doc: { type: "boolean", title: "文档评论未读纳入主对话待回复", description: "开启后，飞书文档评论未读会进入主对话顶部待办条和一键清除；一键清除勾选文档时只做标已读并同步飞书，不发送任何回复。关闭时不纳入。", default: false, "x-collie-only": true },
-      rule_reaction: { type: "boolean", title: "消息回复规则可以回表情", description: "开启后，执行方式为「回表情」的消息回复规则命中时，以你的身份给这条飞书消息加表情回应。关闭时这类规则只记录命中，不回表情。", default: false, "x-collie-only": true } } } };
+      main_pending_doc: { type: "boolean", title: "文档评论未读纳入主对话待回复", description: "开启后，飞书文档评论未读会进入主对话顶部待办条和一键清除；一键清除勾选文档时只做标已读并同步飞书，不发送任何回复。关闭时不纳入。", default: false, "x-collie-only": true } } } };
   const extData = { trigger: "", other_trigger_enabled: false, other_trigger: "", default_other_trigger: "/aiq", footer: "", default_trigger: "/ai", working_reaction: "", default_working_reaction: "OnIt", default_footer: "🤖 AI 代答，仅供参考 · {agent} · {model} · {elapsed}",
     machines: [{ id: "", name: "hub", os: "linux/amd64", agents: [], local: true, online: true }, { id: "mini", name: "mac-mini", os: "darwin/arm64", agents: ["claude"], online: true }],
-    extensions: [{ manifest: larkx, setting: { id: "larkx", enabled: true, machine: "mini", chosen: true, config: { region: "feishu", self_mention: true, group_topics: true, hide_muted: false, hide_meego_story: true, hide_meego_bug: true, main_pending_chat: false, main_pending_doc: false, rule_reaction: false } },
+    extensions: [{ manifest: larkx, setting: { id: "larkx", enabled: true, machine: "mini", chosen: true, config: { region: "feishu", self_mention: true, group_topics: true, hide_muted: false, hide_meego_story: true, hide_meego_bug: true, main_pending_chat: false, main_pending_doc: false } },
       proc: { state: "running", pid: 4242 }, status: { state: "ok", account: "Alex", account_id: "lark-demo-user" } },
     { manifest: { manifest_version: 1, id: "wechat", label: "微信", name: "微信", version: "1.0.0", icon_url: "ext-icons/wechat.png", engines: { collie_protocol: 1 }, runtime: { builtin: "wechat" },
-      description: "在微信里和 Collie 聊天：扫码绑定一个微信机器人，你私聊它的消息交给 Collie，回复发回微信。用的是腾讯官方接口（iLink），只处理你本人发的消息。",
+      description: "在微信里和 Duomu 聊天：扫码绑定一个微信机器人，你私聊它的消息交给 Duomu，回复发回微信。用的是腾讯官方接口（iLink），只处理你本人发的消息。",
       contributes: { connector: { id: "wechat", login: "qr", capabilities: ["status", "login", "receive", "send"] }, channel: { format: "markdown" } }, permissions: { network: ["*.weixin.qq.com"] },
       configuration: { type: "object", properties: { conversation_name: { type: "string", title: "昵称", default: "微信ClawBot", description: "显示在 Duomu 的微信会话中。留空恢复默认。" } } } },
       setting: { id: "wechat", enabled: true, machine: "" }, proc: { state: "running", pid: 4343 },
       status: { state: "ok", account: "你的微信", account_id: "demo00123456789abcdefghijklm@im.wechat", detail: { "绑定人": "demo00…jklm@im.wechat", "剩余额度": 9, "回复窗口剩余": "22h41m" } } },
     { manifest: { manifest_version: 1, id: "workbench", label: "工作台", name: "工作台", version: "1.0.0", icon_url: "ext-icons/workbench.svg", runtime: { feature: "workbench" },
-      description: "把常用网页和 Duomu 的页面钉在一处，开启后从侧栏底部的田字格进入。每个页面单独决定给不给 agent 看；选「沉淀」的每天存一份快照，Collie 做梦时提炼进记忆。" }, setting: { id: "workbench", enabled: true } },
+      description: "把常用网页和 Duomu 的页面钉在一处，开启后从侧栏底部的田字格进入。每个页面单独决定给不给 agent 看；选「沉淀」的每天存一份快照，Duomu 做梦时提炼进记忆。" }, setting: { id: "workbench", enabled: true } },
     { manifest: { manifest_version: 1, id: "small-model", label: "小模型接入", name: "小模型接入", version: "1.0.0", icon_url: "ext-icons/small-model.svg", runtime: { feature: "small-model" },
-      description: "统一配置轻量小模型提供方（显式选择 OpenAI Chat / OpenAI Responses / Anthropic Messages 协议，不做隐式转换），供飞书等消息扩展先过滤噪音、命中后再交给 Collie 处理。" }, setting: { id: "small-model", enabled: true }, status: { state: "ok", account: "2 个提供方" } }] };
+      description: "统一配置轻量小模型提供方（显式选择 OpenAI Chat / OpenAI Responses / Anthropic Messages 协议，不做隐式转换），供飞书等消息扩展先过滤噪音、命中后再交给 Duomu 处理。" }, setting: { id: "small-model", enabled: true }, status: { state: "ok", account: "2 个提供方" } }] };
   const demoSmallModelProviders = [
     { id: "sm_demo_fast", name: "轻量网关", protocol: "openai_chat", base_url: "https://api.example.invalid/v1", models: ["gpt-luna-mini", "gpt-fast-nano"], default_model: "gpt-luna-mini", has_api_key: true, updated_at: now - 3600e3 },
     { id: "sm_demo_alt", name: "备用推理网关", protocol: "anthropic_messages", base_url: "https://messages.example.invalid/v1", models: ["claude-haiku-fast"], default_model: "claude-haiku-fast", has_api_key: true, updated_at: now - 7200e3 },
@@ -1164,7 +1280,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       .map((it) => ({ ...it, needs_me: it.needs_me && gh.settings[it.kind === "new_issue" ? "new_issues" : it.kind] }));
     return { ...gh, items, count: items.filter((it) => it.needs_me && !it.done_at).length };
   };
-  const docsDemo = window.collieDemoDocs;
+  const docsDemo = window.duomuDemoDocs;
   const docReadBack = () => extData.extensions.find((x) => x.manifest.id === "larkx").setting.config.doc_read_back !== false;
   const inboxConvs = [
     { id: "lark-bot:demo-default/oc_1", ext: "lark-bot", chat: "demo-default/oc_1", label: "飞书机器人", name: "飞书私聊", kind: "dm", last_at: ago(4), preview: "今天有什么要处理？", on: true, owner: true, send_as: "bot", send_media: "all", handler: "collie" },
@@ -1574,6 +1690,63 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       pushAll();
       return json({ ok: true, pinned: !!body.pinned });
     }
+    if (p === "/api/super/bookmarks") {
+      const sortBm = () => [...demoBookmarks].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.created_at - a.created_at));
+      if (method === "GET") return json({ items: sortBm() });
+      const content = String(body.content || "").trim();
+      if (!content) return json({ error: "content is required" }, 400);
+      const mode = body.selection_mode === "excerpt" ? "excerpt" : "full";
+      const plainBm = (s) => String(s || "").replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, " $1 ").replace(/[*`#>]+/g, "").replace(/\s+/g, " ").trim();
+      const dup = body.source_entry_id && demoBookmarks.find((b) => b.source_entry_id === body.source_entry_id && b.selection_mode === mode && plainBm(b.content) === plainBm(content));
+      if (dup) return json({ item: dup, duplicate: true });
+      const now = Date.now();
+      const item = {
+        id: "bm-" + (++bmSeq),
+        title: String(body.title || "").trim() || plainBm(content).slice(0, 34) || "未命名书签",
+        content,
+        excerpt_anchor: String(body.excerpt_anchor || "").trim(),
+        note: String(body.note || "").trim(),
+        tags: Array.isArray(body.tags) ? [...new Set(body.tags.map((x) => String(x || "").replace(/^#/, "").trim()).filter(Boolean))] : [],
+        source_entry_id: String(body.source_entry_id || ""),
+        source_topic: String(body.source_topic || ""),
+        source_role: body.source_role === "user" ? "user" : "collie",
+        source_at: Number(body.source_at) || now,
+        source_query: String(body.source_query || ""),
+        source_query_entry_id: String(body.source_query_entry_id || ""),
+        source_query_who: String(body.source_query_who || ""),
+        selection_mode: mode,
+        pinned: !!body.pinned,
+        created_at: now,
+        updated_at: now,
+        source_status: body.source_entry_id ? "ok" : "missing",
+        source_query_status: body.source_query_entry_id ? "ok" : "",
+      };
+      demoBookmarks.unshift(item);
+      return json({ item, duplicate: false });
+    }
+    if (p.startsWith("/api/super/bookmarks/") && method === "POST") {
+      const rest = p.slice("/api/super/bookmarks/".length);
+      if (rest.endsWith("/delete")) {
+        const id = decodeURIComponent(rest.slice(0, -"/delete".length));
+        const idx = demoBookmarks.findIndex((b) => b.id === id);
+        if (idx < 0) return json({ error: "bookmark not found" }, 404);
+        demoBookmarks.splice(idx, 1);
+        return json({ ok: true });
+      }
+      const id = decodeURIComponent(rest);
+      const item = demoBookmarks.find((b) => b.id === id);
+      if (!item) return json({ error: "bookmark not found" }, 404);
+      if (body.title !== undefined) {
+        const t = String(body.title).trim();
+        if (!t) return json({ error: "title is required" }, 400);
+        item.title = t;
+      }
+      if (body.note !== undefined) item.note = String(body.note).trim();
+      if (Array.isArray(body.tags)) item.tags = [...new Set(body.tags.map((x) => String(x || "").replace(/^#/, "").trim()).filter(Boolean))];
+      if (body.pinned !== undefined) item.pinned = !!body.pinned;
+      item.updated_at = Date.now();
+      return json({ item });
+    }
     if (p === "/api/super/read") {
       if (method === "POST" && entries.some((e) => isTalk(e) && e.id === body.id) && Number(body.id.slice(1)) > Number(readID.slice(1))) {
         readID = body.id;
@@ -1735,7 +1908,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/ext/lark-bot/personal") {
       const id = body.bot_id || q.get("bot_id"), current = botPersonal.get(id) || {};
-      if (body.action === "begin") { current.challenge = "Collie-demo"; current.conversation = body.conversation; }
+      if (body.action === "begin") { current.challenge = "Duomu-demo"; current.conversation = body.conversation; }
       if (body.action === "verify") { delete current.challenge; current.linked = current.enabled = true; }
       if (body.action === "enable" || body.action === "disable") current.enabled = body.action === "enable";
       botPersonal.set(id, current);
@@ -1868,7 +2041,10 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
             : { state: "off" }];
         }));
       const convs = inboxConvs.map(demoConv).sort((a, b) => b.last_at.localeCompare(a.last_at) || a.id.localeCompare(b.id));
-      return json({ convs, trigger: extData.trigger || "/ai", read_back: {}, doc_read_back: docReadBack(), channel_sync: channelSync,
+      const iconURLs = Object.fromEntries(extData.extensions
+        .map(({ manifest }) => [manifest.id, manifest.icon_url]).filter(([, icon]) => icon));
+      return json({ convs, trigger: extData.trigger || "/ai", read_back: {}, doc_read_back: docReadBack(),
+        icon_urls: iconURLs, channel_sync: channelSync,
         channels: { github: { label: "GitHub", on: ghExt.setting.enabled, can_read: true, read_back: !!ghExt.setting.config?.read_back, view: ghExt.setting.enabled ? ghView() : undefined } } });
     }
     if (p.startsWith("/api/inbox/channel/github/")) {
@@ -1983,7 +2159,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/inbox/draft" && method === "POST") {
       const c = inboxConvs.find((x) => x.id === body.id);
-      if (c?.owner || c?.ext === "wechat") return json({ error: "微信会话不支持 AI 帮回，请直接发送或发给 Collie" }, 400);
+      if (c?.owner || c?.ext === "wechat") return json({ error: "微信会话不支持 AI 帮回，请直接发送或发给 Duomu" }, 400);
       const hint = String(body.hint || "").trim();
       const tone = String(body.tone || "");
       await wait(160);
@@ -1999,7 +2175,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       } else {
         draft = hint ? `收到，${hint}，有进展我第一时间同步。` : `收到，${c?.name || "这边"}的消息我已看到，稍后确认完细节再同步你。`;
       }
-      return json({ id: "d" + (++seq), status: "done", via: "Collie", draft });
+      return json({ id: "d" + (++seq), status: "done", via: "Duomu", draft });
     }
     if (p === "/api/super/watches") {
       if (method === "POST") {
@@ -2151,9 +2327,9 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/feedback" && method === "POST") {
       const linked = body.entry && entries.find((e) => e.id === body.entry);
       const mine = entry("user", `[反馈] ${body.description}`, { client_id: body.client_id,
-        ...(linked ? { re: { entry: linked.id, who: "Collie", text: linked.text } } : {}) });
+        ...(linked ? { re: { entry: linked.id, who: "Duomu", text: linked.text } } : {}) });
       entries.push(mine);
-      window.__collieDemoFeedback = body;
+      window.__duomuDemoFeedback = body;
       const trigger = "t-demo-feedback-" + seq;
       pushAll();
       setTimeout(() => {
@@ -2164,7 +2340,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/say") {
       const text = demoExpandMentions(body.text || "", body.mentions);
-      return json({ ok: true, entry: collieSay(text, body.re, body.client_id, !!body.answer), trigger: "t-demo-say", text });
+      return json({ ok: true, entry: duomuSay(text, body.re, body.client_id, !!body.answer), trigger: "t-demo-say", text });
     }
     if (p === "/api/wb/asks" && method === "POST") {
       let ask = [...wbAsks.values()].find((item) => item.clientID === body.client_id);
@@ -2300,7 +2476,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const headers = { "Content-Type": "application/octet-stream", "X-File-Kind": dl ? "download" : kind,
           "X-File-Size": String(blob.size), "X-File-Path": encodeURIComponent(path), ...dlHead(path.split("/").pop()) };
         if (method === "HEAD") {
-          const version = await window.collieFileQuotes.version(blob);
+          const version = await window.duomuFileQuotes.version(blob);
           if (version) headers["X-File-Version"] = version;
           return new Response(null, { headers });
         }
@@ -2560,7 +2736,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/aside" && method === "POST") {
       await wait(900);
-      return json({ reply: `（演示）关于「${String(body.quote).slice(0, 24)}…」：真实环境里由 Collie 的调度模型只读回答，不调用工具，也不会写进原会话。`, model: "" });
+      return json({ reply: `（演示）关于「${String(body.quote).slice(0, 24)}…」：真实环境里由 Duomu 的调度模型只读回答，不调用工具，也不会写进原会话。`, model: "" });
     }
     if (p === "/api/handover/preview" && method === "POST") {
       const source = handoverSource(body);

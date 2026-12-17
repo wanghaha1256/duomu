@@ -1,5 +1,5 @@
 /* Duomu — Pure-Local Reply Share Card Studio (zero external dependencies)
-   Renders Collie replies into 2x Retina PNGs entirely in the browser via Canvas 2D,
+   Renders Duomu replies into 2x Retina PNGs entirely in the browser via Canvas 2D,
    with auto-sanitization, click-to-redact pixel masking, 4-skin x light/dark sync,
    Duomu rich-block rendering (kpi, timeline, callout, tables, code, math, details,
    mermaid/svg/image capture with clean fallback), and Safari-safe clipboard copy. */
@@ -33,8 +33,8 @@
         : m
     )));
   const tx = (key, zh, vars) => (
-    globalThis.CollieI18n
-      ? globalThis.CollieI18n.t(key, vars, zh)
+    globalThis.DuomuI18n
+      ? globalThis.DuomuI18n.t(key, vars, zh)
       : interp(zh, vars)
   );
 
@@ -335,6 +335,13 @@
       || /^(?:GET|POST|PUT|PATCH|DELETE)\s+\/\S+/.test(c);
   }
 
+  function isValidInlineDollar(str, startIdx, endIdx, inner) {
+    if (!inner || /\s/.test(inner[0]) || /\s/.test(inner[inner.length - 1])) return false;
+    if (startIdx > 0 && /[A-Za-z0-9_$\\]/.test(str[startIdx - 1])) return false;
+    if (endIdx < str.length && /[A-Za-z0-9_${]/.test(str[endIdx])) return false;
+    return window.duomuMarkdownMath.isInlineDollarMath(inner);
+  }
+
   function tokenizeInline(raw, sanitize = false) {
     const s = String(raw ?? "");
     if (!s) return [];
@@ -354,6 +361,10 @@
       }
     };
     while ((m = re.exec(s)) !== null) {
+      if (m[13] !== undefined && !isValidInlineDollar(s, m.index, re.lastIndex, m[13])) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
       const pre = m.index > last ? s.slice(last, m.index) : "";
       const isValueSlot = m[1] !== undefined || m[3] !== undefined || m[4] !== undefined || m[6] !== undefined
         || m[8] !== undefined || m[9] !== undefined || m[10] !== undefined || m[11] !== undefined
@@ -927,7 +938,7 @@
       replyOnlyIds: [targetId],
       defaultMultiIds,
       topic,
-      assistantName: String(ctx?.assistantName || "Collie").trim() || "Collie",
+      assistantName: String(ctx?.assistantName || "Duomu").trim() || "Duomu",
       userLabel: String(ctx?.userLabel || tx("shareCard.userSelf", "我")).trim() || tx("shareCard.userSelf", "我"),
       msgEl: ctx?.msgEl || null,
     };
@@ -1473,8 +1484,8 @@
         const meta = !model.hideUser ? `<div class="sc-msg-meta"><span class="sc-msg-meta-who">${esc(msg.author)}</span>${msg.time ? `<span>${esc(msg.time)}</span>` : ""}</div>` : "";
         return `<section class="sc-msg-user">${meta}<div class="sc-user-bubble">${msg.blocks.map((b) => buildDomBlockHtml(b, model, mediaMap)).join("")}</div></section>`;
       }
-      return `<section class="sc-msg-collie">
-        ${model.scopeMode === "block" ? "" : `<div class="sc-collie-head">
+      return `<section class="sc-msg-duomu">
+        ${model.scopeMode === "block" ? "" : `<div class="sc-duomu-head">
           <span class="sc-avatar">${duomuMarkSvg(pal.fg)}</span>
           <span class="sc-msg-meta-who">${esc(msg.author)}</span>
           ${msg.time ? `<span class="sc-card-date">${esc(msg.time)}</span>` : ""}
@@ -2670,7 +2681,7 @@
           if (state.mediaCache.has(cacheKey)) continue;
           if (blk.mediaKind === "mermaid") {
             const frame = mermaidFrames[blk.mediaIndex];
-            const exporter = globalThis.collieRichViewer?.frameSVG;
+            const exporter = globalThis.duomuRichViewer?.frameSVG;
             if (frame && typeof exporter === "function") {
               tasks.push((async () => {
                 try {
@@ -2735,6 +2746,7 @@
     box.hidden = !show;
     if (!show) return;
     if (hint) hint.textContent = tx("shareCard.multiHint", "勾选要收入分享图的相邻消息（最多 {max} 条）", { max: MAX_MULTI_SELECT });
+    const restore = globalThis.duomuViewState?.captureViewState(list, { focusAttrs: ["data-sc-pick"] });
     list.innerHTML = state.bundle.candidates.map((e) => {
       const id = entryIdOf(e);
       const checked = state.multiSelectedIds.has(id);
@@ -2746,6 +2758,7 @@
         <span class="sc-multi-snip">${esc(snippetOf(e))}</span>
       </label>`;
     }).join("");
+    restore?.();
   }
 
   function syncModalTexts(modal) {
@@ -2934,9 +2947,11 @@
         const domModel = state.editMode === "trim"
           ? buildRenderModel(state.bundle, { ...state, includeDeleted: true })
           : exportModel;
+        const restore = globalThis.duomuViewState?.captureViewState(liveCard, { focusAttrs: ["data-rid", "data-restore-id"] });
         liveCard.dataset.mode = state.editMode;
         liveCard.style.setProperty("--sc-card-w", `${state.cardWidth}px`);
         liveCard.innerHTML = buildDomCardHtml(domModel, pal, state.mediaCache);
+        restore?.();
       }
     }
 
@@ -3236,7 +3251,7 @@
         });
       });
     }
-    globalThis.CollieI18n?.onChange?.(() => {
+    globalThis.DuomuI18n?.onChange?.(() => {
       if (modal.open) renderPreview({ skipMediaCapture: true });
     });
   }
@@ -3348,6 +3363,6 @@
     },
   };
 
-  if (typeof window !== "undefined") window.collieShareCard = api;
-  globalThis.collieShareCard = api;
+  if (typeof window !== "undefined") window.duomuShareCard = api;
+  globalThis.duomuShareCard = api;
 })();
