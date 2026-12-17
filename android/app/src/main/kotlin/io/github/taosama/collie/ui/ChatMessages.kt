@@ -114,7 +114,7 @@ internal fun MessageRow(
                             onLongClick = if (canQuote && !expanded) quote else null)
                         .padding(horizontal = if (mine) 12.dp else 0.dp, vertical = if (mine) 6.dp else 1.dp),
                 ) {
-                    if (line.quote.isNotBlank()) {
+                    if (line.role != "collie" && line.quote.isNotBlank()) {
                         Text("↳ " + line.quote, maxLines = 2, color = c.fg3,
                             style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(3.dp))

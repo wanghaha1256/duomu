@@ -14,6 +14,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.testTag
@@ -68,6 +73,16 @@ internal fun drawerOrder(previous: List<String>, current: List<TopicCard>): List
     return previous.mapNotNull { byName.remove(it) } + byName.values
 }
 
+// Let Material handle the sheet and its header. Only claim downward motion
+// left over after the expanded list has reached its first item.
+internal class TopicListScroll(private val expanded: () -> Boolean) : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        if (expanded() && available.y > 0f) Offset(0f, available.y) else Offset.Zero
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+        if (expanded() && available.y > 0f) Velocity(0f, available.y) else Velocity.Zero
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
@@ -79,11 +94,9 @@ internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
     var order by remember { mutableStateOf(emptyList<String>()) }
     val ordered = remember(ws.repo.cards, order) { drawerOrder(order, ws.repo.cards) }
     SideEffect { order = ordered.map { it.name } }
-    // Once expanded, only the list owns vertical drag and fling. In particular its
-    // unconsumed velocity at the top must not pull the sheet back to half height.
+    val listScroll = remember(sheet) { TopicListScroll { sheet.currentValue == SheetValue.Expanded } }
     ModalBottomSheet(
         onDismissRequest = close, sheetState = sheet, containerColor = collieColors.bg,
-        sheetGesturesEnabled = sheet.currentValue != SheetValue.Expanded,
     ) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).padding(horizontal = 18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -104,7 +117,10 @@ internal fun TopicDrawer(ws: ChatWorkspace, close: () -> Unit) {
             val (history, active) = cards.partition {
                 it.state == "done" && it.pending.isEmpty() && it.unread == 0
             }
-            LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag("topic-list"), state = list) {
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f).nestedScroll(listScroll).testTag("topic-list"),
+                state = list,
+            ) {
                 val visible = if (query.isNotBlank()) cards else active
                 fun androidx.compose.foundation.lazy.LazyListScope.topicRows(rows: List<TopicCard>) {
                     items(rows, key = { "topic:" + it.name }) { card ->

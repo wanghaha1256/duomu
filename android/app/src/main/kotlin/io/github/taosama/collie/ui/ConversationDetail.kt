@@ -67,20 +67,17 @@ internal fun TopicMessage(
                     HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
                 }
             }
-            val assistant = line.role == "collie"
-            if (assistant && ws.foldedReplies[line.id] == true) {
-                FoldedReply(line, line.id in ws.repo.pending) { ws.foldedReplies.remove(line.id) }
-                return@Column
-            }
-            Row(Modifier.fillMaxWidth()) {
-                Box(Modifier.weight(1f)) {
-                    MessageRow(ws, line, highlighted, !draft.sending, showReceipt = showProcess,
-                        quote = { draft.quote = line },
-                        detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
-                            else ws.open(NativePage(Section.MESSAGE, line.id)) })
+            if (line.role == "collie") {
+                val folded = ws.foldedReplies[line.id] == true
+                ReplyHeader(line, folded, line.id in ws.repo.pending) {
+                    if (folded) ws.foldedReplies.remove(line.id) else ws.foldedReplies[line.id] = true
                 }
-                if (assistant) FoldReplyButton(line.id) { ws.foldedReplies[line.id] = true }
+                if (folded) return@Column
             }
+            MessageRow(ws, line, highlighted, !draft.sending, showReceipt = showProcess,
+                quote = { draft.quote = line },
+                detail = { if (line.decision) Routes.decision(line.id)?.let(navigate)
+                    else ws.open(NativePage(Section.MESSAGE, line.id)) })
             val readingTopic = !ws.topic.isNullOrEmpty()
             if (showProcess || readingTopic) InlineDecision(ws, line, navigate)
             if (showProcess) WorkerLinks(ws, line)

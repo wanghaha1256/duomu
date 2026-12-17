@@ -2,6 +2,7 @@ package io.github.taosama.collie.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,29 +22,35 @@ internal fun replySummary(line: ChatLine): String =
         .firstOrNull { it.isNotBlank() }?.take(160)?.replace("**", "")
         ?: line.files.firstOrNull()?.name ?: "查看回复"
 
+// The header owns the entire toggle target. The body remains full width and keeps
+// its own tap, long-press, text selection and swipe-to-quote gestures.
 @Composable
-internal fun FoldedReply(line: ChatLine, pending: Boolean, expand: () -> Unit) {
+internal fun ReplyHeader(line: ChatLine, folded: Boolean, pending: Boolean, toggle: () -> Unit) {
+    val action = if (folded) "展开回复" else "收起回复"
+    val tag = if (folded) "expand" else "fold"
     Row(
-        Modifier.fillMaxWidth().testTag("expand:${line.id}").heightIn(min = 44.dp)
-            .clickable(role = Role.Button, onClick = expand)
-            .semantics { contentDescription = "展开回复" },
+        Modifier.fillMaxWidth().testTag("$tag:${line.id}")
+            .clickable(role = Role.Button, onClick = toggle)
+            .semantics { contentDescription = action }
+            .heightIn(min = 28.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(replySummary(line), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodyMedium, color = collieColors.fg2)
-        Text(if (pending) "待确认 · 展开" else "展开",
-            style = MaterialTheme.typography.labelLarge, color = collieColors.info)
-        DisclosureChevron()
-    }
-}
-
-@Composable
-internal fun FoldReplyButton(id: String, fold: () -> Unit) {
-    // Compact visual control with Compose's expanded minimum touch target.
-    Box(Modifier.size(width = 22.dp, height = 28.dp).testTag("fold:$id")
-        .clickable(role = Role.Button, onClick = fold)
-        .semantics { contentDescription = "收起回复" }, contentAlignment = Alignment.Center) {
-        Box(Modifier.rotate(-90f)) { DisclosureChevron() }
+        Box(Modifier.testTag("chevron:${line.id}").rotate(if (folded) 0f else 90f)) {
+            DisclosureChevron()
+        }
+        when {
+            folded -> {
+                Text(replySummary(line), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium, color = collieColors.fg2)
+                Text(if (pending) "待确认 · 展开" else "展开",
+                    style = MaterialTheme.typography.labelLarge, color = collieColors.info)
+            }
+            line.quote.isNotBlank() -> Text(
+                "↳ " + line.quote, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall, color = collieColors.fg3,
+            )
+            else -> HorizontalDivider(Modifier.weight(1f), color = collieColors.line)
+        }
     }
 }

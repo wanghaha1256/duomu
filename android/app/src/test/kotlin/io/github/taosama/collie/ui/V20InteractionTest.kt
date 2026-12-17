@@ -77,7 +77,11 @@ class V20InteractionTest {
         compose.onNodeWithText("新摘要").assertExists()
         compose.onNodeWithTag("expand:e44").performClick()
         compose.onNodeWithText("新正文", true).assertExists()
-        compose.onNodeWithTag("body:e45").assertExists()
+        // Restoring a multiline reply can move the next row below the lazy viewport.
+        compose.runOnIdle { assertTrue(ws.foldedReplies.isEmpty()) }
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(45)
+        compose.onNodeWithTag("body:e45").assertIsDisplayed()
+        compose.onNodeWithText("详细回复 45", substring = true).assertIsDisplayed()
     }
 
     @Test fun summariesSupportAttachmentOnlyRepliesAndBlankLines() {
