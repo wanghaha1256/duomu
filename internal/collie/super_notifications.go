@@ -20,6 +20,7 @@ func (sp *Super) queueNotifyLocked(e *Entry) {
 	case e.Ask != nil: // a dialog's screen stays on the page
 		n.decision, n.task, n.options, n.pane, n.sig = e.ID, entryTask(e), e.Ask.Choices, e.Ask.Pane, e.Ask.Sig
 	case isDecision(e):
+		n.replyDecision = true
 		n.decision, n.task, n.summary = e.ID, entryTask(e), pendingSummary(e.Text, nil)
 	case e.Tone == toneRemind:
 		n.remind = e.Ref
@@ -50,7 +51,7 @@ func (sp *Super) addResourceAlertEntryLocked(text, tag string) *Entry {
 
 // A notice is one thing to tell you: what Collie said (and what about), or
 // what needs you. One that needs you is a decision: it says whose it is and
-// what it needs (line), and links to it; the text stays on the page.
+// what it needs (line), and links to it. Dialog screens stay on the page.
 type notice struct {
 	tone, text      string
 	re              *Quote
@@ -59,7 +60,8 @@ type notice struct {
 	decision        string // the entry that announced it
 	task            string // the worker it is about, or Collie
 	link            string // set when it goes out
-	summary         string // a --opt/--check message's first line
+	replyDecision   bool   // only --opt/--check replies may show their full text and choices
+	summary         string // compact preview for push and webhooks
 	pane            string // a dialog's pane
 	sig             string // the dialog shown when the notice was made
 	remind          string // the daily reminder: the oldest thing it lists

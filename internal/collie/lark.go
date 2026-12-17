@@ -123,11 +123,23 @@ func larkSend(ns []notice, link string) error {
 		}
 		return nil
 	}
-	err := send("--msg-type", "interactive", "--content", larkCard(ns, jumpLink))
+	// A 20-second batch can contain several long decisions. Account for
+	// JSON string escaping and leave room for the message envelope.
+	card := larkCard(ns, jumpLink)
+	encoded, _ := json.Marshal(card)
+	var err error
+	if len(encoded) <= 28*1024 {
+		err = send("--msg-type", "interactive", "--content", card)
+	} else if len(ns) > 1 {
+		mid := len(ns) / 2
+		return errors.Join(larkSend(ns[:mid], link), larkSend(ns[mid:], link))
+	} else {
+		err = errors.New("card exceeds message budget")
+	}
 	if err == nil {
 		return nil
 	}
-	text := noticesText(ns)
+	text := larkFallbackText(ns)
 	if jumpLink != "" {
 		text += "\n\n打开 Collie：" + jumpLink
 	}
@@ -196,15 +208,59 @@ func larkCard(ns []notice, link string) string {
 	return strings.TrimSuffix(buf.String(), "\n")
 }
 
-// larkDecision is a decision in the card: whose it is and what it needs, and
-// a button to the page where it is settled. What the agent's screen says
-// stays there, behind the sign-in.
+// Keep the preview short for chat lists and push. In the opened card,
+// show the original Markdown and keep choices literal, even after a code fence.
+func larkReplyParts(n notice) (heading, body, choices string) {
+	heading = n.task + " 需要你看一下"
+	if len(n.options) > 0 {
+		heading = n.task + " 需要你选"
+		choices = "• " + strings.Join(n.options, "\n• ")
+	}
+	const maxBodyBytes = 3000
+	body = clip(n.text, maxBodyBytes)
+	if len(strings.TrimSpace(n.text)) > maxBodyBytes {
+		body += "（后文已省略）"
+	}
+	return heading, body, choices
+}
+
+// Webhooks and terminal dialogs still use the compact notification text.
+func larkFallbackText(ns []notice) string {
+	var parts []string
+	for _, n := range ns {
+		if !n.replyDecision {
+			parts = append(parts, noticesText([]notice{n}))
+			continue
+		}
+		heading, body, choices := larkReplyParts(n)
+		t := n.label() + "：" + heading + "\n" + body
+		if choices != "" {
+			t += "\n" + choices
+		}
+		if n.link != "" {
+			t += "\n去处理：" + larkJumpURL(n.link)
+		}
+		parts = append(parts, t)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 func larkDecision(n notice) []any {
-	t := "**" + larkEscape(n.line()) + "**"
-	if n.summary != "" {
-		t += "\n<font color='grey'>" + larkEscape(n.summary) + "</font>"
+	var t, choices string
+	if n.replyDecision {
+		heading, body, opts := larkReplyParts(n)
+		t = "**" + larkEscape(heading) + "**\n" + body
+		choices = opts
+	} else {
+		// Never include a terminal dialog's screen or expand its choices.
+		t = "**" + larkEscape(n.line()) + "**"
 	}
 	els := []any{map[string]any{"tag": "markdown", "content": t}}
+	if choices != "" {
+		els = append(els, map[string]any{"tag": "div", "text": map[string]string{
+			"tag": "plain_text", "content": choices,
+		}})
+	}
 	if n.link != "" {
 		els = append(els, larkButton("去处理", "primary", larkJumpURL(n.link)))
 	}
