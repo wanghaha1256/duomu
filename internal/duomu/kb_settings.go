@@ -4,10 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// Independent KV documents keep the knowledge-base experiment out of the
+// Independent KV documents keep the knowledge base out of the
 // general Settings blob: saving unrelated settings must never reset the KB
 // toggle, and the rules document carries its own version so collection rules
 // and the on/off switch cannot overwrite each other.
@@ -101,6 +102,7 @@ const (
 	kbRuleBot             = "bot"
 	kbRuleOfficial        = "official"
 	kbRuleMuted           = "muted"
+	kbRuleTopicGroup      = "topic_group"
 	kbRuleCollapsed       = "collapsed"
 	kbRuleDone            = "done"
 	kbRuleCommentMentions = "comment_mentions"
@@ -113,21 +115,22 @@ func defaultKBRules() kbRules {
 		Version: 0,
 		ChatLayers: [][]string{
 			{kbRuleMentions, kbRuleMine}, {kbRuleDM}, {kbRuleGroup}, {kbRuleBot},
-			{kbRuleOfficial}, {kbRuleMuted}, {kbRuleCollapsed}, {kbRuleDone},
+			{kbRuleOfficial}, {kbRuleMuted}, {kbRuleTopicGroup}, {kbRuleCollapsed}, {kbRuleDone},
 		},
 		DocLayers: [][]string{
 			{kbRuleMentions, kbRuleCommentMentions}, {kbRuleAuthored}, {kbRuleViewed},
 		},
 		ChatRules: map[string]kbChatRule{
-			kbRuleMentions:  {Enabled: true, IncludeAll: true},
-			kbRuleMine:      {Enabled: true, Context: kbMineContextDefault},
-			kbRuleDM:        {Enabled: true},
-			kbRuleGroup:     {Enabled: false},
-			kbRuleBot:       {Enabled: false},
-			kbRuleOfficial:  {Enabled: false},
-			kbRuleMuted:     {Enabled: false},
-			kbRuleCollapsed: {Enabled: false},
-			kbRuleDone:      {Enabled: false},
+			kbRuleMentions:   {Enabled: true, IncludeAll: true},
+			kbRuleMine:       {Enabled: true, Context: kbMineContextDefault},
+			kbRuleDM:         {Enabled: true},
+			kbRuleGroup:      {Enabled: false},
+			kbRuleBot:        {Enabled: false},
+			kbRuleOfficial:   {Enabled: false},
+			kbRuleMuted:      {Enabled: false},
+			kbRuleTopicGroup: {Enabled: false},
+			kbRuleCollapsed:  {Enabled: false},
+			kbRuleDone:       {Enabled: false},
 		},
 		DocRules: map[string]kbDocRule{
 			kbRuleMentions:        {Enabled: true},
@@ -155,6 +158,7 @@ func loadKBRules(db *sql.DB) (kbRules, error) {
 	if rules.ChatRules == nil || rules.DocRules == nil || len(rules.ChatLayers) == 0 || len(rules.DocLayers) == 0 {
 		return defaultKBRules(), fmt.Errorf("knowledge-base rules are missing layers or rules")
 	}
+	rules.addTopicGroupRule()
 	if rules.Retention.TextDays <= 0 {
 		rules.Retention.TextDays = kbDefaultTextDays
 	}
@@ -162,6 +166,21 @@ func loadKBRules(db *sql.DB) (kbRules, error) {
 		rules.Retention.AttachmentDays = kbDefaultAttachmentDays
 	}
 	return rules, nil
+}
+
+// addTopicGroupRule inserts the new layer between the two legacy anchors
+// even when their priority was reversed. Existing layers keep their order.
+func (r *kbRules) addTopicGroupRule() {
+	index := len(r.ChatLayers)
+	for i, layer := range r.ChatLayers {
+		if slices.Contains(layer, kbRuleTopicGroup) {
+			return
+		}
+		if index == len(r.ChatLayers) && (slices.Contains(layer, kbRuleMuted) || slices.Contains(layer, kbRuleCollapsed)) {
+			index = i + 1
+		}
+	}
+	r.ChatLayers = slices.Insert(r.ChatLayers, index, []string{kbRuleTopicGroup})
 }
 
 func kbKVString(db *sql.DB, key string) (string, error) {
@@ -199,24 +218,36 @@ type kbSettingsUpdate struct {
 // saveSettingsUpdate validates, merges omitted optional switches from the
 // current settings document, persists and publishes the result inside one
 // engine-lock critical section.
-func (e *kbEngine) saveSettingsUpdate(in kbSettingsUpdate) (saved kbSettings, turningOn, turningOff bool, err error) {
+func (e *kbEngine) saveSettingsUpdate(enabled bool, in *kbSettingsUpdate, toggleBlocked error, persist func(kbSettings) error) (kbSettings, bool, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	current := e.settings
-	if in.Version != current.Version {
+	if in != nil && in.Version != current.Version {
 		return current, false, false, errKBSettingsConflict
 	}
+	toggled := current.Enabled != enabled
+	if toggled && toggleBlocked != nil {
+		return current, false, false, toggleBlocked
+	}
+	if !toggled && in == nil {
+		return current, false, false, nil
+	}
 	next := current
-	next.Enabled = in.Enabled
-	next.AutoFade = in.AutoFade
-	next.Version = current.Version + 1
-	if in.AutoDedupe != nil {
-		next.AutoDedupe = *in.AutoDedupe
+	next.Enabled = enabled
+	next.Version++
+	if in != nil {
+		next.AutoFade = in.AutoFade
+		if in.AutoDedupe != nil {
+			next.AutoDedupe = *in.AutoDedupe
+		}
+		if in.BackfillDistill != nil {
+			next.BackfillDistill = *in.BackfillDistill
+		}
 	}
-	if in.BackfillDistill != nil {
-		next.BackfillDistill = *in.BackfillDistill
+	if !toggled {
+		persist = nil
 	}
-	return e.commitSettingsLocked(next)
+	return e.commitSettingsLocked(next, persist)
 }
 
 // saveSettings validates, persists and publishes one settings document inside
@@ -239,12 +270,17 @@ func (e *kbEngine) saveSettings(in kbSettings) (saved kbSettings, turningOn, tur
 	next.ProviderID = current.ProviderID
 	next.Model = current.Model
 	next.Machine = current.Machine
-	return e.commitSettingsLocked(next)
+	return e.commitSettingsLocked(next, nil)
 }
 
-func (e *kbEngine) commitSettingsLocked(next kbSettings) (saved kbSettings, turningOn, turningOff bool, err error) {
+func (e *kbEngine) commitSettingsLocked(next kbSettings, persist func(kbSettings) error) (saved kbSettings, turningOn, turningOff bool, err error) {
 	current := e.settings
-	if err = kbPutKV(e.db, kbSettingsKey, next); err != nil {
+	if persist != nil {
+		err = persist(next)
+	} else {
+		err = kbPutKV(e.db, kbSettingsKey, next)
+	}
+	if err != nil {
 		return current, false, false, err
 	}
 	turningOn = next.Enabled && !e.settings.Enabled

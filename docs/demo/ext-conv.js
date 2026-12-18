@@ -11,7 +11,7 @@
   function create(deps) {
     const {
       esc, hhmm, fullTime, md, workerHref, ico, logo,
-      extLabel, kindLabel, outLine, dayLabel, avatar, SQUARE,
+      extLabel, kindLabel, outLine, dayLabel, avatar, avatarImage, SQUARE,
     } = deps;
 
     function convPreviewHTML(d, linkedStatus) {
@@ -40,6 +40,10 @@
       const name = bot ? c.name : ai ? "" : m.mine ? tx("inbox.you", null, "你") : m.sender_name || "";
       return { ai, mine, pic, name };
     }
+    function senderAvatar(c, head, ai, pic, name) {
+      const fallback = ai ? ico("bot") : esc([...(name || "?")][0]);
+      return `<span class="conv-ava${SQUARE.has(c.ext) ? " sq" : ""}" aria-hidden="true">${head ? fallback + avatarImage(pic) : ""}</span>`;
+    }
     const startsRun = (m, prev) => !prev || who(prev) !== who(m) || dayLabel(prev.at) !== dayLabel(m.at) || Date.parse(m.at) - Date.parse(prev.at) > RUN_GAP;
 
     // One message's bubble content, shared by the conversation view and any
@@ -65,23 +69,30 @@
       return { rich, card, body };
     }
 
-    // Archived messages drawn as a read-only thread: no conversation id, so
-    // cards render without actions, and no reply, reaction or receipt chrome.
     function archivedMessagesHTML(c, msgs) {
-      const conv = { ...c, id: "" };
+      const lark = c.ext === "larkx" && window.duomuInboxLarkRender;
+      const index = lark ? lark.messageIndex(msgs) : null;
+      const reactions = lark ? lark.reactionRenderer(null, true) : () => "";
       return msgs.map((m, i) => {
-        // A line archived without its send time shows no date or time
-        // rather than one it was never sent at.
         const prev = msgs[i - 1], day = m.at ? dayLabel(m.at) : "";
         const dayEl = day && (!prev?.at || dayLabel(prev.at) !== day) ? `<li class="conv-day"><span>${esc(day)}</span></li>` : "";
         if (m.view?.kind === "system") return `${dayEl}<li class="conv-sys">${duomuInboxMessage.render(m.view)}</li>`;
-        const { rich, card, body, recalled } = messageBody(conv, m);
+        const { rich, card, body, recalled } = messageBody({ ...c, id: "" }, m);
         const { ai, mine, pic, name } = messageSender(c, m);
         const head = startsRun(m, prev);
+        const quote = lark ? lark.messageQuote(m.reply_quote, index) : "";
+        const forward = m.view?.forward ? m.view : m.view?.original?.forward ? m.view.original : null;
+        const forwardAttr = forward ? ` data-kb-forward="${esc(JSON.stringify(forward))}"` : "";
+        const readerAttr = m.readerLinks ? ` data-kb-reader-links="${esc(JSON.stringify(m.readerLinks))}"` : "";
+        const topic = m.root_id || (m.thread_id ? m.id : "");
+        const topicAttrs = topic ? ` data-kb-topic-root="${esc(topic)}" data-kb-topic-thread="${esc(m.thread_id || "")}"` : "";
+        const locateLabel = tx("larkReader.locateMessage", null, "在会话中定位来源消息");
+        const origin = c.ext === "larkx" && c.id?.startsWith("larkx:") && m.id
+          ? `<button type="button" class="conv-chip-btn" data-kb-locate-message${topicAttrs} title="${esc(locateLabel)}">${ico(topic ? "message-square-text" : "search")}<span>${esc(topic ? tx("lark.topicFallback", null, "话题") : locateLabel)}</span></button>` : "";
         const meta = head ? `<div class="meta">${name ? `<b>${esc(name)}</b>` : ""}${ai ? `<span class="conv-ai">${ico("bot")}${esc(tx("inbox.aiReplyBadge", null, "AI 代答"))}</span>` : ""}${m.at ? `<time title="${esc(fullTime(m.at))}">${esc(hhmm(m.at))}</time>` : ""}</div>` : "";
-        return `${dayEl}<li class="conv-msg ${mine ? "me" : "them"}${head ? " head" : ""}">
-          ${mine ? "" : `<span class="conv-ava${SQUARE.has(c.ext) ? " sq" : ""}" aria-hidden="true">${head ? `${ai ? ico("bot") : esc((name || "?").slice(0, 1))}${pic ? `<img class="inbox-pic" src="${esc(pic)}" alt="" loading="lazy" decoding="async">` : ""}` : ""}</span>`}
-          <div class="conv-body">${meta}<div class="msg conv-bubble${card ? " bare" : ""}${recalled ? " recalled" : ""} ${rich ? "im-rich" : (m.ref && !m.human) ? "assistant" : ""}">${body}</div></div></li>`;
+        return `${dayEl}<li class="conv-msg ${mine ? "me" : "them"}${head ? " head" : ""}" data-conv-id="${esc(c.id || "")}" data-msg-id="${esc(m.id || "")}"${forwardAttr}${readerAttr}>
+          ${mine ? "" : senderAvatar(c, head, ai, pic, name)}
+          <div class="conv-body">${meta}<div class="msg conv-bubble${card ? " bare" : ""}${recalled ? " recalled" : ""} ${rich ? "im-rich" : (m.ref && !m.human) ? "assistant" : ""}">${quote}${body}${reactions(m)}</div>${origin}</div></li>`;
       }).join("");
     }
 
@@ -103,6 +114,7 @@
       const { topicRoot, topicMsgs, topicFilter = "all", larkReply, larkPublish } = opts;
       const reactions = lark || topicRoot ? duomuInboxLark.reactionRenderer(lark) : null;
       const topicFeed = !!lark?.topic_mode && !topicRoot;
+      const chatMsgs = c.ext === "larkx" && c.kind === "group" && !topicRoot && !topicFeed ? msgs.filter((m) => !duomuInboxLark.isComment(m)) : msgs;
       const kindName = topicRoot ? tx("inbox.topicSuffix", { name: c.name || c.chat }, `${c.name || c.chat} · 话题`) : topicFeed ? tx("inbox.topicGroup", null, "话题群") : kindLabel(c);
       const seg = (name, val, optsList) => `<div class="seg">${optsList.map(([v, l]) => `<button type="button" data-conv-set="${name}" data-v="${v}" class="${String(val) === String(v) ? "on" : ""}">${esc(l)}</button>`).join("")}</div>`;
       const href = c.worker ? workerHref(c.worker) : "";
@@ -128,6 +140,7 @@
         ? `<div class="conv-banner warn">${outLine(failed)}<button type="button" class="icon-btn" data-conv-out-alert-close="${esc(failed.ref)}" aria-label="${esc(tx("inbox.closeOutAlert", null, "关闭发件提示"))}">${ico("x")}</button></div>` : "";
       const sentBanner = opts.sentBanner ? `<div class="conv-banner info"><span>${esc(opts.sentBanner)}</span><a href="#/collie">${esc(tx("inbox.viewChatLink", null, "查看对话 →"))}</a><button type="button" class="icon-btn" data-conv-banner-close aria-label="${esc(tx("inbox.closeBanner", null, "关闭提示"))}">${ico("x")}</button></div>` : "";
 
+      const commentSummaries = lark && !topicFeed && !topicRoot ? duomuInboxLark.commentSummaries(msgs) : null;
       let indexedList, quoteIndex;
       const msg = (m, i, list, topicUnreadAnchor = false) => {
         const o = m.ref ? outs[m.ref] : null;
@@ -144,10 +157,10 @@
         const receipt = c.ext === "larkx" ? duomuInboxLark.messageReceipt(c, m) : "";
         const meta = head ? `<div class="meta">${name ? `<b>${esc(name)}</b>` : ""}${ai ? `<span class="conv-ai">${ico("bot")}${esc(tx("inbox.aiReplyBadge", null, "AI 代答"))}</span>` : ""}<time title="${esc(fullTime(m.at))}">${esc(hhmm(m.at))}</time></div>` : "";
         return `${dayEl}${unreadEl}<li class="conv-msg ${mine ? "me" : "them"}${head ? " head" : ""}" data-msg-id="${esc(m.id || "")}"${topicUnreadAnchor ? " data-unread-anchor" : ""}>
-          ${mine ? "" : `<span class="conv-ava${SQUARE.has(c.ext) ? " sq" : ""}" aria-hidden="true">${head ? `${ai ? ico("bot") : esc((name || "?").slice(0, 1))}${pic ? `<img class="inbox-pic" src="${esc(pic)}" alt="" loading="lazy" decoding="async">` : ""}` : ""}</span>`}
+          ${mine ? "" : senderAvatar(c, head, ai, pic, name)}
           <div class="conv-body">${meta}
             <div class="msg conv-bubble${card ? " bare" : ""}${recalled ? " recalled" : ""} ${rich ? "im-rich" : (m.ref && !m.human) ? "assistant" : ""}"${lark ? duomuInboxLark.messageAttrs(m, lark) : ""}>${quote}${body}${lark ? reactions(m) : ""}${receipt}</div>
-            ${lark && !topicRoot && !topicFeed ? duomuInboxLark.openButton(m) : ""}${o ? outLine(o) : ""}</div></li>`;
+            ${lark && !topicRoot && !topicFeed ? duomuInboxLark.openButton(m, commentSummaries?.get(m.source_id || m.id)) : ""}${o ? outLine(o) : ""}</div></li>`;
       };
 
       let mode = canSend ? (opts.composerMode || "reply") : "collie";
@@ -280,8 +293,8 @@
         <div class="conv-stage">
           ${topicRoot ? duomuInboxLark.topicDetail(topicRoot, topicMsgs || msgs, c, lark, reactions, hhmm, msg)
             : topicFeed ? duomuInboxLark.topicFeed(msgs, c, lark, reactions, hhmm, msg, topicFilter, unreadAnchor, unreadCount, history, opts.unreadExact)
-            : msgs.length || history ? `<ul class="conv-msgs" aria-label="${esc(tx("inbox.recentMsgsAria", null, "最近消息"))}">${history}${msgs.map(msg).join("")}</ul>`
-            : `<div class="conv-msgs conv-msgs-empty"><div class="empty-row">${esc((c.ext === "larkx" ? duomuInboxMessage.legacyPreview(c.preview) : c.preview || "") || (c.on ? tx("inbox.emptyEnabled", null, "打开以后的消息会出现在这里") : tx("inbox.emptyMsgs", null, "暂无消息")))}</div></div>`}
+            : chatMsgs.length || history ? `<ul class="conv-msgs" aria-label="${esc(tx("inbox.recentMsgsAria", null, "最近消息"))}">${history}${chatMsgs.map(msg).join("")}</ul>`
+            : `<div class="conv-msgs conv-msgs-empty"><div class="empty-row">${esc((c.ext === "larkx" ? duomuInboxMessage.legacyPreview(c.latest_topic || msgs.length ? "" : c.preview) : c.preview || "") || (c.on ? tx("inbox.emptyEnabled", null, "打开以后的消息会出现在这里") : tx("inbox.emptyMsgs", null, "暂无消息")))}</div></div>`}
           ${d.history_connecting ? `<div class="conv-banner info" role="status">${esc(tx("inbox.larkConnecting", null, "正在连接飞书"))}</div>` : d.history_unavailable ? `<div class="conv-banner warn">${esc(tx("inbox.larkHistUnavail", null, "暂时无法从飞书读取最近消息"))}</div>` : ""}
           <div class="conv-jumps" aria-label="${esc(tx("inbox.jumpsAria", null, "消息快速跳转"))}">
             ${mentionJump ? `<button type="button" class="conv-jump conv-jump-unread" data-conv-jump-mention title="${esc(tx("inbox.jumpMentionTitle", null, "跳转到第一条未读 @ 消息"))}" hidden${opts.mentionLoading ? ' aria-busy="true" disabled' : ""}>${ico("arrow-up")}<span>${esc(tx("inbox.jumpMention", null, "@ 你"))}</span></button>` : ""}

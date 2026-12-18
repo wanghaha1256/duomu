@@ -29,21 +29,13 @@ duomuApp.register(function* (shared) {
     if (kind === "topic") {
       return `<span class="kb-tile t-topic${size}" aria-hidden="true">${ico("lightbulb")}</span>`;
     }
-    const ext = extOf(e.source);
-    const channel = e.source ? h().sourceLabel(e.source) : "";
-    const logo = ext && globalThis.duomuExt?.logo ? globalThis.duomuExt.logo(ext) : "";
-    if (kind === "chat") {
-      const chatKind = e.chat_kind || "group";
-      if (globalThis.duomuExt?.avatar) {
-        return `<span class="kb-ava-wrap${size}${chatKind === "group" ? " kb-ava-grp" : ""}" aria-hidden="true">${globalThis.duomuExt.avatar({ ext, kind: chatKind, name: e.title || "" }, channel)}</span>`;
-      }
-      return `<span class="inbox-ava kb-ava${size}${chatKind === "group" ? " kb-ava-grp" : ""}" aria-hidden="true">${ico(chatKind === "dm" ? "user" : "users")}${logo}</span>`;
-    }
-    if (kind === "doc") {
-      return `<span class="inbox-ava sq kb-ava kb-ava-doc${size}" aria-hidden="true">${ico("file-text")}${logo}</span>`;
-    }
-    if (kind === "person") {
-      return `<span class="inbox-ava kb-ava${size}" aria-hidden="true">${esc(h().firstAvatarChar(e.title))}${logo}</span>`;
+    if (["chat", "doc", "person"].includes(kind)) {
+      const portrait = e.portrait || {};
+      const docType = portrait.doc_type || globalThis.duomuLarkCore?.larkDocRef(e.item_url, { includeBitable: true })?.kind;
+      const ext = extOf(e.source) || (portrait.avatar || portrait.chat_kind || docType ? "larkx" : "");
+      const chatKind = portrait.chat_kind || e.chat_kind || "group";
+      const av = duomuExt.avatar({ ext, kind: kind === "chat" ? chatKind : kind, name: e.title, avatar: portrait.avatar, doc_type: docType }, h().sourceLabel(e.source));
+      return `<span class="kb-ava-wrap${size}${kind === "chat" && chatKind === "group" ? " kb-ava-grp" : ""}" aria-hidden="true">${av}</span>`;
     }
     const meta = h().KIND_META[kind] || h().KIND_META.doc;
     return `<span class="kb-tile${size}" aria-hidden="true">${ico(meta.icon)}</span>`;
@@ -103,7 +95,7 @@ duomuApp.register(function* (shared) {
     const data = await h().api.entries(st.kindFilter, { offset, limit: 40 });
     if (isCurrent && !isCurrent()) return st.entries;
     if (data.counts) st.counts = data.counts;
-    const rows = data.entries || [];
+    const rows = (data.entries || []).map((entry) => ({ ...entry, portrait: data.portraits?.[entry.object_id] }));
     if (append) {
       const seen = new Set(st.entries.map((e) => e.object_id));
       for (const r of rows) if (!seen.has(r.object_id)) st.entries.push(r);
@@ -202,7 +194,7 @@ duomuApp.register(function* (shared) {
           const shortT = h().formatTime(hit.updated_at);
           const fullT = h().formatFullTime(hit.updated_at);
           return `<button type="button" class="kb-entry ${hit.id === selectedID ? "sel" : ""}" data-kb-open="${esc(hit.id)}">
-          ${tileHTML({ kind, title: display.title, source: hit.source?.split(" · ")[0] || "" }, "sm")}
+          ${tileHTML({ kind, title: display.title, source: hit.source?.split(" · ")[0] || "", portrait: hit.portrait }, "sm")}
           <span class="kb-entry-body">
             <span class="kb-entry-top">
               <span class="kb-entry-title">${h().highlight(display.title, q)}</span>
@@ -226,8 +218,8 @@ duomuApp.register(function* (shared) {
     return `<div class="kb-list-top" id="kb-list-top">
       <div class="kb-list-head">
         <h2>${esc(t("kb.navTitle", "知识库"))}</h2>
+        <button type="button" class="btn small" id="kb-open-map" title="${esc(t("kb.openMap", "导图"))}">${ico("network")}<span>${esc(t("kb.openMap", "导图"))}</span></button>
         <div class="kb-list-acts">
-          <button type="button" class="btn small" id="kb-open-map" title="${esc(t("kb.openMap", "导图"))}">${ico("network")}<span>${esc(t("kb.openMap", "导图"))}</span></button>
           <button type="button" class="icon-btn" id="kb-open-rules" title="${esc(t("kb.rulesEntry", "采集规则与设置"))}" aria-label="${esc(t("kb.rulesEntry", "采集规则与设置"))}">${ico("sliders-horizontal")}</button>
           <button type="button" class="icon-btn" id="kb-open-trash" title="${esc(t("kb.trash", "回收站"))}" aria-label="${esc(t("kb.trash", "回收站"))}">${ico("trash-2")}</button>
         </div>
@@ -283,7 +275,7 @@ duomuApp.register(function* (shared) {
     try {
       const data = await h().api.search(q, st.kindFilter, st.scope);
       if (st.search.seq !== seq) return;
-      st.search.results = data.results || [];
+      st.search.results = (data.results || []).map((hit) => ({ ...hit, portrait: data.portraits?.[hit.id] }));
       st.search.loading = false;
       patchListBody();
     } catch (err) {
@@ -314,7 +306,7 @@ duomuApp.register(function* (shared) {
     if (q && st.search.loading) {
       host.innerHTML = `<div class="kb-empty" role="status"><p>${esc(h().tt("common.loading", "加载中…"))}</p></div>`;
     } else if (q) host.innerHTML = renderSearchResults(st.search.results || [], q, st.selectedId);
-    else if (!st.entriesLoaded) host.innerHTML = "";
+    else if (!st.entriesLoaded && (!sameList || !st.entries.length)) host.innerHTML = "";
     else if (!st.entries.length) host.innerHTML = emptyHTML("library", h().tt("kb.emptyTitle", "还没有档案"), h().tt("kb.emptyDesc", ""),
       `<button type="button" class="btn small" id="kb-empty-rules">${esc(h().tt("kb.openRules", "查看采集规则"))}</button>`);
     else host.innerHTML = renderGroups(st.entries, st.selectedId);
@@ -380,7 +372,7 @@ duomuApp.register(function* (shared) {
   function goSettings() {
     // Push a dedicated history entry tagged with this source so the sub-page
     // back button returns to the library; works even while the engine is off.
-    shared.openKBSettings?.("library");
+    shared.openKBSettings();
   }
 
   // Delegated once: rows and the filter bar are re-created on every keystroke.

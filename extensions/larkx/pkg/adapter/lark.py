@@ -18,6 +18,7 @@ import lark_inbox
 from lark_send import FeishuSending
 import message_view
 import peer
+import reply_view
 import request_context
 import richtext
 from lark_conversations import (
@@ -36,7 +37,7 @@ CARD_HISTORY_COMMANDS = {"8", "43", "8108", "8109", "8111"}  # Message and threa
 CARD_HISTORY_VERSION = "7.20.0"
 SIGNED_OUT_RECHECK = 2  # seconds before asking Feishu again whether a session is really gone
 HISTORY_FIELDS = ("id", "chat_id", "sender", "text", "preview", "sender_name", "owner", "at", "view",
-                  "thread_id", "root_id")  # a history.recent entry
+                  "thread_id", "root_id", "sender_avatar", "reply_quote")  # a history.recent entry
 DM_LOOKUPS_A_SYNC = 10  # direct chats whose people one read-state answer may look up
 NAME_TTL = 3600
 # A group Meego (飞书项目) opened for one story or issue: its description is the
@@ -450,7 +451,7 @@ class Feishu(FeishuConversations, FeishuSending):
         info = self.chat_info(chat)
         topic_mode = not p2p and self.U.decoders.is_thread_chat(info)
         root = message_view.topic_root(M, mid, lark_inbox.raw_id(decoded.get("root_id")),
-                                       decoded.get("thread_message_type"), topic_mode=topic_mode)
+                                       decoded.get("thread_message_type"), topic_mode=topic_mode, position=decoded.get("position"))
         _, preview = self.describe_message(decoded)
         if not preview and decoded.get("msg_type") in (richtext.MSG_POST, MSG_TEXT):
             preview, _, _ = self._written_details(sender, decoded.get("content_data") or {})
@@ -633,24 +634,25 @@ class Feishu(FeishuConversations, FeishuSending):
             return None
         with self._mu:
             inbox = self.history
-        inbox.invalidate(chat)
+        edited = msg.get("status") == self.U.L.entities.Message.MODIFIED
+        inbox.invalidate(chat, edited_id=mid if edited else "")
         if mtype == MSG_SYSTEM:
             return None  # system notices appear in history without increasing the unread count
         with self._mu:
-            if msg.get("cid") and msg["cid"] in self.own_cids:
+            if not edited and msg.get("cid") and msg["cid"] in self.own_cids:
                 return None
             seen_before = mid in self.recent
         p2p = msg.get("chat_type") == CHAT_P2P
         info = self.chat_info(chat)
         topic_mode = not p2p and self.U.decoders.is_thread_chat(info)
         root = message_view.topic_root(self.U.L.entities.Message, mid, lark_inbox.raw_id(msg.get("root_id")),
-                                       msg.get("thread_message_type"), topic_mode=topic_mode)
+                                       msg.get("thread_message_type"), topic_mode=topic_mode, position=msg.get("position"))
         out = {"id": mid, "chat_id": chat, "sender": sender, "owner": bool(self.me) and sender == self.me}
         if root:
             out["root_id"] = root
             out["thread_id"] = lark_inbox.raw_id(msg.get("thread_id")) or root
         created, updated = int(msg.get("create_time") or 0), int(msg.get("update_time") or 0)
-        if seen_before or (mtype == message_view.CARD and created and updated > created):
+        if edited or seen_before or (mtype == message_view.CARD and created and updated > created):
             out["updated"] = True
         data = msg.get("content_data") or {}
         view, preview = self.describe_message(msg)
@@ -700,6 +702,14 @@ class Feishu(FeishuConversations, FeishuSending):
             quoted = self.recent.get(str(msg.get("parent_id") or ""))
         if quoted:
             out["quote"] = quoted[1]
+        parent = reply_view.parent_id(msg, {"threadMessageType": msg.get("thread_message_type")}, self.U.L.entities.Message)
+        if parent and quoted:
+            with self._mu:
+                original = self.msg_meta.get(parent)
+            if original and original["chat_id"] == chat:
+                quote = reply_view.quotation(parent, original["sender_name"], quoted[1], original["preview"])
+                if quote:
+                    out["reply_quote"] = quote
         if self.group_topics and not p2p:
             # A group topic is a conversation of its own: the one it is in, or the one its answer opens under it.
             out["thread"] = root or mid
@@ -709,6 +719,8 @@ class Feishu(FeishuConversations, FeishuSending):
         if mtype in (richtext.MSG_POST, MSG_TEXT):
             request_context.enrich(self, msg, out, media_state)
         self._remember(mid, root, text, again=True)
+        if sender and (avatar := self.user_pictures(chat, [sender]).get(sender)):
+            out["sender_avatar"] = avatar
         out["sender_name"] = self.user_name(sender, chat)
         if p2p:
             peer = self.peer(chat, "" if out["owner"] else sender)
@@ -748,9 +760,10 @@ class Feishu(FeishuConversations, FeishuSending):
             "at": out.get("at") or "",
         })
         link_msg = msg if mtype in (richtext.MSG_POST, MSG_TEXT) else None
-        if (msg.get("position") or 0) < 0:
+        if root and root != mid:
             entry = {k: out[k] for k in HISTORY_FIELDS if k in out}
             inbox.saw_topic_reply(chat, link_msg, entry)
+            self.native_inbox.invalidate(chat)
         if link_msg is not None:
             if out.get("view") is not None:
                 out["view"] = dict(out["view"])

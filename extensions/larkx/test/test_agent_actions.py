@@ -17,7 +17,7 @@ import peer  # noqa: E402
 
 FOOTER = "AI 代发（Duomu）"
 ALL_NAMES = {"get_chat", "read_messages", "read_message", "read_topic", "download_media",
-             "send_message", "send_images", "send_files", "recall_message", "react_message",
+             "send_message", "send_images", "send_files", "edit_message", "recall_message", "react_message",
              "forward_message", "forward_topic", "subscribe_topic", "mark_read", "message_readers",
              "list_emojis", "card_action", "calendar_rsvp", "read_doc_comments", "draft_doc_reply",
              "reply_doc_comment", "set_doc_comment_status", "mark_doc_read"}
@@ -125,9 +125,9 @@ def execute(ext, name, args=None, rid="r1"):
     return aa.execute(ext, name, args or {}, rid)
 
 class DispatchTests(unittest.TestCase):
-    def test_registry_covers_23_actions(self):
+    def test_registry_covers_24_actions(self):
         self.assertEqual(set(aa.HANDLERS), ALL_NAMES)
-        self.assertEqual(len(aa.HANDLERS), 23)
+        self.assertEqual(len(aa.HANDLERS), 24)
     def test_unknown_action_and_bad_args(self):
         with self.assertRaises(peer.Error) as cm:
             execute(FakeExt(), "nope")
@@ -179,6 +179,15 @@ class SendTests(unittest.TestCase):
         self.assertEqual(ext.send_calls[0]["footer"], FOOTER)
         with self.assertRaises(peer.Error):
             execute(FakeExt(), "send_message", {"chat": "41", "text": "x", "reply_mode": "nope"})
+    def test_send_message_footer_can_be_disabled(self):
+        ext = FakeExt()
+        execute(ext, "send_message", {"chat": "41", "text": "x", "ai_footer": False})
+        self.assertEqual(ext.send_calls[0]["footer"], "")
+        self.assertEqual(ext.send_calls[0]["text"], "x")
+        with self.assertRaisesRegex(peer.Error, "ai_footer"):
+            execute(ext, "send_message", {"chat": "41", "text": "x", "ai_footer": "maybe"})
+        self.assertEqual(len(ext.send_calls), 1)
+
     def test_action_does_not_dedupe_but_ext_send_claims_ref(self):
         ext = FakeExt()
         for _ in range(2):
@@ -228,6 +237,14 @@ class MediaPathTests(unittest.TestCase):
         ext2 = FakeExt()
         execute(ext2, "send_images", {"chat": "41", "paths": self.img, "text": "看图"})
         self.assertEqual(ext2.send_calls[0]["text"], "看图")
+    def test_media_only_with_footer_disabled_has_no_caption(self):
+        for kind, path in (("images", self.img), ("files", self.file)):
+            with self.subTest(kind=kind):
+                ext = FakeExt()
+                execute(ext, "send_" + kind, {"chat": "41", "paths": path, "ai_footer": False})
+                self.assertEqual((ext.send_calls[0]["text"], ext.send_calls[0]["footer"]), ("", ""))
+                self.assertTrue(ext.send_calls[0][kind])
+
     def test_files_blob_limit_and_injection(self):
         self.assertGreater(aa._file_limit(), 0)
         ext = FakeExt()
@@ -329,10 +346,11 @@ class ReadMappingTests(unittest.TestCase):
     def test_read_message_uses_render(self):
         rendered = {"id": "m1", "sender_name": "乙", "text": "正文", "preview": "正文"}
         with patch.object(aa.actions, "_pull_message", return_value={"id": "m1"}) as pull, \
-                patch.object(aa.actions, "_render_message", return_value=rendered) as render:
+                patch.object(self.backend, "history", create=True) as history:
+            history.render_rows.return_value = [rendered]
             out = execute(self.ext, "read_message", {"chat": "41", "message_id": "m1"})
         pull.assert_called_once_with(self.backend, "41", "m1")
-        render.assert_called_once_with(self.backend, {"id": "m1"}, "41")
+        history.render_rows.assert_called_once_with("41", [{"id": "m1"}])
         self.assertEqual(out["items"][0]["text"], "正文")
         self.assertIn("乙", out["text"])
     def test_topic_readers_emojis(self):
@@ -417,6 +435,7 @@ class SmokeTests(unittest.TestCase):
                 "download_media": {"chat": "41", "message_id": "m", "key": "k"},
                 "send_message": {"chat": "41", "text": "hi"},
                 "send_images": {"chat": "41", "paths": blob}, "send_files": {"chat": "41", "paths": blob},
+                "edit_message": {"chat": "41", "message_id": "90", "text": "更新"},
                 "recall_message": {"chat": "41", "message_id": "m"},
                 "react_message": {"chat": "41", "message_id": "m", "key": "k", "active": True},
                 "forward_message": {"chat": "41", "message_id": "m", "target": "7"},
@@ -430,8 +449,8 @@ class SmokeTests(unittest.TestCase):
                 "reply_doc_comment": {"token": "T", "feed_id": "1", "comment": "c", "text": "t"},
                 "set_doc_comment_status": {"token": "T", "feed_id": "1", "comment": "c", "solved": True},
                 "mark_doc_read": {"token": "T", "feed_id": "1", "notices": "1"}}
-            with patch.object(aa.actions, "_pull_message", return_value={}), \
-                    patch.object(aa.actions, "_render_message", return_value={"id": "m", "text": "x"}):
+            with patch.object(aa.lark_edit, "edit"), patch.object(aa.actions, "_pull_message", return_value={}), \
+                    patch.object(backend.history, "render_rows", create=True, return_value=[{"id": "m", "text": "x"}]):
                 for name, arg in args.items():
                     with self.subTest(name=name):
                         out = execute(ext, name, arg, "smoke-" + name)

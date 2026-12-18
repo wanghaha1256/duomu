@@ -89,18 +89,19 @@
   /* ── URL / anchor helpers ──────────────────────────────────────────── */
   const LARK_HOST_RE = /(^|\.)(feishu\.cn|larkoffice\.com|larksuite\.com)$/i;
   // The document shapes the hub can read: one kind segment plus one token.
-  const READABLE_PATH = /^\/(docx|sheets|wiki)\/([A-Za-z0-9_-]{1,128})$/i;
-  const READABLE_KIND = { docx: "docx", sheets: "sheet", wiki: "wiki" };
+  const DOCUMENT_PATH = /^\/(docx|sheets|wiki|base)\/([A-Za-z0-9_-]{1,128})$/i;
+  const DOCUMENT_KIND = { docx: "docx", sheets: "sheet", wiki: "wiki", base: "bitable" };
   // {canonical, kind} for a link the reader can open, else null; canonical
   // identifies the document across share links.
-  function larkDocRef(raw) {
+  function larkDocRef(raw, { includeBitable = false } = {}) {
     if (!isLarkURL(raw)) return null;
     try {
       const u = new URL(raw);
-      const m = u.pathname.match(READABLE_PATH);
+      const m = u.pathname.match(DOCUMENT_PATH);
       if (!m) return null;
       const kind = m[1].toLowerCase();
-      return { canonical: `https://${u.hostname.toLowerCase()}/${kind}/${m[2]}`, kind: READABLE_KIND[kind] };
+      if (kind === "base" && !includeBitable) return null;
+      return { canonical: `https://${u.hostname.toLowerCase()}/${kind}/${m[2]}`, kind: DOCUMENT_KIND[kind] };
     } catch { return null; }
   }
   function isLarkURL(raw) {
@@ -359,17 +360,6 @@
     return "";
   }
 
-  // An embedded sheet inside a document: a button that opens it as a child tab.
-  function embedSheetHTML(attrs, ctx) {
-    const block = attrs.id || "";
-    const ready = block && ctx.embedBlocks && ctx.embedBlocks.has(block);
-    const range = attrs.range || attrs.cell || "";
-    return `<div class="lk-embed" data-lk-embed="${esc(block)}" data-lk-embed-ready="${ready ? "1" : "0"}">` +
-      `<span class="lk-embed-ico">${globalThis.duomuLarkDocIcons?.svg("sheet") || ctx.icon("table-2")}</span>` +
-      `<button type="button" class="lk-embed-open" data-lk-embed-open="${esc(block)}"${ready ? "" : " disabled"}>` +
-      `${esc(ctx.t("larkReader.embedOpen", "打开内嵌表格"))}${range ? ` · ${esc(range)}` : ""}</button></div>`;
-  }
-
   /* ── return-to-source geometry: only fill the gap, never over-scroll ── */
   function returnScrollDelta(openerRect, viewRect) {
     if (!openerRect || !viewRect) return 0;
@@ -408,7 +398,7 @@
     browserJumpURL, appLinkURL, desktopLaunchKind, anchorFromShareURL, anchorLabel,
     resolveShareURLs, requestShareMeta, launchPlan,
     parseAnnotatedCSV, splitCsvRecords, columnItems, buildSheetModel, cellKey,
-    parseXMLTree, embedSheetHTML, safeHref, returnScrollDelta, locateSourceMessage,
+    parseXMLTree, safeHref, returnScrollDelta, locateSourceMessage,
     taskTabKey, messageTabKey, linkTabKey, childTabKey, kindLabel, linkCardHTML, paintLinkPreview, larkDocRef, linkTitle, textLinkCards,
   };
   if (typeof window !== "undefined") window.duomuLarkCore = api;

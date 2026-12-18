@@ -8,6 +8,31 @@
   const HOLD_SLOP = 10;
   let esc;
 
+  function openForwardDialog(dialog, view, lark) {
+    dialog.setAttribute("aria-label", view.forward.type === "topic" ? tx("lark.topicDetailAria", "话题详情") : tx("lark.forwardDetailAria", "合并转发详情"));
+    dialog.innerHTML = duomuInboxMessage.forwardView(view, true, lark);
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+  }
+
+  function showArchivedForward(view, trigger, row) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "lark-inbox-menu im-forward-dialog";
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog || event.target.closest("[data-lark-forward-close]")) dialog.close();
+    });
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      trigger.focus({ preventScroll: true });
+    }, { once: true });
+    dialog.dataset.convId = row.dataset.convId;
+    dialog.dataset.msgId = row.dataset.msgId;
+    if (row.dataset.kbReaderLinks) dialog.dataset.kbReaderLinks = row.dataset.kbReaderLinks;
+    document.body.append(dialog);
+    openForwardDialog(dialog, view);
+    window.duomuLarkReader?.enhanceInline(dialog);
+  }
+
   function bind(root, hooks) {
     const dialog = document.createElement("dialog");
     dialog.className = "lark-inbox-menu";
@@ -75,11 +100,8 @@
       dialog.classList.toggle("im-forward-dialog", detail);
       if (detail) {
         dialog.classList.toggle("forward", false);
-        dialog.setAttribute("aria-label", target.view.forward.type === "topic" ? tx("lark.topicDetailAria", "话题详情") : tx("lark.forwardDetailAria", "合并转发详情"));
-        dialog.innerHTML = duomuInboxMessage.forwardView(target.view, true, getDetail().lark);
+        openForwardDialog(dialog, target.view, getDetail().lark);
         trigger = el;
-        if (!dialog.open) dialog.showModal();
-        dialog.scrollTop = 0;
         return;
       }
       const d = getDetail(), emojis = emojiCatalog(d.lark);
@@ -305,7 +327,8 @@
       const query = topic, id = convID;
       const request = { topic: query };
       topicRequest = request;
-      request.promise = hooks.action({ id, action: "topic", thread_id: query.root.thread_id, message_id: query.root.id })
+      request.promise = hooks.action({ id, action: "topic", thread_id: query.root.thread_id, message_id: query.root.id,
+        ...(query.commentID && { comment_id: query.commentID }) })
         .then((res) => { if (topicRequest === request && topic === query && isCurrent()) query.msgs = res.msgs || []; })
         .catch((err) => { if (notify && topicRequest === request && topic === query && isCurrent()) hooks.toast(err.message, "attn"); })
         .finally(() => { if (topicRequest === request) topicRequest = null; });
@@ -330,22 +353,23 @@
       if (fromHistory) syncMenu(hooks.menuSnapshot());
       if (comment) focusInput();
     }
-    async function openLinkedTopic(rootID, active) {
+    async function openLinkedTopic(rootID, active, target = null, fromHistory = true) {
       if (!isCurrent() || !getDetail().lark || !active()) return false;
       const matches = (m) => isRoot(m) && rawID(m) === rootID;
       const known = getDetail().msgs?.find(matches);
       const res = await hooks.action({
         id: convID, action: "topic", message_id: rootID,
-        ...(known && { thread_id: known.thread_id }),
+        ...(target ? { thread_id: target.thread_id, comment_id: target.message_id } : known && { thread_id: known.thread_id }),
       });
       if (!isCurrent() || !active()) return false;
       const msgs = res.msgs || [];
       const found = msgs.find(matches);
       if (!found) return false;
-      topic = { root: found, msgs };
+      const changed = topic?.root.thread_id !== found.thread_id;
+      topic = { root: found, msgs, commentID: target?.message_id };
       reply = null;
       publish = false;
-      hooks.topicChanged(found.thread_id, true, found.id, "title");
+      if (changed) hooks.topicChanged(found.thread_id, fromHistory, found.id, "title");
       hooks.replyMode();
       redraw();
       syncMenu(hooks.menuSnapshot());
@@ -413,6 +437,14 @@
       if (!threadID) { leaveTopic(); return; }
       const m = getDetail().msgs?.find((m) => isRoot(m) && m.thread_id === threadID);
       if (m) openTopic(m, false, true);
+      else {
+        const target = getDetail().conv.latest_topic;
+        const current = topic;
+        if (target?.thread_id === threadID) {
+          void openLinkedTopic(target.root_id, () => topic === current && history.state?.inboxTopic === threadID, target)
+            .catch((err) => hooks.toast(err.message, "attn"));
+        }
+      }
     }
     function click(b, event) {
       if (!isCurrent()) return false;
@@ -479,10 +511,11 @@
   }
 
   window.duomuInboxLark = {
+    showArchivedForward,
     init: (escape) => { esc = escape; R.init(escape); },
     bind,
     reactionRenderer: R.reactionRenderer, messageAttrs: R.messageAttrs, openButton: R.openButton,
-    isRoot: R.isRoot, topicFeed: R.topicFeed, topicDetail: R.topicDetail, messageIndex: R.messageIndex,
+    isRoot: R.isRoot, isComment: R.isComment, commentSummaries: R.commentSummaries, topicFeed: R.topicFeed, topicDetail: R.topicDetail, messageIndex: R.messageIndex,
     messageQuote: R.messageQuote, messageReceipt: R.messageReceipt, quoteHTML: R.quoteHTML,
     title: R.title, subscribeButton: R.subscribeButton,
   };
