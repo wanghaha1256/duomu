@@ -25,6 +25,67 @@ for (const viewport of [
         const topicAction = reader.locator(".pt-topic-state");
         const bookmark = page.locator("#task-panel [data-bm-open]").first();
 
+        const filtered = "首页性能优化";
+        await page.locator("[data-ptx-bar-toggle]").click();
+        await page.locator(`.ptx-bar-panel [data-ptx-filter="${filtered}"]`).click();
+        const readInPanel = page.locator(`.ptx-bar-note [data-pt-open="${filtered}"]`);
+        await readInPanel.click();
+        await topicAction.waitFor({ state: "visible" });
+
+        // Emulate a browser whose Back only traverses an iframe. The close
+        // must clear the app entry without a top-level popstate.
+        const restoreHistory = await page.evaluateHandle(() => {
+          const navigation = Object.getOwnPropertyDescriptor(window, "navigation");
+          Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+          history.back = () => {};
+          return () => {
+            delete history.back;
+            if (navigation) Object.defineProperty(window, "navigation", navigation);
+            else delete window.navigation;
+          };
+        });
+        const closeIndex = await page.evaluate(() => history.state.duomuIdx);
+        await close.click();
+        await reader.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => !history.state?.reader && history.state?.readerStart === undefined);
+        assert.equal(await page.evaluate(() => history.state.duomuIdx), closeIndex);
+        assert.equal(await readInPanel.isVisible(), true);
+
+        await page.evaluate((restore) => restore(), restoreHistory);
+        await restoreHistory.dispose();
+        await page.evaluate(() => { location.hash = "#/prefs"; });
+        await page.locator("#v-prefs").waitFor({ state: "visible" });
+        await page.goBack();
+        await readInPanel.waitFor({ state: "visible" });
+        assert.equal(await reader.isHidden(), true);
+
+        await readInPanel.click();
+        await topicAction.waitFor({ state: "visible" });
+        // Add a real child-frame history step while the reader is open.
+        const parentIndex = await page.evaluate(async () => {
+          const frame = document.createElement("iframe");
+          frame.id = "reader-history-fixture";
+          frame.hidden = true;
+          frame.srcdoc = "<p>History fixture</p>";
+          await new Promise((resolve) => {
+            frame.addEventListener("load", resolve, { once: true });
+            document.body.append(frame);
+          });
+          const length = history.length;
+          frame.contentWindow.history.pushState({ step: 1 }, "");
+          if (history.length !== length + 1) throw new Error("Expected a child-frame history step");
+          return history.state.duomuIdx - 1;
+        });
+        await close.click();
+        await reader.waitFor({ state: "hidden" });
+        await page.waitForFunction((index) => history.state?.duomuIdx === index, parentIndex);
+        await page.locator("#reader-history-fixture").evaluate((frame) => frame.remove());
+        await page.goForward();
+        await topicAction.waitFor({ state: "visible" });
+        await close.click();
+        await reader.waitFor({ state: "hidden" });
+        await page.locator(`.ptx-chip.on[data-ptx-filter="${filtered}"]`).click();
+
         await topic.click();
         await reader.waitFor({ state: "visible" });
         await topicAction.waitFor({ state: "visible" });

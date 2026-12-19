@@ -142,9 +142,7 @@ duomuApp.register(function* (shared) {
   }
 
   function syncMsgBookmarkButtons() {
-    const thread = (0, shared.$)("#super-thread");
-    if (!thread) return;
-    for (const btn of thread.querySelectorAll(".bm-btn[data-bm-entry]")) {
+    for (const btn of document.querySelectorAll(":is(#super-thread, #run-thread) .bm-btn[data-bm-entry]")) {
       const entryId = btn.dataset.bmEntry;
       if (!entryId) continue;
       const saved = bookmarksForEntry(entryId).length > 0;
@@ -467,7 +465,7 @@ duomuApp.register(function* (shared) {
 
     return `<div class="bm-panel-tools">
       <div class="inbox-search-actions">
-        <label class="inbox-search bm-search">
+        <label class="inbox-search bm-search input-group">
           ${ico("search")}
           <input type="search" id="bm-panel-q" value="${esc(bmFilter.q)}" placeholder="${esc(L("filterPh", null, "筛选书签、提问或标签…"))}" aria-label="${esc(L("filterAria", null, "筛选书签"))}" autocomplete="off">
           <button type="button" class="inbox-search-clr" data-bm-q-clear aria-label="${esc(L("clearFilter", null, "清空筛选"))}" title="${esc(L("clearFilter", null, "清空筛选"))}"${bmFilter.q ? "" : " hidden"}>${ico("x")}</button>

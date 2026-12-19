@@ -127,7 +127,7 @@ function surfacesHarness() {
   const context = {
     duomuApp: { register(init) { const module = init(shared); bindings = module.next().value; module.next(); } },
     DuomuI18n: {
-      t: (key) => key,
+      t: () => undefined,
       onChange: (fn) => { i18nListeners.push(fn); },
     },
     document: {
@@ -193,7 +193,7 @@ function surfacesHarness() {
   const superMsg = makeMessage(superThread, { selectableClass: ".chat-quote-body" });
   superMsg.msg.dataset.id = "e1";
   return {
-    bindings, events, emit, selection, bar, forms, calls, shared,
+    bindings, events, emit, selection, bar, cbox, forms, calls, shared,
     buttons: { copy: copyButton, main: mainButton, toDuomu: toDuomuButton },
     superMsg,
     topicThread, topicMsg: makeMessage(topicThread, { selectableClass: ".chat-quote-body" }),
@@ -375,9 +375,6 @@ test("a topic selection wins over the visible main chat and flushes after the se
   h.selectIn("topic", h.topicMsg.body, "Topic fragment");
   assert.equal(h.bindings.selectionWithin(h.topicThread), true);
   assert.equal(h.bar.hidden, false);
-  assert.match(h.bar.innerHTML, /class="q-main"[^>]*><svg data-icon="quote"><\/svg>.*class="topic-quote-destination">chat.quoteTopicShort/);
-  assert.match(h.bar.innerHTML, /data-quote-to-collie[^>]*><svg data-icon="forward"><\/svg>.*class="topic-quote-destination">chat.quoteMainShort/);
-  assert.match(h.bar.innerHTML, /data-bm-selection/);
   let redraws = 0;
   h.topicThread._deferredThreadDraw = true;
   h.topicThread._redraw = () => redraws++;
@@ -385,4 +382,49 @@ test("a topic selection wins over the visible main chat and flushes after the se
   assert.deepEqual(h.calls.threadApply, ["Topic fragment"]);
   assert.equal(redraws, 1);
   assert.equal(h.bar.hidden, true);
+});
+
+test("topic toolbar renders the shared icons and full labels in action order", () => {
+  const h = surfacesHarness();
+  h.selectIn("topic", h.topicMsg.body, "Topic fragment");
+  const buttons = [...h.bar.innerHTML.matchAll(/<button type="button" ([^>]+)><svg data-icon="([^"]+)"><\/svg>(.*?)<\/button>/g)];
+  assert.deepEqual(buttons.map(([, attrs, icon, labels]) => [
+    attrs.split(/ (?:title|aria-label)=/)[0],
+    icon,
+    [...labels.matchAll(/<span[^>]*>([^<]+)<\/span>/g)].map(([, label]) => label),
+  ]), [
+    ["data-copy-fragment", "copy", ["复制"]],
+    ['class="q-main"', "quote", ["引用到输入框"]],
+    ["data-quote-to-collie", "quote", ["引用到 Duomu 主会话"]],
+    ["data-bm-selection", "bookmark-plus", ["存为书签", "书签"]],
+    ["data-aside", "message-circle", ["侧边聊天"]],
+  ]);
+});
+
+test("a docked mobile toolbar keeps the composer footprint and grows upward for a third row", () => {
+  const h = surfacesHarness();
+  h.shared.narrow = () => true;
+  h.cbox.getBoundingClientRect = () => ({
+    left: 12, right: 378, width: 366, top: 730, bottom: 832, height: 102,
+  });
+  let contentHeight = 100;
+  // The browser measures the lower bound from the composer and the natural
+  // height from wrapped content after the toolbar width is set.
+  h.bar.getBoundingClientRect = () => ({
+    height: Math.max(contentHeight, parseFloat(h.bar.style.minHeight) || 0),
+  });
+  h.selectIn("topic", h.topicMsg.body, "Two rows");
+  assert.equal(h.forms["run-composer"].classList.contains("chat-quote-dock"), true);
+  assert.equal(h.bar.style.top, "730px");
+  assert.equal(h.bar.style.minHeight, "102px");
+  assert.equal(h.bar.style.height, undefined);
+  contentHeight = 146;
+  h.selectIn("topic", h.topicMsg.body, "Three rows");
+  assert.equal(h.bar.style.top, "686px");
+  assert.equal(parseFloat(h.bar.style.top) + h.bar.getBoundingClientRect().height, 832);
+
+  h.shared.narrow = () => false;
+  h.selectIn("topic", h.topicMsg.body, "Desktop");
+  assert.equal(h.bar.style.minHeight, "");
+  assert.equal(h.forms["run-composer"].classList.contains("chat-quote-dock"), false);
 });
