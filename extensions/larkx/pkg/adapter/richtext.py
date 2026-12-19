@@ -35,9 +35,13 @@ _QUOTE = re.compile(r"^\s{0,3}>\s?")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _BULLET = re.compile(r"^(\s*)[-*+]\s+(\[[ xX]\]\s+)?")
 _RULE = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
-# One inline piece: `code`, a [link](url), **bold**/__bold__, *italic*/_italic_, ~~strike~~, or a bare url.
+# Valid Feishu internal userId for AT elements: positive numeric ID or "all".
+_VALID_AT_UID = re.compile(r"^(?:[1-9]\d{0,31}|all)$")
+_AT_TAG = re.compile(r"""<at\s+(?:user_id|id)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*>([^<\n]*)</at>""")
+# One inline piece: `code`, <at user_id="…">name</at>, a [link](url), **bold**/__bold__, *italic*/_italic_, ~~strike~~, or a bare url.
 _INLINE = re.compile(
     r"(`+)(.+?)\1"
+    r"""|<at\s+(?:user_id|id)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*>([^<\n]*)</at>"""
     r"|\[([^\]\n]+)\]\((https?://[^\s)]+)\)"
     r"|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__"
     r"|(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?!\w)|(?<![\w_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![\w])"
@@ -46,8 +50,29 @@ _INLINE = re.compile(
 )
 
 
+def _parse_at(raw_uid, raw_label):
+    """Validate and normalize an inline <at user_id="...">label</at> tag.
+
+    Returns (display, uid) for valid numeric Feishu user IDs or "all",
+    or None so callers gracefully fall back to literal text.
+    """
+    uid = (raw_uid or "").strip()
+    if uid.lower() == "all":
+        uid = "all"
+    if not _VALID_AT_UID.match(uid):
+        return None
+    label = (raw_label or "").strip()
+    if not label:
+        display = "@所有人" if uid == "all" else "@"
+    elif label.startswith("@"):
+        display = label
+    else:
+        display = "@" + label
+    return display, uid
+
+
 def inline(text, style=None):
-    """A line's pieces: ("text", s, style), ("a", s, href) or ("code", s)."""
+    """A line's pieces: ("text", s, style), ("at", display, uid, style), ("a", s, href) or ("code", s)."""
     out, at = [], 0
     style = style or {}
 
@@ -60,16 +85,22 @@ def inline(text, style=None):
         at = m.end()
         if m.group(2) is not None:
             out.append(("code", m.group(2).strip() if m.group(1) != "`" else m.group(2)))
-        elif m.group(3) is not None:
-            out.append(("a", m.group(3), m.group(4)))
-        elif m.group(5) is not None or m.group(6) is not None:
-            out.extend(inline(m.group(5) or m.group(6), dict(style, **BOLD)))
-        elif m.group(7) is not None or m.group(8) is not None:
-            out.extend(inline(m.group(7) or m.group(8), dict(style, **ITALIC)))
-        elif m.group(9) is not None:
-            out.extend(inline(m.group(9), dict(style, **STRIKE)))
+        elif m.group(5) is not None:
+            parsed = _parse_at(m.group(3) if m.group(3) is not None else m.group(4), m.group(5))
+            if parsed is None:
+                plain(m.group(0))
+            else:
+                out.append(("at", parsed[0], parsed[1], dict(style)))
+        elif m.group(6) is not None:
+            out.append(("a", m.group(6), m.group(7)))
+        elif m.group(8) is not None or m.group(9) is not None:
+            out.extend(inline(m.group(8) or m.group(9), dict(style, **BOLD)))
+        elif m.group(10) is not None or m.group(11) is not None:
+            out.extend(inline(m.group(10) or m.group(11), dict(style, **ITALIC)))
+        elif m.group(12) is not None:
+            out.extend(inline(m.group(12), dict(style, **STRIKE)))
         else:
-            out.append(("a", m.group(10), m.group(10)))
+            out.append(("a", m.group(13), m.group(13)))
     plain(text[at:])
     return out
 
@@ -150,12 +181,43 @@ EMOJI_TOKEN = re.compile(r"\[([^\[\]\r\n]+)\]")
 
 
 def build_plain(L, text):
-    """One literal TEXT element, matching the gateway's plain message shape."""
-    rt = L.entities.RichText(innerText=text)
-    rt.elementIds.append("1")
-    element = rt.elements.dictionary["1"]
-    element.tag = TAG_TEXT
-    element.property = L.entities.RichTextElement.TextProperty(content=text).SerializeToString()
+    """Plain TEXT message rich text; keeps literal text while honoring valid <at> mentions."""
+    E = L.entities.RichTextElement
+    pieces, pos, has_at = [], 0, False
+    for m in _AT_TAG.finditer(text):
+        parsed = _parse_at(m.group(1) if m.group(1) is not None else m.group(2), m.group(3))
+        if parsed is None:
+            continue
+        has_at = True
+        if pos < m.start():
+            pieces.append(("text", text[pos:m.start()]))
+        pieces.append(("at", parsed[0], parsed[1]))
+        pos = m.end()
+    if not has_at:
+        rt = L.entities.RichText(innerText=text)
+        rt.elementIds.append("1")
+        element = rt.elements.dictionary["1"]
+        element.tag = TAG_TEXT
+        element.property = E.TextProperty(content=text).SerializeToString()
+        return rt
+    if pos < len(text):
+        pieces.append(("text", text[pos:]))
+    rt = L.entities.RichText()
+    inner = []
+    for idx, piece in enumerate(pieces, 1):
+        eid = str(idx)
+        rt.elementIds.append(eid)
+        el = rt.elements.dictionary[eid]
+        if piece[0] == "at":
+            el.tag = TAG_AT
+            el.property = E.AtProperty(userId=piece[2], content=piece[1]).SerializeToString()
+            rt.atIds.append(eid)
+            inner.append(piece[1])
+        else:
+            el.tag = TAG_TEXT
+            el.property = E.TextProperty(content=piece[1]).SerializeToString()
+            inner.append(piece[1])
+    rt.innerText = "".join(inner)
     return rt
 
 
@@ -201,6 +263,9 @@ def build(L, markdown, footer="", emojis=None, images=()):
         for kind, *rest in pieces or [("text", " ", {})]:
             if kind == "text":
                 text_elements(p.childIds, rest[0], rest[1])
+            elif kind == "at":
+                add(p.childIds, TAG_AT, E.AtProperty(userId=rest[1], content=rest[0]), rest[2])
+                rt.atIds.append(p.childIds[-1])
             elif kind == "a":
                 add(p.childIds, TAG_A, E.AnchorProperty(href=rest[1], content=rest[0], textContent=rest[0], isCustom=True))
                 rt.anchorIds.append(p.childIds[-1])
