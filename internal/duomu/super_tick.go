@@ -111,6 +111,7 @@ func (sp *Super) byName(list []Agent) map[string]liveAgent {
 func (sp *Super) tick(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
+	sp.tickRouterFallback(parent)
 	if sp.s.ext != nil {
 		sp.s.ext.advanceActionDrafts(sp.now())
 	}
@@ -125,7 +126,8 @@ func (sp *Super) tick(parent context.Context) {
 	// it isn't gone, and its brief must not go to the Router instead. Only
 	// the workers already up before the list can be missing from it.
 	sp.mu.Lock()
-	sp.tickListStartedAt = sp.now()
+	startedAt := sp.now()
+	sp.tickListStartedAt = startedAt
 	// Retirements recorded after this snapshot need their own agent list.
 	retired := maps.Clone(sp.st.retiredRouters)
 	observed := maps.Clone(sp.st.Workers)
@@ -135,13 +137,10 @@ func (sp *Super) tick(parent context.Context) {
 			settled[name] = w
 		}
 	}
+	fences := sp.tickAgentFencesLocked(observed)
 	sp.mu.Unlock()
-	// One computer that hangs must not use up the tick: it is left out of
-	// this list, and what is on it waits for it (away).
-	listCtx, cancelList := context.WithTimeout(ctx, tickListWait)
-	list, answered, ok := sp.agentsListed(listCtx)
-	cancelList()
-	if !ok {
+	list, answered, listAt := sp.pollTickAgents(parent, startedAt, fences)
+	if len(answered) == 0 {
 		// The follow-up clock and the daily batch do not need a live pane.
 		now := time.Now()
 		if sp.s.herdr != nil {
@@ -156,7 +155,10 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Unlock()
 		return
 	}
-	sp.push.watchFor(list, sp.hasPushTargets())
+	sp.mu.Lock()
+	sp.tickListStartedAt = listAt
+	sp.mu.Unlock()
+	sp.push.watchForAnswered(list, sp.hasPushTargets(), answered)
 	sp.finishLaunchCleanup(ctx, answered)
 	sp.closeRetiredRouters(ctx, retired, list, answered)
 	live := sp.byName(list)
@@ -172,7 +174,7 @@ func (sp *Super) tick(parent context.Context) {
 	paused := sp.st.Settings.Paused
 	sp.mu.Unlock()
 	if routerIdle && !paused {
-		sp.routerSettled(ctx, router.Pane)
+		sp.routerSettled(ctx, router.Pane, router.Session)
 	}
 
 	deliveries := map[string][]*Trigger{}
@@ -200,14 +202,14 @@ func (sp *Super) tick(parent context.Context) {
 	// 1. Timers → triggers.
 	for _, t := range sp.st.Timers {
 		if t.DecisionID != "" {
-			if t.Enabled && !t.NextRun.After(now) {
+			if t.isActive() && !t.NextRun.After(now) {
 				if err := sp.fireAutoPickTimerLocked(t, now); err != nil {
 					log.Printf("auto-pick timer %s: %v", t.ID, err)
 				}
 			}
 			continue
 		}
-		if t.Enabled && !t.NextRun.After(now) {
+		if t.isActive() && !t.NextRun.After(now) {
 			if t.WakeOn != nil || t.LinkedWatchID != "" {
 				sp.fireWatchTimerTimeoutLocked(t, now)
 				continue
@@ -228,6 +230,7 @@ func (sp *Super) tick(parent context.Context) {
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	privateDeliveryReady := sp.wbAskDeliveryReady(live[routerName].Pane)
 	docTurns := map[string]bool{}
+	var pendingMediaIDs, expiredMediaIDs []string
 	releaseStash := sp.notifyStashReleaseLocked()
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" || (t.Receipt != nil && t.Receipt.State == "launching") {
@@ -250,6 +253,9 @@ func (sp *Super) tick(parent context.Context) {
 					continue
 				}
 			}
+		}
+		if sp.taskTriggerDeferredLocked(t) {
+			continue
 		}
 		if !sp.taskTriggerCurrentLocked(t) {
 			t.Status = "ignored"
@@ -293,6 +299,18 @@ func (sp *Super) tick(parent context.Context) {
 			if sp.s.ext.larkBindingForThread(botThread) == nil {
 				continue // reconnect first so queued requests can be rechecked against the owner
 			}
+		}
+		if len(t.LarkMediaRefs) > 0 && len(t.Deliveries) == 0 {
+			if !paused && !t.At.IsZero() && now.Sub(t.At) >= larkMediaRetryWindow {
+				if sp.failPendingLarkMediaLocked("", t) {
+					expiredMediaIDs = append(expiredMediaIDs, t.ID)
+				}
+				continue
+			}
+			if !paused {
+				pendingMediaIDs = append(pendingMediaIDs, t.ID)
+			}
+			continue
 		}
 		if req := t.LarkRequest; t.WaitForConvWorker && t.Source == larkSource && req != nil && req.Doc != nil {
 			if docTurns[t.Thread] {
@@ -348,6 +366,15 @@ func (sp *Super) tick(parent context.Context) {
 	routerAlive := router.Pane != ""
 	sp.mu.Unlock()
 
+	for _, trigID := range expiredMediaIDs {
+		sp.clearMediaFetchBackoff(trigID)
+	}
+	if !paused {
+		for _, trigID := range pendingMediaIDs {
+			sp.maybeStartTriggerMediaFetch(trigID, now)
+		}
+	}
+
 	// Worker completion summaries need file/screen IO: do it outside the lock.
 	var dialogs sync.WaitGroup
 	for _, f := range fin {
@@ -392,7 +419,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	resuming.Wait()
 
-	if !routerAlive && turn != nil && !turn.emptyTerminalRegion() && !away[machineOf(turn.Pane)] && !away[sp.targetMachine(routerName)] && !unconfirmed[routerName] && !sp.dreaming() {
+	if !sp.routerFallbackBlocksDelivery() && !routerAlive && turn != nil && !turn.emptyTerminalRegion() && !away[machineOf(turn.Pane)] && !away[sp.targetMachine(routerName)] && !unconfirmed[routerName] && !sp.dreaming() {
 		sp.ensureRouter(ctx) // the ledger itself is waiting work
 	}
 
@@ -405,7 +432,7 @@ func (sp *Super) tick(parent context.Context) {
 		if target != routerName && (sp.isPendingStartingRecovery(target) || sp.workerCompactInFlight(target) || sp.isBypassRelaunching(target)) {
 			continue // hold the batch; the relaunch restores the pane shortly
 		}
-		if target == routerName && (sp.handingOver() || sp.dreaming()) {
+		if target == routerName && (sp.routerFallbackBlocksDelivery() || sp.handingOver() || sp.dreaming()) {
 			continue // events wait for the fresh session
 		}
 		a, alive := live[target]
@@ -571,4 +598,5 @@ func (sp *Super) fireTimerLocked(t *Timer, now time.Time) {
 		tr.Title = t.displayTitle()
 	}
 	sp.publishTriggerLocked(tr, th)
+	sp.recordTimerRunStartLocked(t, tr, now)
 }

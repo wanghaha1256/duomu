@@ -40,7 +40,8 @@ type pushNote struct {
 	Choices []string          `json:"choices,omitempty"`
 	// Shown even with a page in front of you: the settings page's test,
 	// pressed with that page open.
-	Always bool `json:"always,omitempty"`
+	Always    bool   `json:"always,omitempty"`
+	dialogSig string // set after reading a non-worker dialog
 }
 
 // pushResult is how a subscription's latest push went. The hub keeps no
@@ -217,6 +218,9 @@ func (wp *webPush) broadcast(ctx context.Context, subject string, notes []pushNo
 		go func() {
 			defer wg.Done()
 			for _, n := range notes {
+				if ctx.Err() != nil {
+					return
+				}
 				ctx, cancel := context.WithTimeout(ctx, pushTimeout)
 				err := wp.deliver(ctx, subject, s, n)
 				cancel()
@@ -250,12 +254,21 @@ func (wp *webPush) watch(list []Agent) {
 }
 
 func (wp *webPush) watchFor(list []Agent, notify bool) {
+	wp.watchForAnswered(list, notify, nil)
+}
+
+func (wp *webPush) watchForAnswered(list []Agent, notify bool, answered map[string]bool) {
 	if wp == nil {
 		return
 	}
 	wp.mu.Lock()
 	defer wp.mu.Unlock()
 	next := make(map[string]string, len(list))
+	for pane, status := range wp.status {
+		if answered != nil && !answered[machineOf(pane)] {
+			next[pane] = status
+		}
+	}
 	for _, a := range list {
 		if a.Agent == nil {
 			continue
@@ -339,6 +352,15 @@ func (wp *webPush) repeat(pane, sig string) bool {
 	return false
 }
 
+// dialogStillPending is the final check for dialog notes that waited
+// behind earlier network sends after the screen was read.
+func (wp *webPush) dialogStillPending(pane, sig string) bool {
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	p, notified := wp.pushed[pane]
+	return notified && p.sig == sig && wp.status[pane] == "blocked"
+}
+
 // answered: you answered pane's dialog (a notification's button, the page's
 // card); the same dialog showing again is a new decision.
 func (wp *webPush) answered(pane string) {
@@ -363,6 +385,10 @@ func (sp *Super) pushSubjectLocked() string {
 // noticeNote is the push for a decision Duomu recorded: a worker's dialog,
 // a --opt or --check message. nil for anything else.
 func noticeNote(n notice) *pushNote {
+	if n.routerEntry != "" {
+		return &pushNote{Title: pushTitle, Body: clip(n.text, 300), Hash: routerEntryHash(n.routerEntry),
+			Tag: "router-quota:" + n.routerEntry, Always: n.routerUrgent}
+	}
 	if n.channel != "" {
 		return &pushNote{Title: pushTitle, Body: n.text, Hash: "#/auto/hooks/ext/" + url.PathEscape(n.channel), Tag: "channel:" + n.channel}
 	}
@@ -448,7 +474,7 @@ func (sp *Super) dialogNotes(ctx context.Context, panes []string) []pushNote {
 			continue
 		}
 		n := notice{task: sp.s.sessionTitle(v), options: choices}
-		p := pushNote{Title: pushTitle, Body: n.line(), Tag: pane, Hash: "#/d/pane/" + url.PathEscape(pane)}
+		p := pushNote{Title: pushTitle, Body: n.line(), Tag: pane, Hash: "#/d/pane/" + url.PathEscape(pane), dialogSig: sig}
 		if len(choices) > 0 {
 			p.Choices, p.Answer = choices, map[string]string{"pane": pane, "sig": sig}
 		}

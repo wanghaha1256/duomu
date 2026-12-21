@@ -1,6 +1,7 @@
 package duomu
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -23,8 +24,8 @@ printf '%s\n' "$@" >> "` + sent + `"
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	binCache.Delete("lark-cli")
-	lark.get(true)
-	t.Cleanup(func() { binCache.Delete("lark-cli"); lark.get(true) })
+	lark.get(context.Background(), true)
+	t.Cleanup(func() { binCache.Delete("lark-cli"); lark.get(context.Background(), true) })
 	return sent
 }
 
@@ -35,7 +36,7 @@ func TestLarkNotify(t *testing.T) {
 	// Looking at Collie: held back.
 	sp.seenPage("", "http://hub:7788", false, 0)
 	sp.queueNotifyLocked(&Entry{Role: "collie", Text: "做完了"})
-	sp.sendNotifications()
+	flushTestNotifications(sp)
 	if _, err := os.Stat(sent); err == nil {
 		t.Fatal("sent while you were looking")
 	}
@@ -44,7 +45,7 @@ func TestLarkNotify(t *testing.T) {
 	sp.seenAt = time.Now().Add(-5 * time.Minute)
 	sp.notifyAt = time.Time{}
 	sp.queueNotifyLocked(&Entry{Role: "collie", Text: "报告：都好了"})
-	sp.sendNotifications()
+	flushTestNotifications(sp)
 	b, err := os.ReadFile(sent)
 	if err != nil {
 		t.Fatal("nothing sent")
@@ -91,8 +92,8 @@ func TestLarkJumpURLAndTextFallback(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	binCache.Delete("lark-cli")
-	lark.get(true)
-	t.Cleanup(func() { binCache.Delete("lark-cli"); lark.get(true) })
+	lark.get(context.Background(), true)
+	t.Cleanup(func() { binCache.Delete("lark-cli"); lark.get(context.Background(), true) })
 
 	sp := &Super{st: defaultState()}
 	sp.st.Settings.NotifyLark = true
@@ -104,7 +105,7 @@ func TestLarkJumpURLAndTextFallback(t *testing.T) {
 	if strings.Contains(noticesText(sp.notifyBuf), "最后一段") {
 		t.Fatal("webhook preview unexpectedly expanded")
 	}
-	if err := larkSend(append([]notice{{text: "降级纯文本"}}, sp.notifyBuf...), "http://hub:7788/#/collie"); err != nil {
+	if err := larkSend(t.Context(), append([]notice{{text: "降级纯文本"}}, sp.notifyBuf...), "http://hub:7788/#/collie"); err != nil {
 		t.Fatalf("larkSend fallback err = %v", err)
 	}
 	b, err := os.ReadFile(sent)
@@ -185,7 +186,7 @@ func TestLarkReplyDecisionCard(t *testing.T) {
 			if e == nil || warn != "" {
 				t.Fatalf("reply: %v, %s", e, warn)
 			}
-			sp.sendNotifications()
+			flushTestNotifications(sp)
 			raw, err := os.ReadFile(sent)
 			if err != nil {
 				t.Fatal(err)
@@ -263,7 +264,7 @@ func TestLarkLongDecisionBatch(t *testing.T) {
 	for _, id := range []string{"first", "second", "third", "fourth"} {
 		sp.queueNotifyLocked(&Entry{ID: id, Role: "collie", Check: true, Text: id + strings.Repeat("<", 2000)})
 	}
-	if err := larkSend(sp.notifyBuf, ""); err != nil {
+	if err := larkSend(t.Context(), sp.notifyBuf, ""); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(sent)

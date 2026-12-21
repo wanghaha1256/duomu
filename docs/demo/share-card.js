@@ -533,6 +533,29 @@
     return /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{2,}:?\s*\|\s*$/.test(line);
   }
 
+  function matchFenceOpen(line) {
+    const m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+    if (!m || (m[2][0] === "`" && m[3].includes("`"))) return null;
+    return m;
+  }
+
+  function stripFencedCodeBlocks(text, replacement) {
+    const openFence = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/gm;
+    let result = "", cursor = 0, open;
+    while ((open = openFence.exec(text))) {
+      const [line, , fence, info] = open;
+      if (fence[0] === "`" && info.includes("`")) continue;
+      const contentStart = open.index + line.length + 1;
+      const closeFence = new RegExp("^ {0,3}" + fence[0] + "{" + fence.length + ",}[ \\t]*$", "gm");
+      closeFence.lastIndex = contentStart;
+      const close = closeFence.exec(text);
+      result += text.slice(cursor, open.index) + replacement;
+      if (!close) return result;
+      cursor = openFence.lastIndex = close.index + close[0].length;
+    }
+    return result + text.slice(cursor);
+  }
+
   function parseMessageBlocks(entry, msgPrefix, opts = {}) {
     const maxCodeLines = opts.maxCodeLines || MAX_CODE_LINES;
     const role = entry?.role === "user" ? "user" : "collie";
@@ -572,16 +595,18 @@
       if (!line.trim()) { i++; continue; }
 
       // Fenced blocks: kpi, timeline, mermaid, svg, html card/preview, code
-      const fm = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+      const fm = matchFenceOpen(line);
       if (fm) {
+        const indent = fm[1];
         const fenceChar = fm[2][0];
         const fenceLen = fm[2].length;
         const info = (fm[3] || "").trim();
-        const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
+        const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+        const indentRe = indent ? new RegExp(`^ {1,${indent.length}}`) : null;
         const codeLines = [];
         i++;
         while (i < lines.length && !closeRe.test(lines[i])) {
-          codeLines.push(lines[i]);
+          codeLines.push(indentRe ? lines[i].replace(indentRe, "") : lines[i]);
           i++;
         }
         if (i < lines.length) i++;
@@ -815,7 +840,7 @@
       while (i < lines.length) {
         const nxt = lines[i];
         if (!nxt.trim()) break;
-        if (/^( {0,3})(`{3,}|~{3,})/.test(nxt)) break;
+        if (matchFenceOpen(nxt)) break;
         if (/^\s*(?:#{1,4}\s+|>|[-*+]\s+|\d+[.)]\s+|(?:[-*_]\s*){3,}$|\$\$|\\\[|<details\b)/i.test(nxt)) break;
         if (nxt.includes("|") && i + 1 < lines.length && isTableSepLine(lines[i + 1])) break;
         if (/^\s*(?:\[image:[^\]]+\]\s*)+$/.test(nxt)) break;
@@ -845,8 +870,8 @@
   const entryIdOf = (e) => String(e?.id || e?.client_id || "").trim();
 
   function snippetOf(entry) {
-    const clean = String(entry?.text || "")
-      .replace(/```[\s\S]*?```/g, " [code] ")
+    const raw = String(entry?.text || "").replace(/\r\n?/g, "\n");
+    const clean = stripFencedCodeBlocks(raw, " [code] ")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
       .replace(/[#>*`*_~]/g, "")
       .replace(/\s+/g, " ")

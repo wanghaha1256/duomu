@@ -43,12 +43,14 @@ type Server struct {
 
 	agy             agyBindings // Antigravity transcripts inferred for the local panes
 	dialogs         dialogSubmissions
+	delegated       delegatedCache
 	headless        headlessManager // exited CLI sessions running a native headless turn
 	sessionLaunches sessionLaunchLocks
 
 	leaderObservers leaderNodeProgress
 	contextLaunches sync.Map // local pane id → cached contextLaunch
 	effortSwitches  sync.Map // pane ids with a Claude effort switch in progress
+	pendingSwitches pendingSwitchStore
 	diagnosticRuns  sync.Map // machine ID → active self-check
 
 	diskScanRuns    sync.Map    // machine ID → active hub request
@@ -58,6 +60,7 @@ type Server struct {
 	larkArtifactRun     larkCommandRunner
 	larkWhoamiRun       larkCommandRunner
 	larkMedia           larkMediaGrants
+	inboxMediaPrune     inboxMediaPruner
 	larkLookups         larkLookupCache
 	larkPerm            larkPermState
 	taskProjectScan     sync.Mutex
@@ -70,6 +73,7 @@ type Server struct {
 	usage               *usageHub   // hub only: persisted token usage collector in metrics.db; nil in tests
 	wakes               paneWake    // streams to nudge when input reaches a pane
 	screens             screenMetaCache
+	paneHistories       paneHistoryCache
 	resizer             paneResizer  // temporary PTY resizes for narrow screen-mode viewers
 	direct              directTokens // node only: tokens for a browser on this computer
 	previews            previewStore
@@ -103,6 +107,10 @@ type Server struct {
 	subUsageMu  sync.Mutex
 	subUsage    *subUsageCollector // per-machine local subscription usage collector
 	subUsageAgg *subUsageHub       // hub only: multi-machine subscription usage aggregator
+
+	transcriptSearchOnce  sync.Once
+	transcriptSearchSlots chan struct{}
+	sessionIndexer        *sessionSearchIndexer
 }
 
 func (s *Server) Routes() http.Handler {
@@ -163,7 +171,10 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("POST /api/agents/{target}/prompt", s.wrapLeaderInput(wrap, s.promptAgent))
 	mux.Handle("GET /api/panes/{id}/stream", wrap(s.streamPane))
 	mux.Handle(paneChatRoute, wrap(s.streamChat))
-	mux.Handle("GET /api/panes/{id}/earlier", wrap(s.paneEarlier))
+	mux.Handle("GET "+delegatedPath, wrap(s.serveDelegated))
+	mux.Handle("GET "+delegatedLogPath, wrap(s.serveDelegated))
+	mux.Handle(paneEarlierRoute, wrap(s.paneEarlier))
+	mux.Handle("POST /api/panes/{id}/transcript/search", wrap(s.paneTranscriptSearch))
 	mux.Handle(paneLastRoute, wrap(s.lastMessage))
 	mux.Handle("GET /api/panes/{id}/logged", wrap(s.paneLogged))
 	mux.Handle(paneAskRoute, wrap(s.paneAsk))
@@ -171,7 +182,8 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("POST /api/panes/{id}/text", s.wrapLeaderInput(wrap, s.sendText))
 	mux.Handle("POST /api/panes/{id}/keys", s.wrapLeaderInput(wrap, s.sendKeys))
 	mux.Handle("POST /api/panes/{id}/resize", wrap(s.resizePane))
-	mux.Handle("POST /api/panes/{id}/model", wrap(s.switchModel))
+	mux.Handle(paneModelRoute, wrap(s.switchModel))
+	mux.Handle(paneModelPendingRoute, wrap(s.cancelPendingModel))
 	mux.Handle("POST /api/panes/{id}/close", wrap(s.closePane))
 	mux.Handle("POST /api/workspaces/{id}/close", wrap(s.closeWorkspace))
 	mux.Handle("POST /api/uploads", wrap(s.upload))
@@ -190,10 +202,12 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("GET /api/context", wrap(s.getContextUsage))
 	mux.Handle("POST /api/update", wrap(s.selfUpdate))
 	mux.Handle("GET /api/transcript", wrap(s.getTranscript))
+	mux.Handle("POST /api/transcript/search", wrap(s.historyTranscriptSearch))
 	mux.Handle("POST /api/seen", wrap(s.seenPane))
 	mux.Handle("GET /api/external", wrap(s.listExternal))
-	mux.Handle("GET /api/external/{id}/chat", wrap(s.streamExternal))
-	mux.Handle("GET /api/external/{id}/earlier", wrap(s.externalEarlier))
+	mux.Handle(externalChatRoute, wrap(s.streamExternal))
+	mux.Handle(externalEarlierRoute, wrap(s.externalEarlier))
+	mux.Handle("POST /api/external/{id}/transcript/search", wrap(s.externalTranscriptSearch))
 	mux.Handle("POST /api/external/{id}/takeover", wrap(s.takeOverExternal))
 	mux.Handle("POST /api/handover/external/{id}/stop", wrap(s.handoverExternalStop))
 	mux.Handle("POST /api/external/{id}/send", wrap(s.sendExternal))
@@ -220,6 +234,7 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("POST "+nodeTaskDeliveryPath, s.nodeTaskDelivery)
 	mux.HandleFunc("POST "+nodeTaskProjectsPath, s.nodeTaskProjects)
 	mux.HandleFunc("POST "+nodeAsidePath, s.nodeAside)
+	mux.HandleFunc("POST "+nodeRouterProbePath, s.nodeRouterQuotaProbe)
 	mux.HandleFunc("POST "+nodeTaskDeliveryDiffPath, s.nodeTaskDeliveryDiff)
 	mux.HandleFunc("POST "+nodePreviewPath, s.nodeMintPreview)
 	mux.Handle("GET "+nodePreviewPath+"/{ticket}", compress(http.HandlerFunc(s.nodePreviewBytes)))

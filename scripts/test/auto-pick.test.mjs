@@ -143,20 +143,20 @@ test("model is null without auto_pick and maps scheduled/waiting/fired/cancelled
   assert.equal(shared.autoPickModel({ id: "e7", auto_pick: { state: "unknown" } }, null, now), null);
 });
 
-test("settings options list all twelve tiers with 1800 default and preserve unknown values", () => {
+test("settings options list all twelve tiers with 900 default and preserve unknown values", () => {
   const { shared } = loadAutoPick();
   const html = shared.autoPickSettingsOptions(undefined);
   for (const v of [0, 180, 300, 600, 900, 1800, 3600, 7200, 10800, 18000, 43200, 86400]) {
     assert.match(html, new RegExp(`<option value="${v}"`));
   }
-  assert.match(html, /<option value="1800" selected>/);
+  assert.match(html, /<option value="900" selected>/);
   assert.equal((html.match(/<option/g) || []).length, 12);
   assert.match(shared.autoPickSettingsOptions(0), /<option value="0" selected>/);
   assert.match(shared.autoPickSettingsOptions(300), /<option value="300" selected>/);
   // A value the backend added later is rendered selected rather than reset.
   const unknown = shared.autoPickSettingsOptions(12345);
   assert.match(unknown, /<option value="12345" selected>/);
-  assert.match(unknown, /<option value="1800">/);
+  assert.match(unknown, /<option value="900">/);
 });
 
 test("preset labels localize to Chinese and English", () => {
@@ -333,6 +333,25 @@ test("draft-open cancel only fires for a live scheduled card", async () => {
   assert.equal(await plain.shared.cancelAutoPickOnDraft("e41"), true, "a card without a countdown opens the box");
 });
 
+test("a parked or restored card never displays the cached countdown or cancels again", async () => {
+  const card = { id: "e40", auto_pick: { state: "scheduled", choice: "A" } };
+  let pending = [];
+  const { shared } = loadAutoPick({
+    chatEntries: () => [card],
+    activePending: () => pending,
+    api: async () => { throw new Error("the transfer already cancelled this countdown"); },
+  });
+  shared.sup = { livePending: true, pinned: [{ id: card.id, deferred: true }] };
+  assert.equal(shared.autoPickModel(card, null).state, "cancelled");
+  assert.equal(await shared.cancelAutoPickOnDraft(card.id), true);
+  shared.sup.pinned = [];
+  pending = [{ id: card.id }];
+  assert.equal(shared.autoPickModel(card, pending[0]).state, "cancelled");
+  assert.equal(await shared.cancelAutoPickOnDraft(card.id), true);
+  shared.sup.livePending = false;
+  assert.equal(shared.autoPickModel(card, null).state, "scheduled");
+});
+
 test("draft-open cancel keeps the box shut when the cancel fails or the Hub already picked", async () => {
   for (const status of [409, 500]) {
     const env = loadAutoPick({
@@ -465,7 +484,7 @@ test("settingsHTML places auto-pick after auto-archive and before bypass with al
   const gen = module(shared);
   const { settingsHTML } = gen.next().value;
   gen.next();
-  const html = settingsHTML({ settings: { auto_pick_seconds: 1800 }, router_dir: "~/.collie/router" });
+  const html = settingsHTML({ settings: { auto_pick_seconds: 900 }, router_dir: "~/.collie/router" });
   const otherIdx = html.indexOf("其他</h4>");
   const card = html.slice(otherIdx, html.indexOf("</section>", otherIdx));
   const archiveIdx = card.indexOf('name="auto_archive"');
@@ -473,7 +492,7 @@ test("settingsHTML places auto-pick after auto-archive and before bypass with al
   const bypassIdx = card.indexOf('name="bypass"');
   assert.ok(archiveIdx > 0 && autoIdx > archiveIdx && bypassIdx > autoIdx, "order: archive, auto-pick, bypass");
   assert.match(card, /<select name="auto_pick_seconds"[^>]*>/);
-  assert.match(card, /<option value="1800" selected>/);
+  assert.match(card, /<option value="900" selected>/);
   assert.match(card, /推荐项倒计时代选/);
   assert.equal((card.match(/<option value="/g) || []).length >= 12, true);
 });

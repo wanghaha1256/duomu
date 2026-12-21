@@ -41,9 +41,10 @@ type AgentView struct {
 	IsAgent         bool       `json:"is_agent"`
 	IsRouter        bool       `json:"is_router"`
 	WorkerShell     bool       `json:"worker_shell,omitempty"` // a running worker's shell pane while its agent starts (ended leftovers stay visible)
-	Machine         string     `json:"machine"`
-	Run             *[2]string `json:"run,omitempty"` // model, effort: its latest reply's, else what Collie started it with
-	Context         *ctxUsage  `json:"context,omitempty"`
+	Machine         string              `json:"machine"`
+	Run             *[2]string          `json:"run,omitempty"` // model, effort: its latest reply's, else what Collie started it with
+	PendingSwitch   *pendingModelSwitch `json:"pending_switch,omitempty"`
+	Context         *ctxUsage           `json:"context,omitempty"`
 	DoneSince       time.Time  `json:"done_since,omitzero"` // when the current unread "done" round finished
 	HumanAt         time.Time  `json:"human_at,omitzero"`   // the human's last message in it, else its start
 	StartedAt       time.Time  `json:"started_at,omitzero"` // stable start time (e.g. worker creation)
@@ -181,6 +182,11 @@ func (s *Server) state(ctx context.Context) PaneState {
 					}
 				}
 				v.Run = &ran
+			}
+			if v.Machine == "" {
+				v.PendingSwitch = s.pendingSwitch(local)
+			} else {
+				v.PendingSwitch = ps.PendingSwitch
 			}
 		}
 		if v.IsRouter || s.isWorkbenchRouterDir(cwd) || cwd != "" && v.Machine == machine && cwd == routerDir {
@@ -362,7 +368,7 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	wantSummary := r.URL.Query().Get("workers") == "summary"
 	allWorkers := r.URL.Query().Get("workers") == "all"
 	omitEntries := r.URL.Query().Get("entries") == "0"
-	var lastState, lastSuper, lastLifecycle, lastTasks, lastActivityLogs, lastBookmarks []byte
+	var lastState, lastSuper, lastLifecycle, lastTasks, lastActivityLogs, lastBookmarks, lastTimers []byte
 	listsChanged, stopLists := s.herdr.listsUpdates()
 	defer stopLists()
 	tick := time.NewTicker(1 * time.Second)
@@ -431,6 +437,9 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if _, err := sse.sendChangedJSON("bookmarks-version", s.bookmarksVer(), &lastBookmarks); err != nil {
+			return err
+		}
+		if _, err := sse.sendChangedJSON("timers-version", s.timersDigest(), &lastTimers); err != nil {
 			return err
 		}
 		return nil
@@ -548,4 +557,61 @@ func (s *Server) tasksDigest() string {
 	s.tasksDigestAt = now
 	s.tasksDigestVal = val
 	return val
+}
+
+// timersDigest returns a compact hash of the visible timer list so SSE clients
+// refresh open timer views when CLI, another tab, or a tick mutates any timer
+// even when the main super snapshot payload did not change.
+func (s *Server) timersDigest() string {
+	if s.sup == nil {
+		return "0"
+	}
+	sp := s.sup
+	sp.mu.Lock()
+	ts := sortedTimers(sp.st.Timers)
+	h := fnv.New64a()
+	var buf [8]byte
+	writeStr := func(v string) {
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	writeTime := func(tm time.Time) {
+		var ns uint64
+		if !tm.IsZero() {
+			ns = uint64(tm.UnixNano())
+		}
+		binary.LittleEndian.PutUint64(buf[:], ns)
+		_, _ = h.Write(buf[:])
+	}
+	for _, t := range ts {
+		writeStr(t.ID)
+		writeStr(t.Spec)
+		writeStr(t.Title)
+		writeStr(t.Text)
+		writeStr(t.Thread)
+		writeStr(t.Target)
+		writeStr(t.Owner)
+		writeStr(t.Timezone)
+		var flags byte
+		if t.Enabled {
+			flags |= 1
+		}
+		if t.Paused {
+			flags |= 2
+		}
+		_, _ = h.Write([]byte{flags})
+		writeTime(t.NextRun)
+		if t.PausedAt != nil {
+			writeTime(*t.PausedAt)
+		} else {
+			writeTime(time.Time{})
+		}
+		if t.LastRun != nil {
+			writeTime(*t.LastRun)
+		} else {
+			writeTime(time.Time{})
+		}
+	}
+	sp.mu.Unlock()
+	return fmt.Sprintf("%d:%016x", len(ts), h.Sum64())
 }

@@ -45,6 +45,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/stop", s.superStop)
 	api("POST /api/super/answer", s.superAnswer)
 	api("GET /api/super/decision", s.superDecision)
+	api("POST /api/super/defer-pending", s.superDeferPending)
 	api("POST /api/super/decide", s.superDecide)
 	api("POST /api/super/decided", s.superDecided)
 	api("POST /api/super/auto-pick/cancel", s.superCancelAutoPick)
@@ -76,8 +77,11 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/triggers", s.superTriggers)
 	api("POST "+threadDeletePath, s.superDeleteThreads)
 	api("GET /api/super/timers", s.superTimers)
+	api("GET /api/super/timers/{id}/history", s.superTimerHistory)
 	api("POST /api/super/timers", s.superAddTimer)
 	api("POST /api/super/timers/{id}", s.superUpdateTimer)
+	api("POST /api/super/timers/{id}/pause", s.superPauseTimer)
+	api("POST /api/super/timers/{id}/resume", s.superResumeTimer)
 	api("POST /api/super/timers/{id}/delete", s.superDeleteTimer)
 	api("GET /api/super/watches", s.superWatches)
 	api("GET /api/super/watches/{id}/hits", s.superWatchHits)
@@ -103,6 +107,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/topic/reopen", s.superTopicReopen)
 	api("POST /api/super/topic/undo-close", s.superTopicUndoClose)
 	mux.HandleFunc("GET /api/super/search", s.superSearchAuth)
+	mux.HandleFunc("POST /api/search/sessions", s.searchSessionsAuth)
 	api("GET /api/super/memory", s.superMemory)
 	api("GET /api/super/memory/search", s.superMemorySearch)
 	api("POST /api/super/memory", s.superSaveMemory)
@@ -111,6 +116,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/router/restart", s.superRestartRouter)
 	api("POST /api/super/router/restart-with-handover", s.superRestartWithHandover)
 	api("POST /api/super/router/switch-agent", s.superSwitchAgent)
+	s.routerFallbackRoutes(api)
 	mux.HandleFunc("POST /hooks/{source}", s.webhook)
 	mux.HandleFunc("POST /hooks/managed/github/{instance}", s.managedGitHubWebhook)
 	mux.HandleFunc("GET /dl/{ref}/{n}", s.serveDownload) // signed, no sign-in (ext_links.go)
@@ -207,6 +213,25 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "读取聊天记录失败"})
 		return
 	}
+	// Non-main chat cards also appear in the live tray. Include an explicit
+	// jump target after it leaves the main chat's history window.
+	if around > 0 {
+		sp.mu.Lock()
+		target, _, lookupErr := sp.lookupEntryLocked(q.Get("around"))
+		sp.mu.Unlock()
+		if lookupErr != nil {
+			log.Printf("duomu: read chat jump target: %v", lookupErr)
+			writeJSON(w, 500, map[string]string{"error": "读取聊天记录失败"})
+			return
+		}
+		if askEntry(target) && !isMainThread(target.Thread) {
+			at := slices.IndexFunc(es, func(e *Entry) bool { return idNum(e.ID) > around })
+			if at < 0 {
+				at = len(es)
+			}
+			es = slices.Insert(es, at, target)
+		}
+	}
 	// Use the queried edges even if a private row is filtered out below.
 	var first, last string
 	if len(es) > 0 {
@@ -285,7 +310,7 @@ func (s *Server) superSearch(w http.ResponseWriter, r *http.Request) {
 
 // superLark says whom the hub's lark-cli would write to.
 func (s *Server) superLark(w http.ResponseWriter, r *http.Request) {
-	_, _, who, problem := lark.get(r.URL.Query().Has("fresh"))
+	_, _, who, problem := lark.get(r.Context(), r.URL.Query().Has("fresh"))
 	writeJSON(w, 200, map[string]any{"ready": problem == "", "who": who, "problem": problem})
 }
 
@@ -317,6 +342,16 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, ok := fields["auto_approve_command"]; !ok {
 			ns.AutoApproveCommand = sp.st.Settings.AutoApproveCommand
+		}
+		if _, ok := fields["router_failover"]; !ok {
+			ns.RouterFailover = sp.st.Settings.RouterFailover.clone()
+		} else if err := ns.RouterFailover.validate(); err != nil {
+			sp.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		for i := range ns.RouterFailover.Chain {
+			ns.RouterFailover.Chain[i].Machine = s.machineByName(ns.RouterFailover.Chain[i].Machine)
 		}
 		if _, ok := fields["promise_check"]; !ok {
 			ns.PromiseCheck = sp.st.Settings.PromiseCheck
@@ -350,6 +385,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		ns.aliasesOwnModels()
+		if ns.RouterFailover.Enabled && ns.RouterAlias != "" {
+			ns.RouterArgs = nil
+		}
 		ns.RouterMachine = s.machineByName(ns.RouterMachine)
 		ns.migrateReply()
 		if ns.DreamAt != "off" {
@@ -406,12 +444,36 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		// human approval flow. A generic settings POST — even one carrying a
 		// command_families field — can neither add nor remove grants.
 		ns.CommandFamilies = slices.Clone(prev.CommandFamilies)
+		resetFallback := !primaryRouterTarget(prev).sameLaunch(primaryRouterTarget(ns)) ||
+			(prev.RouterFailover.Enabled && !ns.RouterFailover.Enabled)
+		rt := sp.routerFallback
+		if resetFallback && (rt.Phase != "" || rt.Intent != nil) &&
+			(sp.routerLaunching || sp.routerRestarting || sp.routerSwitch != nil || sp.handover != nil || sp.dream != nil ||
+				rt.CascadeProbe || (rt.Intent != nil && rt.Intent.State != coldSwitchAwaitingReceipt)) {
+			sp.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "Duomu 正在切换或整理记忆，请稍后再试"})
+			return
+		}
 		if !slices.Equal(prev.RouterArgs, ns.RouterArgs) || prev.AskPermissions != ns.AskPermissions {
 			// Older launch records lack these options. Use the saved values
 			// before the first edit until the next launch records fresh ones.
 			if launch := sp.routerLaunchLocked(); launch.Options == nil {
-				launch.Options = routerOptions(prev)
+				launch.Options = &routerLaunchOptions{Args: sp.effectiveRouterSettingsLocked().Args, AskPermissions: prev.AskPermissions}
 				sp.saveRouterLaunchLocked(launch)
+			}
+		}
+		if resetFallback && (sp.isFallbackExhaustedLocked() || sp.routerFallback.PendingTail != nil) {
+			pane := sp.listedRouterPaneLocked()
+			if err := sp.planRouterPrimarySettingsLocked(ns, pane, sp.routerQuotaSessionLocked(pane)); err != nil {
+				sp.mu.Unlock()
+				queuedWriteError(w, err)
+				return
+			}
+		} else if resetFallback {
+			if err := sp.commitRouterPrimarySettingsLocked(ns); err != nil {
+				sp.mu.Unlock()
+				queuedWriteError(w, err)
+				return
 			}
 		}
 		if prev.AutoPickSeconds > 0 && ns.AutoPickSeconds == 0 {
@@ -423,6 +485,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		} else {
 			sp.st.Settings = ns
 		}
+		sp.invalidateRouterPrimaryProbeLocked()
 		sp.syncNotifyStashSettingsLocked(ns.NotifyStash)
 	}
 	if body.Policies != nil {

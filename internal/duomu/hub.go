@@ -2,6 +2,7 @@ package duomu
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -45,10 +46,29 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		}
 		var body []byte
 		switch {
+		case r.URL.Path == delegatedPath || r.URL.Path == delegatedLogPath:
+			q := r.URL.Query()
+			machine = q.Get("machine")
+			for _, key := range []string{"pane", "external"} {
+				if v := q.Get(key); v != "" {
+					local, owner := split(v)
+					if owner != "" && machine != "" && machine != owner {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid session owner"})
+						return
+					}
+					machine = cmp.Or(owner, machine)
+					q.Set(key, local)
+				}
+			}
+			if pane := join(q.Get("pane"), machine); pane != "" && s.privateWorkbenchPane(pane) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "session unavailable"})
+				return
+			}
+			r.URL.RawQuery = q.Encode()
 		case r.URL.Path == "/api/file" && r.Header.Get("Sec-Fetch-Dest") == "document" && isHTMLFileRequest(r.URL.Query()):
 			h(w, r)
 			return
-		case r.URL.Path == fileDirectoryPath, r.URL.Path == "/api/dirs", r.URL.Path == fsCompletePath, r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/commands", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/sysmon", r.URL.Path == tokenBucketsPath, r.URL.Path == "/api/sub-usage", r.URL.Path == "/api/sub-usage/inventory", r.URL.Path == "/api/sub-usage/probe":
+		case r.URL.Path == fileDirectoryPath, r.URL.Path == "/api/dirs", r.URL.Path == fsCompletePath, r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/transcript/search", r.URL.Path == "/api/models", r.URL.Path == "/api/commands", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/sysmon", r.URL.Path == tokenBucketsPath, r.URL.Path == "/api/sub-usage", r.URL.Path == "/api/sub-usage/inventory", r.URL.Path == "/api/sub-usage/probe":
 			machine = r.URL.Query().Get("machine")
 			if r.URL.Path == "/api/update" {
 				// The hub already knows the latest release; a node that reaches
@@ -82,6 +102,9 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		}
 		if machine == "" {
 			h(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/transcript/search") && !s.authorizeTranscriptSearch(w, r) {
 			return
 		}
 		var legacy http.HandlerFunc
@@ -144,7 +167,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 				// holds preview bytes and the hub negotiates its own gzip.
 				pr.Out.Header.Del("Accept-Encoding")
 			}
-			if path == "/api/transcript" {
+			if path == "/api/transcript" || path == "/api/transcript/search" {
 				delDualHeader(pr.Out.Header, endedTranscriptRoleHeader)
 				if role := s.endedTranscriptRole(q.Get("kind"), q.Get("session"), machine); role != "" {
 					setDualHeader(pr.Out.Header, endedTranscriptRoleHeader, role)
@@ -158,6 +181,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 		ModifyResponse: func(resp *http.Response) error {
 			if r.Pattern == paneChatRoute && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 				resp.Body = s.filterNodeChatScrollback(r.Context(), resp.Body, r.PathValue("id"))
+				resp.Body = s.tapRemoteChatSearchIndex(r.Context(), resp.Body, r, machine)
+			}
+			if r.Pattern == externalChatRoute && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				resp.Body = s.tapRemoteChatSearchIndex(r.Context(), resp.Body, r, machine)
 			}
 			if r.URL.Path == "/api/file" {
 				fileTiming(resp.Header, "file_relay", started)
@@ -170,7 +197,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			// Only a Go mux's route miss allows the legacy herdr path. A
 			// pane not found is JSON, and a lost response may hide a write.
 			const missing = "404 page not found\n"
-			if (legacy != nil || path == nodeLaunchAgentPath) && resp.StatusCode == http.StatusNotFound &&
+			if (legacy != nil || path == nodeLaunchAgentPath || path == delegatedPath || path == delegatedLogPath) && resp.StatusCode == http.StatusNotFound &&
 				resp.Header.Get("Content-Type") == "text/plain; charset=utf-8" {
 				b, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(missing)+1)))
 				if err != nil {
@@ -178,6 +205,16 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 				}
 				if string(b) == missing {
 					resp.Body.Close()
+					if path == delegatedPath || path == delegatedLogPath {
+						b := []byte(`{"tasks":[],"unsupported":true}`)
+						resp.Status, resp.StatusCode = "200 OK", http.StatusOK
+						resp.Header.Set("Content-Type", "application/json")
+						resp.Header.Set("Cache-Control", "no-store")
+						resp.Body = io.NopCloser(bytes.NewReader(b))
+						resp.ContentLength = int64(len(b))
+						resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
+						return nil
+					}
 					if path == nodeLaunchAgentPath {
 						return errNodeLaunchUnsupported
 					}
@@ -215,6 +252,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 					}
 				}
 			}
+			if (r.Pattern == paneModelRoute || r.Pattern == paneModelPendingRoute) && resp.StatusCode == http.StatusOK {
+				forgetMachineTitles(machine)
+				if s.herdr != nil {
+					s.herdr.listsChanged()
+				}
+			}
 			if r.Pattern == paneLastRoute {
 				screen := getDualHeader(resp.Header, nodeTerminalFallbackHeader) == "1"
 				delDualHeader(resp.Header, nodeTerminalFallbackHeader)
@@ -233,6 +276,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 				}
 			}
 			b = suffixIDs(b, machine)
+			if resp.StatusCode == http.StatusOK && (r.URL.Path == "/api/transcript" || r.Pattern == paneEarlierRoute || r.Pattern == externalEarlierRoute) {
+				s.indexRemoteTranscriptJSON(r.Context(), r, machine, b)
+			}
 			if (r.URL.Path == "/api/agents" || r.URL.Path == nodeLaunchAgentPath) && r.Method == http.MethodPost &&
 				(resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted) {
 				var launched struct {

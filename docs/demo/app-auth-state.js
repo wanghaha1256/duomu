@@ -3,6 +3,7 @@ duomuApp.register(function* (shared) {
   yield {
     get showLogin() { return showLogin; },
     get setLoginError() { return setLoginError; },
+    get setBootScreen() { return setBootScreen; },
     get login() { return login; },
     get pair() { return pair; },
     get initialPaneState() { return initialPaneState; },
@@ -26,6 +27,49 @@ duomuApp.register(function* (shared) {
 
   // ───────────────────────────── auth
   let loginError = null;
+  let bootScreenState = "hidden";
+  function renderBootScreen() {
+    const screen = typeof document !== "undefined" ? document.getElementById?.("boot-screen") : null;
+    if (!screen) return;
+    if (bootScreenState === "hidden") {
+      screen.hidden = true;
+      return;
+    }
+    const spinner = document.getElementById("boot-spinner");
+    const title = document.getElementById("boot-title");
+    const detail = document.getElementById("boot-detail");
+    const actions = document.getElementById("boot-actions");
+    const t = (key, zh) => globalThis.DuomuI18n?.t(key) ?? zh;
+    if (bootScreenState === "loading") {
+      if (spinner) spinner.hidden = false;
+      if (title) title.textContent = t("boot.loading", "正在连接 Duomu…");
+      if (detail) { detail.textContent = ""; detail.hidden = true; }
+      if (actions) actions.hidden = true;
+    } else if (bootScreenState === "offline") {
+      if (spinner) spinner.hidden = true;
+      if (title) title.textContent = t("boot.offlineTitle", "当前已离线");
+      if (detail) { detail.textContent = t("boot.offlineDetail", "网络已断开，恢复联网后将自动重连。"); detail.hidden = false; }
+      if (actions) actions.hidden = false;
+    } else if (bootScreenState === "retrying") {
+      if (spinner) spinner.hidden = true;
+      if (title) title.textContent = t("boot.retryingTitle", "暂时无法连接");
+      if (detail) { detail.textContent = t("boot.retryingDetail", "服务或网络暂时不可用，将自动重试。"); detail.hidden = false; }
+      if (actions) actions.hidden = false;
+    } else {
+      if (spinner) spinner.hidden = true;
+      if (title) title.textContent = t("boot.failedTitle", "暂时无法连接");
+      if (detail) { detail.textContent = t("boot.failedDetail", "请检查网络或服务状态后重试。"); detail.hidden = false; }
+      if (actions) actions.hidden = false;
+    }
+    screen.hidden = false;
+  }
+  function setBootScreen(next = "hidden") {
+    bootScreenState = next || "hidden";
+    renderBootScreen();
+  }
+  (typeof document !== "undefined" ? document.getElementById?.("boot-retry") : null)?.addEventListener("click", () => {
+    (0, shared.retryBoot)?.();
+  });
   function setLoginError(next = null) {
     loginError = next;
     renderLoginError();
@@ -45,6 +89,7 @@ duomuApp.register(function* (shared) {
     globalThis.duomuLarkReader?.close();
     lastTasksVersion = undefined;
     lastBookmarksVersion = undefined;
+    lastTimersVersion = undefined;
     supFreshness = 0;
     const appEl = (0, shared.$)("#app");
     if (appEl && !appEl.hidden) loginError = null;
@@ -55,6 +100,8 @@ duomuApp.register(function* (shared) {
     (0, shared.resetHeaderStatus)?.();
     (0, shared.dropSnap)();
     shared.resetLeaderPins?.();
+    (0, shared.cancelBootRetry)?.();
+    setBootScreen("hidden");
     if (appEl) appEl.hidden = true;
     (0, shared.$)("#login").hidden = false;
     // Drop the in-memory history mirror on every sign-out/401 path so a stale
@@ -120,7 +167,7 @@ duomuApp.register(function* (shared) {
       setLoginError(/^[A-Z2-7]{8}$/i.test(v) ? { kind: "pair", raw: err.message } : { kind: "token" });
     }
   });
-  globalThis.DuomuI18n?.onChange?.(() => renderLoginError());
+  globalThis.DuomuI18n?.onChange?.(() => { renderLoginError(); renderBootScreen(); });
   (0, shared.$)("#logout").addEventListener("click", async () => {
     const sw = (0, shared.beginHeaderStatusAuthSwitch)?.();
     try {
@@ -182,12 +229,27 @@ duomuApp.register(function* (shared) {
     state = mergedState();
     if (typeof shared.reconcileClearPendingLocal === "function") shared.reconcileClearPendingLocal(null, state.agents);
   }
+  let remoteSideFrame = 0;
+  function scheduleRemoteSide() {
+    if (remoteSideFrame) return;
+    const run = () => {
+      remoteSideFrame = 0;
+      (0, shared.drawBehindFile)(shared.renderSide);
+    };
+    if (typeof requestAnimationFrame === "function" && (typeof document === "undefined" || !document.hidden)) {
+      remoteSideFrame = requestAnimationFrame(run);
+    } else {
+      remoteSideFrame = 1;
+      if (typeof queueMicrotask === "function") queueMicrotask(run);
+      else setTimeout(run, 0);
+    }
+  }
   function remoteChanged() {
     const m = mergedState();
     if (typeof shared.pruneSuperAsks === "function") (0, shared.pruneSuperAsks)(m.agents);
     notifyTransitions(m);
     state = m;
-    (0, shared.renderSide)();
+    scheduleRemoteSide();
     if (view === "pane") (0, shared.renderHead)();
     if (view === "wb") shared.workbench.refreshAgenda();
   }
@@ -220,8 +282,15 @@ duomuApp.register(function* (shared) {
       if (es.readyState === EventSource.CLOSED && r.es === es) setTimeout(() => { if (r.es === es) connectHub(h); }, 5000);
     };
   }
-  async function loadHubs() {
-    try { shared.hubs = (await (0, shared.api)("/api/hubs")).hubs || []; } catch { return; }
+  async function loadHubs(opts = {}) {
+    const reqOpts = opts && (opts.signal || typeof opts.bootGen === "number")
+      ? { ...(opts.signal ? { signal: opts.signal } : {}), ...(typeof opts.bootGen === "number" ? { bootGen: opts.bootGen } : {}) }
+      : undefined;
+    let hubs;
+    try { hubs = (await (0, shared.api)("/api/hubs", reqOpts)).hubs || []; } catch { return; }
+    if (opts?.signal?.aborted) return;
+    if (typeof opts?.bootGen === "number" && typeof shared.bootGeneration === "number" && opts.bootGen !== shared.bootGeneration) return;
+    shared.hubs = hubs;
     shared.shareHubsReady = true;
     for (const [k, r] of shared.remote) if (!shared.hubs.some((h) => h.key === k)) { r.es?.close(); shared.remote.delete(k); }
     for (const h of shared.hubs) if (!shared.remote.get(h.key)?.es || shared.remote.get(h.key).url !== h.url) { connectHub(h); shared.remote.get(h.key).url = h.url; }
@@ -240,6 +309,7 @@ duomuApp.register(function* (shared) {
 
   let lastTasksVersion;
   let lastBookmarksVersion;
+  let lastTimersVersion;
   // SSE liveness: an OPEN EventSource that has not delivered anything for a
   // while is a zombie socket. Page resumes reuse a healthy stream instead of
   // tearing it down, and only reconnect when the socket is actually stale.
@@ -267,6 +337,120 @@ duomuApp.register(function* (shared) {
     const ev = new EventSource("/api/events?workers=summary");
     ev._bornAt = Date.now();
     let machineVersions;
+    let lastSupSideSig = null, lastStateChatSig = null;
+    let bgSideQueued = false, bgChatQueued = false, bgChatOpts = undefined, bgFrame = 0;
+    let bgWantFollow = false, bgFollowPrev = null;
+    const mergeChatOpts = (prev, next) => {
+      if (!prev) return next;
+      if (!next) return prev;
+      return { ...prev, ...next, preserve: !!(prev.preserve || next.preserve) };
+    };
+    const supSideSig = (s) => {
+      if (!s) return "";
+      const r = s.router || {};
+      const f = s.follow || {};
+      return JSON.stringify([
+        r.status, r.replied, !!r.human_turn, r.quiet_background, r.fallback?.phase || "", !!s.quiet_chat,
+        s.worker_title || "", s.queued || 0, !!s.hasPending, f.next || "", f.next_text || "",
+        (s.pending || []).map((p) => p && [p.id, !!p.deferred]),
+        (s.other_pending || []).map((p) => p && p.id),
+        (s.workers || []).map((w) => w && [
+          w.name, w.status, !!w.ended, w.ended_at || "", w.created_at || "", w.pane_id || "", w.session || "",
+          w.conv || "", w.conv_name || "", w.title || "", w.kind || "", w.machine || "",
+          w.recovery || "", !!w.quiet_ask, !!w.ask_muted, w.thread || "", w.cwd || "", w.work_dir || "",
+          w.project_path || "", !!w.pinned, !!w.archived, w.git || null,
+        ]),
+        (s.leaders || []).map((l) => l && [
+          l.id, l.pane, l.parent, l.title, l.machine_name, l.alias, l.primitive,
+          l.created_at, l.started_at, l.status || "", l.ended_at || "",
+        ]),
+        s.ext_links || null,
+      ]);
+    };
+    const stateChatSig = (st, s) => {
+      if (!st) return "";
+      const ws = s?.workers || [];
+      const workerNames = new Set();
+      const workerPanes = new Set();
+      const workerSessions = new Set();
+      for (const w of ws) {
+        if (w?.name) workerNames.add(w.name);
+        if (w?.pane_id) workerPanes.add(w.pane_id);
+        if (w?.session) workerSessions.add(w.session);
+      }
+      const relevantAgents = [];
+      const paneIds = [];
+      for (const a of st.agents || []) {
+        if (!a) continue;
+        paneIds.push(a.pane_id || "");
+        if (a.status === "blocked" || a.is_router || workerPanes.has(a.pane_id) || workerNames.has(a.name) || (a.session && workerSessions.has(a.session))) {
+          relevantAgents.push([
+            a.pane_id, a.name, a.topic, a.status, a.kind, a.cwd, a.work_dir || "", a.machine,
+            a.session || "", a.hub || "", !!a.is_agent,
+            !!a.quiet_ask, !!a.ask_muted, a.ask_sig || "", !!a.is_router, a.git || null,
+          ]);
+        }
+      }
+      return JSON.stringify([
+        !!st.ok,
+        (st.machines || []).map((m) => [m.id, m.name, !!m.online, !!m.local, m.os || "", m.arch || ""]),
+        paneIds,
+        relevantAgents,
+      ]);
+    };
+    const scheduleBgFlush = () => {
+      if (bgFrame) return;
+      const run = () => {
+        bgFrame = 0;
+        if (!current()) {
+          bgSideQueued = false; bgChatQueued = false; bgChatOpts = undefined;
+          bgWantFollow = false; bgFollowPrev = null;
+          return;
+        }
+        const doSide = bgSideQueued;
+        const doChat = bgChatQueued;
+        let opts = bgChatOpts;
+        const wantFollow = bgWantFollow;
+        const followPrev = bgFollowPrev;
+        bgSideQueued = false;
+        bgChatQueued = false;
+        bgChatOpts = undefined;
+        bgWantFollow = false;
+        bgFollowPrev = null;
+        // Re-check live scroll intent before committing a deferred auto-follow
+        // so scrolling up between SSE arrival and rAF never gets pulled back.
+        const liveFollow = doChat && wantFollow && view === "collie" &&
+          !document.hidden && !readOpenPending && !shared.jumpPinned && !shared.readingHistory &&
+          (0, shared.superAtBottom)();
+        if (doSide) (0, shared.drawBehindFile)(shared.renderSide);
+        if (doChat && view === "collie") {
+          if (wantFollow) {
+            const hasLatest = sup.entries.some((entry) => entry.id === superRead.read?.latest);
+            if (liveFollow && hasLatest && superRead.follow(followPrev, true)) {
+              superRead.seeLatest();
+              opts = { scrollBottom: true, background: true };
+            } else if (liveFollow && hasLatest && !superRead.unread) {
+              // Another device already marked the new tail read in the same
+              // frame: no unread cursor advance is needed, keep live bottom follow.
+              opts = { scrollBottom: true, background: true };
+            } else {
+              opts = { ...(opts || {}), scrollBottom: false, preserve: true };
+            }
+            (0, shared.saveSuperRead)();
+          }
+          (0, shared.renderBackgroundChat)(opts);
+        }
+      };
+      if (typeof requestAnimationFrame === "function" && (typeof document === "undefined" || !document.hidden)) {
+        bgFrame = requestAnimationFrame(run);
+      } else {
+        bgFrame = 1;
+        if (typeof queueMicrotask === "function") queueMicrotask(run);
+        else setTimeout(run, 0);
+      }
+    };
+    const queueBgSide = () => { bgSideQueued = true; scheduleBgFlush(); };
+    const queueBgChat = (opts) => { bgChatQueued = true; bgChatOpts = mergeChatOpts(bgChatOpts, opts); scheduleBgFlush(); };
     ev._opened = !!liveEv?._opened;
     const current = () => liveEv === ev;
     ev.addEventListener("session-lifecycle", (e) => { if (current()) shared.lifecycleChanged(e); });
@@ -290,6 +474,12 @@ duomuApp.register(function* (shared) {
       if (lastBookmarksVersion !== undefined && e.data !== lastBookmarksVersion && typeof shared.bookmarksVersionChanged === "function") shared.bookmarksVersionChanged();
       lastBookmarksVersion = e.data;
     });
+    ev.addEventListener("timers-version", (e) => {
+      if (!current()) return;
+      ev._activityAt = Date.now();
+      if (lastTimersVersion !== undefined && e.data !== lastTimersVersion) shared.timersVersionChanged?.();
+      lastTimersVersion = e.data;
+    });
     ev.addEventListener("super", (e) => {
       if (!current()) return;
       ev._activityAt = Date.now();
@@ -304,21 +494,43 @@ duomuApp.register(function* (shared) {
         shared.chatTopicRevisionChanged?.();
       }
       (0, shared.renderResourceAlerts)();
+      if (view !== "collie") shared.renderRouterFailover?.();
       if (typeof markSupFresh === "function") markSupFresh();
       superRead.receive(sup.read);
       (0, shared.applyWorkbench)();
       if (typeof shared.applyKB === "function") (0, shared.applyKB)();
       (0, shared.notifyPending)();
-      (0, shared.renderSide)();
+      const nextSupSideSig = supSideSig(sup);
+      if (nextSupSideSig !== lastSupSideSig) {
+        lastSupSideSig = nextSupSideSig;
+        queueBgSide();
+      }
       if (view !== "collie") shared.renderTaskPanel();
       if (view === "collie") {
-        const keepFollowing = !document.hidden && !readOpenPending && superRead.follow(previous, follow) &&
-          sup.entries.some((entry) => entry.id === superRead.read.latest);
-        if (keepFollowing) superRead.seeLatest();
+        const followBase = bgWantFollow && bgFollowPrev ? bgFollowPrev : previous;
+        const keepFollowing = !document.hidden && !readOpenPending && superRead.follow(followBase, follow) &&
+          sup.entries.some((entry) => entry.id === superRead.read?.latest);
         const readChanged = previous?.latest === superRead.read?.latest && previous?.id !== superRead.read?.id;
-        (0, shared.renderSuper)(keepFollowing ? { scrollBottom: true, background: true } : { preserve: readChanged && !follow });
-        if (readOpenPending) (0, shared.openSuperRead)();
-        (0, shared.saveSuperRead)();
+        if (readOpenPending) {
+          bgChatQueued = false;
+          bgChatOpts = undefined;
+          bgWantFollow = false;
+          bgFollowPrev = null;
+          (0, shared.openSuperRead)();
+          (0, shared.saveSuperRead)();
+        } else if (keepFollowing) {
+          if (!bgWantFollow) bgFollowPrev = previous;
+          bgWantFollow = true;
+          queueBgChat({ background: true });
+        } else {
+          const canceledFollow = bgWantFollow && !follow;
+          if (!follow) {
+            bgWantFollow = false;
+            bgFollowPrev = null;
+          }
+          queueBgChat({ preserve: canceledFollow || (readChanged && !follow) });
+          (0, shared.saveSuperRead)();
+        }
       }
     });
     ev.addEventListener("state", (e) => {
@@ -335,9 +547,15 @@ duomuApp.register(function* (shared) {
       if (typeof shared.pruneSuperAsks === "function") (0, shared.pruneSuperAsks)(next.agents);
       notifyTransitions(next);
       state = next;
-      (0, shared.renderSide)();
+      queueBgSide();
       if (view === "pane") (0, shared.renderHead)();
-      if (view === "collie") (0, shared.renderSuper)();
+      if (view === "collie") {
+        const nextStateChatSig = stateChatSig(next, sup);
+        if (nextStateChatSig !== lastStateChatSig) {
+          lastStateChatSig = nextStateChatSig;
+          queueBgChat();
+        }
+      }
       if (view === "wb") shared.workbench.refreshAgenda();
     });
     ev.onopen = () => {
@@ -372,16 +590,22 @@ duomuApp.register(function* (shared) {
   // Reconnect on resume only when the shared stream is actually dead or
   // zombie-quiet; a healthy OPEN stream survives tab switches untouched.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !isMainSSEHealthy()) connect();
+    if (document.hidden) return;
+    if (typeof shared.resumeBoot === "function" && shared.resumeBoot()) return;
+    if (!isMainSSEHealthy()) connect();
   });
   globalThis.addEventListener?.("focus", () => {
+    if (typeof shared.resumeBoot === "function" && shared.resumeBoot()) return;
     const now = Date.now();
     if (now - lastFocusProbeAt < SSE_FOCUS_THROTTLE_MS) return;
     lastFocusProbeAt = now;
     if (!isMainSSEHealthy(now)) connect();
   });
-  globalThis.addEventListener?.("online", () => connect());
-  globalThis.addEventListener?.("pageshow", (e) => { if (e.persisted) connect(); });
+  globalThis.addEventListener?.("online", () => {
+    if (typeof shared.resumeBoot === "function" && shared.resumeBoot()) return;
+    connect();
+  });
+  globalThis.addEventListener?.("pageshow", (e) => { if (e.persisted && !(typeof shared.resumeBoot === "function" && shared.resumeBoot())) connect(); });
 
   // A finished agent you have open here has been seen: the hub then shows
   // it as idle everywhere (herdr itself only counts its own terminal).

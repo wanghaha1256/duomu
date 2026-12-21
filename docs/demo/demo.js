@@ -101,7 +101,7 @@
       groups: [
         group("personal", [
           folder("Workspaces", home, 133, 1, [project("shop-web", 21, 13), project("shop-api", 18, 19), project("old-projects", 26, 18),
-            project("collie", 11, 7)]),
+            project("duomu", 11, 7)]),
           folder("Downloads", home, 34, 3), folder("Movies", home, 27, 232),
           folder("Pictures", home, 19, 34), folder("Documents", home, 18, 1), folder("Archive", home, 6, 382),
         ]),
@@ -121,17 +121,17 @@
     { id: "macbook", name: "macbook", os: "darwin/arm64", home: "/Users/alex", online: true, version: "v0.2.41", agents: ["claude", "codex"] },
   ];
   const agent = (o) => ({ workspace_label: o.name, title: "", is_agent: true, machine: o.pane_id.includes("@") ? o.pane_id.split("@")[1] : "", session: "0193a1c2-" + o.workspace_id.replace(/\W/g, "") + "-demo", ...o });
-  const demoPR = (repo, number, state, title) => ({ number, state, title, url: "https://github.com/example/" + repo + "/pull/" + number });
+  const demoPR = (repo, number, state, title, extra = {}) => ({ number, state, title, url: "https://github.com/example/" + repo + "/pull/" + number, ...extra });
   const shopMainGit = { worktree: "main", main_worktree: true, branch: "main" };
   const agents = [
-    agent({ pane_id: "w1:p1", workspace_id: "w1", name: "collie", is_router: true, kind: "claude", status: "idle", cwd: "/home/alex/.collie/router" }),
-    agent({ pane_id: "w2:p1@macbook", workspace_id: "w2@macbook", name: "claude-1", kind: "claude", status: "working", cwd: "/Users/alex/code/shop-web", topic: "首页加暗色模式", git: { ...shopMainGit, branch: "feat/dark-mode", prs: [demoPR("shop-web", 421, "open", "Add dark mode")] }, run: ["claude-opus-5-5[1m]", "high"], context: { used: 120000, window: 1000000 }, scheduled: true }),
+    agent({ pane_id: "w1:p1", workspace_id: "w1", name: "collie", is_router: true, kind: "claude", status: "idle", cwd: "/home/alex/.duomu/router" }),
+    agent({ pane_id: "w2:p1@macbook", workspace_id: "w2@macbook", name: "claude-1", kind: "claude", status: "working", cwd: "/Users/alex/code/shop-web", topic: "首页加暗色模式", git: { ...shopMainGit, branch: "feat/dark-mode", prs: [demoPR("shop-web", 421, "open", "Add dark mode", { ci: { state: "running", passed: 2, total: 4, running: 2 }, additions: 214, deletions: 45 })] }, run: ["claude-opus-5-5[1m]", "high"], context: { used: 120000, window: 1000000 }, scheduled: true }),
     agent({ pane_id: "w3:p1", workspace_id: "w3", name: "codex-1", kind: "codex", status: "blocked", cwd: "/home/alex/code/shop-api", topic: "修复 /orders 分页的边界问题", git: { ...shopMainGit, branch: "fix/orders-pagination", prs: [demoPR("shop-api", 412, "closed", "Fix pagination")] }, run: ["gpt-6.1-sol", "high"], context: { used: 214000, window: 272000 } }),
     agent({ pane_id: "w4:p1", workspace_id: "w4", name: "agy-1", kind: "agy", status: "waiting", cwd: "/home/alex/code/shop-api", topic: "整理数据库迁移脚本", git: { ...shopMainGit, detached: "b70cd21", branch: undefined }, run: ["", ""] }),
-    agent({ pane_id: "w5:p1", workspace_id: "w5", name: "fix-flaky-test", kind: "codex", status: "working", cwd: "/home/alex/code/shop-api/.claude/worktrees/pagination", topic: "修复订单分页测试的偶发失败", git: { worktree: "pagination", branch: "fix/orders-pagination-test-flaky-on-concurrent-writes", prs: [demoPR("shop-api", 418, "merged", "Stabilize the pagination test"), demoPR("shop-api", 425, "open", "Cover concurrent writes")] }, run: ["gpt-6.1-sol", "medium"], context: { used: 48000, window: 272000 } }),
-    agent({ pane_id: "w8:p1", workspace_id: "w8", name: "codex-2", kind: "codex", status: "done", cwd: "/home/alex/code/shop-api/.claude/worktrees/orders-index", topic: "给订单列表加复合索引", git: { worktree: "orders-index", branch: "feat/orders-index", prs: [demoPR("shop-api", 429, "draft", "Index pending orders")] }, run: ["gpt-6.1-sol", "high"] }),
+    agent({ pane_id: "w5:p1", workspace_id: "w5", name: "fix-flaky-test", kind: "codex", status: "working", cwd: "/home/alex/code/shop-api/.claude/worktrees/pagination", topic: "修复订单分页测试的偶发失败", git: { worktree: "pagination", branch: "fix/orders-pagination-test-flaky-on-concurrent-writes", prs: [demoPR("shop-api", 418, "merged", "Stabilize the pagination test", { ci: { state: "ok", passed: 4, total: 4 }, additions: 64, deletions: 11 }), demoPR("shop-api", 425, "open", "Cover concurrent writes", { ci: { state: "fail", passed: 3, total: 4, failed: 1 }, additions: 142, deletions: 38 })] }, run: ["gpt-6.1-sol", "medium"], context: { used: 48000, window: 272000 } }),
+    agent({ pane_id: "w8:p1", workspace_id: "w8", name: "codex-2", kind: "codex", status: "done", cwd: "/home/alex/code/shop-api/.claude/worktrees/orders-index", topic: "给订单列表加复合索引", git: { worktree: "orders-index", branch: "feat/orders-index", prs: [demoPR("shop-api", 429, "draft", "Index pending orders", { ci: { state: "unknown" }, additions: 19, deletions: 4 })] }, run: ["gpt-6.1-sol", "high"] }),
     // Started at the repository root, now working in a linked worktree.
-    agent({ pane_id: "w20:p1", workspace_id: "w20", name: "search-cache", kind: "claude", status: "working", cwd: "/home/alex/code/shop-api", work_dir: "/home/alex/code/shop-api/.claude/worktrees/search-cache", project_path: "/home/alex/code/shop-api", topic: "给商品搜索加缓存层", git: { worktree: "search-cache", branch: "feat/search-cache", prs: [demoPR("shop-api", 431, "open", "Cache product search")] }, run: ["claude-opus-5-5[1m]", "high"] }),
+    agent({ pane_id: "w20:p1", workspace_id: "w20", name: "search-cache", kind: "claude", status: "working", cwd: "/home/alex/code/shop-api", work_dir: "/home/alex/code/shop-api/.claude/worktrees/search-cache", project_path: "/home/alex/code/shop-api", topic: "给商品搜索加缓存层", git: { worktree: "search-cache", branch: "feat/search-cache", prs: [demoPR("shop-api", 431, "open", "Cache product search", { ci: { state: "ok", passed: 4, total: 4 }, additions: 88, deletions: 12 })] }, run: ["claude-opus-5-5[1m]", "high"] }),
     agent({ pane_id: "w6:p1@macbook", workspace_id: "w6@macbook", name: "release-notes", kind: "claude", status: "done", cwd: "/Users/alex/code/shop-web", topic: "整理 v1.4 发布说明", run: ["sonnet", "low"] }),
     agent({ pane_id: "w9:p1", workspace_id: "w9", name: "codex-3", kind: "codex", status: "idle", cwd: "/home/alex/code/shop-web", topic: "在 Linux 上跑一遍 e2e 回归", git: shopMainGit, run: ["gpt-6.1-sol", "medium"] }),
     // Just opened, nothing sent yet: they wait on top until their first message.
@@ -144,7 +144,15 @@
   const shells = [
     { pane_id: "w7:p1", workspace_id: "w7", workspace_label: "logs", name: "logs", kind: "", status: "shell", cwd: "/home/alex/code/shop-api", title: "", is_agent: false, machine: "" },
   ];
-  const state = () => ({ ok: true, agents: agents.map((a) => a.status === "blocked" && mutedAsks.has(a.pane_id) ? { ...a, ask_muted: true } : a), shells, machines });
+  const state = () => ({
+    ok: true,
+    agents: agents.map((agent) => {
+      if (agent.status !== "blocked") return agent;
+      if (failoverDemo) return { ...agent, status: "idle" };
+      return mutedAsks.has(agent.pane_id) ? { ...agent, ask_muted: true } : agent;
+    }),
+    shells, machines,
+  });
   const marks = {};
 
   const workers = [
@@ -203,6 +211,7 @@
   for (const worker of workers) worker.searchable = true;
   let seq = 100;
   const dismissed = new Set();
+  const deferredIds = new Set();
   const mutedAsks = new Set();
   const promptHistory = [];
   const savedPrompts = [];
@@ -233,7 +242,7 @@
     { id: "e93", role: "collie", thread: "chat:main", text: "巡检完成：3 台设备在线，备份与队列正常。", at: ago(60 * 8) },
   ];
   const entries = [
-    entry("user", "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。\n\n附件：\n/home/alex/.collie/uploads/20261119/a1b2c3-ci-failure.png\n/home/alex/.collie/uploads/20261119/d4e5f6-query-plan.png", { at: ago(15) }),
+    entry("user", "订单接口的分页测试偶尔会挂，帮我查一下。顺便把 v1.4 的发布说明写了。\n\n附件：\n/home/alex/.duomu/uploads/20261119/a1b2c3-ci-failure.png\n/home/alex/.duomu/uploads/20261119/d4e5f6-query-plan.png", { at: ago(15) }),
     entry("collie", "好，分两路并行：\n\n- **fix-flaky-test**（Codex · devbox）查 `TestOrdersPagination` 为什么偶发失败\n- **release-notes**（Claude · macbook）按 v1.3 以来的提交写发布说明\n\n有结果我再告诉你。", { at: ago(14.5) }),
     entry("event", "派出 fix-flaky-test（codex）", { tone: "spawn", ref: "fix-flaky-test", at: ago(14) }),
     entry("event", "派出 release-notes（claude · macbook）", { tone: "spawn", ref: "release-notes", at: ago(14) }),
@@ -425,15 +434,20 @@
   };
   function computePinned() {
     const all = [...earlierEntries, ...entries];
-    return pinnedIds.map((id) => all.find((e) => e.id === id)).filter(Boolean)
-      .map((e) => ({ id: e.id, at: e.at, role: e.role, summary: humanSummary(e) }));
+    return [...new Set([...pinnedIds, ...deferredIds])].map((id) => all.find((e) => e.id === id)).filter(Boolean)
+      .map((e) => ({ id: e.id, at: e.at, role: e.role, summary: humanSummary(e),
+        ...(deferredIds.has(e.id) ? { deferred: true, regular: pinnedIds.includes(e.id), options: e.options, check: e.check } : {}),
+      }));
   }
-  function computePending() {
+  function computePending(includeDeferred = false, main = true) {
     const all = [...earlierEntries, ...entries];
     const out = [];
     for (let i = 0; i < all.length; i++) {
       const e = all[i];
-      if (e.role !== "collie" || (!e.options?.length && !e.check) || dismissed.has(e.id)) continue;
+      if (((e.thread || "chat:main") === "chat:main") !== main) continue;
+      if (e.role !== "collie" || e.ask || e.removed || (!e.options?.length && !e.check) || dismissed.has(e.id)) continue;
+      const deferred = deferredIds.has(e.id);
+      if (deferred && !includeDeferred) continue;
       // A fired auto-pick is settled in place and must leave the pending list.
       if (e.auto_pick?.state === "fired") continue;
       let resolved = false, otherDuomu = false;
@@ -442,7 +456,7 @@
         if (next.role === "user") {
           const reId = next.re?.entry || "";
           if (reId === e.id && (!e.options?.length || next.answer || e.options.includes((next.text || "").trim()))) { resolved = true; break; }
-          if (!reId && !otherDuomu && !e.options?.length) { resolved = true; break; }
+          if (!deferred && !reId && !otherDuomu && !e.options?.length) { resolved = true; break; }
         } else if (next.role === "collie") {
           otherDuomu = true;
         }
@@ -486,13 +500,77 @@
       }))
       .sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")) || a.id.localeCompare(b.id));
   }
+  const failoverQuery = new URLSearchParams(location.search);
+  let failoverPhase = failoverQuery.get("failover");
+  const failoverDemo = ["normal", "rotating_same_alias", "same_alias_active", "active", "primary_ready", "exhausted"].includes(failoverPhase);
+  const failoverPrimary = { kind: "claude", alias: "claude-pool", machine: "" };
+  const failoverChain = [
+    { id: "fb_1", enabled: true, kind: "codex", alias: "codex-pool", machine: "", account_mode: "pool", same_alias_max_retries: 2 },
+    { id: "fb_2", enabled: true, kind: "antigravity", alias: "gemini-pool", machine: "macbook", account_mode: "pool", same_alias_max_retries: -1 },
+    { id: "fb_3", enabled: true, kind: "claude", alias: "ccl5", machine: "", account_mode: "single", same_alias_max_retries: 0 },
+  ];
+  const primaryReset = later(3 * 24 * 60);
+  const soonestReset = later(12 * 60);
+  let failoverDismissed = false, failoverGeneration = 1;
+  let currentBackup = failoverChain[0];
+  const quotaActive = () => failoverPhase === "active" || failoverPhase === "primary_ready";
+  const quotaOptions = failoverChain.slice(0, 2).map((slot, index) => ({ id: slot.id, label: `改用备用 #${index + 1}（${slot.alias}）` }));
+  const quotaEntry = failoverDemo && entry("event", "当前所有通道均已耗尽。", { tone: "quota-switch", switch_options: quotaOptions, at: ago(3) });
+  if (failoverDemo) {
+    const conversation = [
+      entry("user", "把 PR #418 的单测跑一遍，顺便看下 CI 为什么挂在 integration。", { at: ago(14) }),
+      entry("collie", "定位到了：`TestQuotaCooldown` 依赖本地时区，CI 容器是 UTC。正在补齐时区转换并重新跑回归。", { at: ago(13) }),
+    ];
+    const transition = {
+      rotating_same_alias: "同通道额度已满，正在换新会话接续",
+      same_alias_active: "已同通道换新会话接续",
+      active: "主通道进入冷却，已切至备用 #1（Codex · codex-pool）",
+      primary_ready: "主通道冷却已到期",
+      exhausted: "主通道和备用通道额度已耗尽",
+    }[failoverPhase];
+    if (transition) conversation.push(entry("event", transition, { tone: "info", at: ago(4) }));
+    if (failoverPhase === "exhausted") conversation.push(quotaEntry);
+    else if (failoverPhase !== "rotating_same_alias") conversation.push(entry("collie", "PR #418 的检查已全部通过，是否现在合并？", { at: ago(2) }));
+    entries.splice(0, entries.length, ...conversation);
+    readID = entries.findLast(isTalk).id;
+  }
+
+  function demoFailoverView() {
+    if (!failoverDemo) return {};
+    const fallback = {
+      phase: failoverPhase, switch_gen: failoverGeneration, primary: failoverPrimary,
+      current: quotaActive() ? currentBackup : failoverPrimary, current_slot_id: quotaActive() ? currentBackup.id : "",
+      current_slot_number: failoverChain.findIndex((slot) => slot.id === currentBackup.id) + 1,
+      same_alias_attempts: 1, same_alias_total_rotations: 3, same_alias_max: -1,
+      same_alias_banner_dismiss: failoverDismissed, ready_dismissed_at: failoverDismissed ? ago(0) : "",
+      primary_cooldown_end: failoverPhase === "primary_ready" ? ago(60) : primaryReset,
+      recovery_entry_id: failoverPhase === "exhausted" ? quotaEntry.id : "", recent_recovery_at: soonestReset,
+      first_spare: { id: failoverChain[0].id, number: 1 },
+      slots: failoverChain.map((slot, i) => ({ id: slot.id, status: i === 2 ? "limited" : "healthy", ...(i === 2 ? { cooldown_end: soonestReset } : {}) })),
+    };
+    return { kind: fallback.current.kind, alias: fallback.current.alias, machine: fallback.current.machine, fallback };
+  }
+
+  const topicViews = () => {
+    if (!deferredIds.size) return demoTopics;
+    const chat = new Map([...earlierEntries, ...entries].map((e) => [e.id, e]));
+    const deferredTopics = new Set([...deferredIds].map((id) => chat.get(id)?.topic));
+    const pending = computePending();
+    return demoTopics.map((topic) => {
+      if (!deferredTopics.has(topic.name)) return topic;
+      const pendingIDs = pending.filter((p) => chat.get(p.id)?.topic === topic.name).map((p) => p.id);
+      return { ...topic, state: pendingIDs.length ? "pending" : "doing", pending_ids: pendingIDs };
+    });
+  };
   const sup = () => ({
-    router: { alive: true, status: routerStatus, human_turn: routerStatus === "working", pane_id: "w1:p1", kind: "claude", context: 23, used: 230000, window: 1000000, effort: "medium", rotate_at: 70, machine: "macbook", alias: "ccl5" },
-    entries, read: readPosition(), pending: computePending(), inbox_pending: computeInboxPending(), pinned: computePinned(), workers, topics: demoTopics, queued: 0, queued_router: 0, paused: false, earlier: true, worker_title: settings.settings.worker_title, workbench: true,
+    router: { alive: true, status: routerStatus, human_turn: routerStatus === "working", pane_id: "w1:p1", kind: "claude", context: 23, used: 230000, window: 1000000, effort: "medium", rotate_at: 70, machine: "macbook", alias: "ccl5", ...demoFailoverView() },
+    entries, read: readPosition(), pending: computePending(), other_pending: failoverDemo ? [] : computePending(false, false),
+    inbox_pending: failoverDemo ? [] : computeInboxPending(), pinned: failoverDemo ? [] : computePinned(),
+    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title, workbench: true,
     quiet_chat: !!settings.settings.quiet_chat,
-    resource_alerts: demoResourceAlerts,
+    resource_alerts: failoverDemo ? [] : demoResourceAlerts,
     ext_links: { larkx: larkOffline ? "error" : larkPending ? "pending" : "healthy", "lark-bot": larkOffline ? "error" : "healthy" },
-    follow: { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
+    follow: failoverDemo ? null : { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
   });
   let routerStatus = "idle";
 
@@ -500,7 +578,7 @@
   const tool = (name, input, output, error) => ({ kind: "tool", name, input, output, error, tool_done: output != null || !!error });
   const chats = {
     "w2:p1@macbook": [
-      { kind: "user", text: "[image:~/.collie/images/0d3a9e5c71b2f4e8a6c1.png]\n首页加一个暗色模式：跟随系统，右上角可以手动切换，记住用户的选择。参考这张图的配色。" },
+      { kind: "user", text: "[image:~/.duomu/images/0d3a9e5c71b2f4e8a6c1.png]\n首页加一个暗色模式：跟随系统，右上角可以手动切换，记住用户的选择。参考这张图的配色。" },
       { kind: "assistant", text: "先看看现在的样式是怎么组织的。" },
       tool("Read", "src/styles/theme.css", "48 lines"),
       tool("Grep", "color: #", "src/components/Header.tsx:12\nsrc/components/Card.tsx:31\nsrc/pages/Home.tsx:77"),
@@ -595,6 +673,36 @@
     });
   }
   const approvals = { "w3:p1": demoApproval };
+  const delegatedFixture = [
+    { id: "claude-migration", source: "claude_agent", title: "校验数据库迁移脚本回滚路径", status: "blocked", status_note: "等确认 · 请求执行临时库 dry-run 命令", duration_ms: 78000 },
+    { id: "claude-orders", source: "claude_agent", title: "核对订单回调与幂等边界", status: "running", duration_ms: 102000 },
+    { id: "proc-100", source: "process", title: "增量静态检查监听（gopls-check --watch）", status: "running", command: "gopls-check --watch", pid: 100, log_reason: "process_only" },
+    { id: "task-300", source: "agy_command", title: "采样索引目录磁盘写入延迟", status: "failed", status_note: "退出码 137 · 进程内存超限终止", duration_ms: 43000 },
+    { id: "codex-api", source: "codex_agent", title: "校验 OpenAPI 响应契约兼容性", status: "done", duration_ms: 92000 },
+  ].map((task) => ({ ...task, updated_at: ago(1), has_log: !task.log_reason, log_size: task.log_reason ? 0 : 470 }));
+  const delegatedSteps = {
+    "claude-orders": [
+      { kind: "tool", time: "18:12:20", text: "读取订单回调处理器源码\n检查回调解析入口与请求归一化流程" },
+      { kind: "output", time: "18:13:04", text: "确认两处重试入口\n对照测试与旧版迁移说明" },
+      { kind: "tool", time: "18:13:47", text: "定位共享的幂等键路径\n对照重试队列与回调处理器的测试数据" },
+      { kind: "message", time: "18:14:01", text: "核对 Redis 过期与并发释放边界\n正在分析并发释放的续期条件…" },
+    ],
+    "claude-migration": [
+      { kind: "tool", time: "18:12:44", text: "解析正向与逆向迁移 SQL" },
+      { kind: "output", time: "18:13:12", text: "检查存量记录的外键关系" },
+      { kind: "message", time: "18:13:52", text: "等待确认临时库回滚验证" },
+    ],
+    "task-300": [
+      { kind: "output", time: "18:11:32", text: "已启动 200 批磁盘写入采样" },
+      { kind: "error", time: "18:12:19", text: "分片合并阶段内存超限退出（exit code 137）" },
+    ],
+    "codex-api": [
+      { kind: "tool", time: "18:11:02", text: "导出当前分支 OpenAPI 规范" },
+      { kind: "output", time: "18:11:28", text: "契约校验通过，无破坏性字段变更" },
+    ],
+  };
+  const delegatedDemo = (id) => id === "w2:p1@macbook" || id === "x3";
+
   const demoLogLines = Array.from({ length: 58 }, (_, i) => {
     const mm = String(Math.floor(i / 4)).padStart(2, "0"), ss = String((i * 13) % 60).padStart(2, "0");
     if (i % 9 === 0) return `12:${mm}:${ss} \x1b[33mWARN\x1b[0m  slow query orders_by_created_at (${110 + i}ms)`;
@@ -654,7 +762,7 @@
   const triggers = [
     { id: "t31", source: "chat", thread: "chat:main", from: "you", action: "respond", status: "delivered", text: entries[0].text, at: ago(15), targets: ["collie"] },
     { id: "t32", source: "worker", thread: "chat:main", from: "release-notes", action: "respond", status: "delivered", text: "report from release-notes: CHANGELOG 已更新", at: ago(6), targets: ["collie"] },
-    { id: "t33", source: "github", thread: "github:alex/shop-api#58", from: "octo-dev", action: "candidate", status: "delivered", text: "issue_comment: 分页最后一页有重复数据，能看一下吗？@collie", at: ago(40), targets: ["collie"] },
+    { id: "t33", source: "github", thread: "github:alex/shop-api#58", from: "octo-dev", action: "candidate", status: "delivered", text: "issue_comment: 分页最后一页有重复数据，能看一下吗？@duomu", at: ago(40), targets: ["collie"] },
     { id: "t34", source: "timer", thread: "chat:main", from: "tm1", title: "每日进展检查", action: "respond", status: "delivered", text: "每天 9 点：检查各个任务的进展，有卡住的告诉我", at: ago(60 * 3), targets: ["collie"] },
   ];
   const activityLogFact = (id, minutes, category, kind, severity, machine, session, summary, extra = {}) => ({
@@ -745,12 +853,22 @@
   const timers = [
     { id: "tm1", spec: "weekdays 09:00", title: "每日进展检查", text: "检查各个任务的进展，有卡住的告诉我", target: "", enabled: true, next_run: later(60 * 18), owner: "you" },
     { id: "tm4", spec: "weekly tue,fri 10:10,16:10", title: "测试回归核对", text: "核对周中与周末前的测试回归进展", target: "", enabled: true, next_run: later(60 * 6), owner: "you" },
-    { id: "tm2", spec: "in 30m", title: "订单分页复查", text: "复查订单分页回归结果", target: "", enabled: true, next_run: later(16), owner: "collie" },
+    { id: "tm2", spec: "in 30m", title: "订单分页复查", text: "复查订单分页回归结果", target: "", enabled: true, next_run: later(16), owner: "Duomu" },
+    { id: "tm5", spec: "daily 08:30,20:30", title: "多机同步与磁盘巡检", text: "检查各在线节点工作区同步状态与磁盘使用率，超过 85% 再报我", target: "", enabled: true, paused: true, paused_at: ago(120), next_run: later(60 * 4), last_run: ago(60 * 10), owner: "you" },
     { id: "tm3", spec: "once 15:30", title: "发布验收摘要", text: "生成发布验收摘要", target: "", enabled: false, last_run: ago(50), owner: "you" },
   ];
+  const summarizeDemoTimers = (list) => {
+    let active = 0, paused = 0, closed = 0;
+    for (const item of list) {
+      if (!item.enabled) closed++;
+      else if (item.paused) paused++;
+      else active++;
+    }
+    return { total: list.length, active, paused, closed };
+  };
   const memFile = (name, text, min, size) => ({ name, text, size: size ?? text.length * 2, mod: ago(min) });
   const memory = {
-    dir: "~/.collie", up_front: 5734, messages: 2867, loaded: 8601, budget: 10240, dreaming: false, last_dream: ago(60 * 9), next_dream: later(60 * 15), dreams: [
+    dir: "~/.duomu", up_front: 5734, messages: 2867, loaded: 8601, budget: 10240, dreaming: false, last_dream: ago(60 * 9), next_dream: later(60 * 15), dreams: [
       { name: "2026-11-18.md", text: "从 fix-flaky-test 里记下了分页测试的坑，写进 shop-api.md；合并了两条重复的笔记\n\n- shop-api.md：同一秒内的订单按 created_at 排序不稳定，要加 id 兜底\n- agents.md：Codex 在 devbox 上跑 shop-api 的测试更稳\n- 你更喜欢先在 devbox 上跑测试，再在 Mac 上看界面（inferred）" },
     ],
     files: [
@@ -796,10 +914,15 @@
     ],
   };
   const settings = {
-    bin: "collie", hook_key: "demo-key", router_dir: "~/.collie/router",
+    bin: "duomu", hook_key: "demo-key", router_dir: "~/.duomu/router",
     policies: [{ source: "chat", action: "respond" }, { source: "github", action: "candidate" }, { source: "timer", action: "respond" }],
-    settings: { router_kind: "claude", router_model: "sonnet", worker_model: "gpt-6.1-sol", worker_effort: "high", worker_alias: "cx", worker_kind: "codex", worker_cwd: "~/code", worker_machine: "", notify_level: "normal", stall_minutes: 20, reply_chars: 400, rotate_pct: 70, dream_at: "04:00", ask_permissions: false, auto_pick_seconds: 1800, mobile_quickview: false },
+    settings: { router_kind: "claude", router_model: "sonnet", worker_model: "gpt-6.1-sol", worker_effort: "high", worker_alias: "cx", worker_kind: "codex", worker_cwd: "~/code", worker_machine: "", notify_level: "normal", stall_minutes: 20, reply_chars: 400, rotate_pct: 70, dream_at: "04:00", ask_permissions: false, auto_pick_seconds: 900, mobile_quickview: false },
   };
+  if (failoverDemo) {
+    const policy = { enabled: true, primary_account_mode: "pool", primary_same_alias_retries: -1,
+      base_cooldown_minutes: 15, respect_reset: true, max_cooldown_hours: 168, auto_restore: false, chain: failoverChain };
+    Object.assign(settings.settings, { router_alias: failoverPrimary.alias, router_machine: "", router_model: "", router_failover: policy });
+  }
   // Launcher aliases from each computer's shell rc file.
   const al = (name, kind, model, effort, base_url, command) => ({ name, kind, model, effort, base_url, command });
   const zshrc = [
@@ -814,6 +937,11 @@
     { id: "macbook", name: "macbook", shell: "zsh", rc: "~/.zshrc", synced_at: ago(60 * 26), stale: true, error: "读取 alias 超时", aliases: zshrc.slice(0, 3) },
     { id: "linux-demo", name: "linux-demo", shell: "bash", rc: "~/.bashrc", synced_at: ago(60 * 50), stale: true, aliases: [al("cc-demo", "claude", "demo-model", "", "$DEMO_API_URL", "DEMO_API_URL=\"$DEMO_API_URL\" claude --model demo-model")] },
   ];
+  if (failoverDemo) {
+    zshrc.push(al("claude-pool", "claude", "", "", "https://relay.example.com", "claude"));
+    zshrc.push(al("codex-pool", "codex", "", "", "https://relay.example.com", "codex"));
+    aliasMachines[1].aliases.push(al("gemini-pool", "agy", "", "", "", "agy"));
+  }
   const aliases = () => {
     const by = new Map();
     for (const m of aliasMachines) for (const a of m.aliases) {
@@ -847,6 +975,7 @@
       if (!m) return;
       const id = decodeURIComponent(m[2]);
       const prior = railHistory[id] ? { earlier: railHistory[id].length * 1024, generation: `demo-rail-${id}` } : {};
+      if (delegatedDemo(id) && m[3] === "chat") this.emit("live", { ...liveOf(id), delegated_sig: "demo-delegated" });
       if (m[1] === "external") { const item = external.find((row) => row.id === id); this.emit("patch", { base: 0, from: 0, msgs: extChats[id] || [], source_updated: item?.updated || "", ...prior }); return; }
       if (m[3] === "chat") { this.emit("patch", { base: 0, from: 0, msgs: chats[id] || [], ...prior }); this.emit("live", liveOf(id)); return; }
       const text = screenOf(id); // the cursor marked (ESC 7) as the hub does
@@ -910,10 +1039,11 @@
     return lines.length ? `${text}\n\n[引用上下文]\n${lines.join("\n")}\n[/引用上下文]` : text;
   }
   function duomuSay(text, re, client_id, answer) {
-    const q = re && entries.find((e) => e.id === re);
+    const q = re && [...earlierEntries, ...entries].find((e) => e.id === re);
     const mine = entry("user", text, { client_id, ...(q ? { re: { entry: q.id, who: "Duomu", text: q.text }, ...(answer ? { answer: true } : {}) } : {}) });
     mine.receipt = { state: "sending", received: mine.at };
     entries.push(mine);
+    if (q && (!q.options?.length || answer || q.options.includes(String(text).trim()))) deferredIds.delete(q.id);
     pushAll();
     setTimeout(() => {
       mine.receipt = delivered(mine.at, "macbook", "w1:p1");
@@ -1563,6 +1693,38 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "POST" && body.settings) { settings.settings = body.settings; pushAll(); }
       return json(settings);
     }
+    if (p.startsWith("/api/super/router/fallback/") && method === "POST") {
+      const action = p.split("/").at(-1);
+      const pool = body.settings?.router_alias === failoverPrimary.alias;
+      const healthy = failoverQuery.get("failoverProbe") === "healthy" || !failoverDemo;
+      const result = healthy ? { status: "healthy" } : { status: "limited", cooldown_end: primaryReset };
+      switch (action) {
+        case "probe":
+          return json({
+            primary: { ...result, suggest_pool: pool },
+            chain: (body.settings?.router_failover?.chain || []).filter((slot) => slot.enabled).map((slot) => ({ id: slot.id, status: "healthy" })),
+          });
+        case "probe-primary":
+          return json(result);
+        case "restore":
+          if (healthy) { failoverPhase = "normal"; failoverGeneration++; pushAll(); }
+          return json({ ...result, handover: healthy });
+        case "dismiss":
+          failoverDismissed = true;
+          pushAll();
+          return json({ ok: true });
+        case "recover": {
+          const slot = failoverChain.find((slot) => slot.id === body.id);
+          if (!slot || body.switch_gen !== failoverGeneration) return json({ error: "备用选项已变化" }, 409);
+          currentBackup = slot;
+          if (body.entry_id === quotaEntry.id) quotaEntry.switch_choice = slot.id;
+          failoverPhase = "active";
+          failoverGeneration++;
+          pushAll();
+          return json({ ok: true });
+        }
+      }
+    }
     if (p === "/api/super/aliases") return json(aliases());
     if (p === "/api/super/prompt-history") {
       if (method === "POST") {
@@ -1605,7 +1767,37 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ ok: true });
     }
     if (p === "/api/super/typing") return json({ ok: true });
-    if (p === "/api/super/dismiss") { if (body.id) dismissed.add(body.id); pushAll(); return json({ ok: true }); }
+    if (p === "/api/super/dismiss") {
+      if (body.id) {
+        dismissed.add(body.id);
+        deferredIds.delete(body.id);
+      }
+      pushAll();
+      return json({ ok: true });
+    }
+    if (p === "/api/super/defer-pending" && method === "POST") {
+      const id = String(body.id || "").trim();
+      const target = [...earlierEntries, ...entries].find((e) => e.id === id);
+      if (id === "pane" || id.startsWith("pane:") || Object.hasOwn(body, "pane") || typeof body.deferred !== "boolean" ||
+          !target || target.ask || target.removed || target.role !== "collie" || (!target.check && !target.options?.length)) {
+        return json({ error: "请选择一条对话确认卡" }, 400);
+      }
+      if (!computePending(true, (target.thread || "chat:main") === "chat:main").some((p) => p.id === id)) return json({ error: "这条确认已经处理" }, 409);
+      if (body.deferred) {
+        if (!pinnedIds.includes(id) && !deferredIds.has(id) && computePinned().length >= 200) {
+          return json({ error: "钉住数量已达上限" }, 422);
+        }
+        deferredIds.add(id);
+        if (target.auto_pick?.state === "scheduled") {
+          target.auto_pick = { ...target.auto_pick, state: "cancelled" };
+          autoPickDeadlines.delete(id);
+        }
+      } else {
+        deferredIds.delete(id);
+      }
+      pushAll();
+      return json({ ok: true, deferred: body.deferred });
+    }
     if (p === "/api/super/auto-pick/cancel" && method === "POST") {
       const target = entries.find((e) => e.id === body.id && e.auto_pick);
       if (!target) return json({ error: "没有这条代选记录" }, 404);
@@ -1687,7 +1879,15 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/pin") {
       const idx = pinnedIds.indexOf(body.id);
-      if (body.pinned && body.id && idx < 0) pinnedIds.push(body.id);
+      if (body.pinned && body.id && idx < 0) {
+        if (!deferredIds.has(body.id) && computePinned().length >= 200) {
+          if (body.source === "auto") return json({ ok: true, skipped: true });
+          const drop = pinnedIds.findIndex((id) => !deferredIds.has(id));
+          if (drop < 0) return json({ error: "钉住数量已达上限" }, 422);
+          pinnedIds.splice(drop, 1);
+        }
+        pinnedIds.push(body.id);
+      }
       else if (!body.pinned && idx >= 0) pinnedIds.splice(idx, 1);
       pushAll();
       return json({ ok: true, pinned: !!body.pinned });
@@ -2041,7 +2241,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const size = init.body?.size ?? init.body?.byteLength ?? 1024;
       const tag = (++seq).toString(16).padStart(6, "0");
       const root = q.get("machine") === "macbook" ? "/Users/alex" : "/home/alex";
-      return json({ path: `${root}/.collie/uploads/20261127/${tag}-${name}`, name, size });
+      return json({ path: `${root}/.duomu/uploads/20261127/${tag}-${name}`, name, size });
     }
     if (p === "/api/inbox") {
       const channelSync = Object.fromEntries(extData.extensions.filter(({ manifest }) => ["larkx", "wechat"].includes(manifest.id))
@@ -2234,7 +2434,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/timers") {
       if (method === "POST") timers.push({ id: "tm" + (++seq), spec: body.spec, title: body.title || demoTimerTitle(body.text), text: body.text, target: body.target || "", thread: body.thread || "", enabled: true, next_run: later(60), owner: "you" });
-      return json({ timers });
+      return json({ timers, summary: summarizeDemoTimers(timers) });
     }
     if (p.startsWith("/api/super/timers/") && method === "POST") {
       const rest = p.slice("/api/super/timers/".length);
@@ -2243,6 +2443,27 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const idx = timers.findIndex((x) => x.id === id);
         if (idx >= 0) timers.splice(idx, 1);
         return json({ ok: true });
+      }
+      if (rest.endsWith("/pause")) {
+        const id = decodeURIComponent(rest.slice(0, -"/pause".length));
+        const item = timers.find((x) => x.id === id);
+        if (!item) return json({ error: "no timer " + id }, 404);
+        if (!item.enabled) return json({ error: "已关闭的定时无法暂停" }, 400);
+        if (!item.paused) {
+          item.paused = true;
+          item.paused_at = new Date().toISOString();
+        }
+        return json(item);
+      }
+      if (rest.endsWith("/resume")) {
+        const id = decodeURIComponent(rest.slice(0, -"/resume".length));
+        const item = timers.find((x) => x.id === id);
+        if (!item) return json({ error: "no timer " + id }, 404);
+        if (!item.enabled) return json({ error: "已关闭的定时无法恢复" }, 400);
+        item.paused = false;
+        delete item.paused_at;
+        item.next_run = later(60);
+        return json(item);
       }
       const id = decodeURIComponent(rest);
       const item = timers.find((x) => x.id === id);
@@ -2256,8 +2477,13 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/decision") {
       const id = q.get("id"), pane = q.get("pane");
       if (id === taskDecision.id) {
-        const open = computePending().some((e) => e.id === id);
+        const open = computePending(true).some((e) => e.id === id);
         return json({ id, kind: "options", status: open ? "open" : "done", options: taskDecision.options });
+      }
+      const prompt = id && [...earlierEntries, ...entries].find((e) => e.id === id);
+      if (prompt?.role === "collie" && !prompt.ask && (prompt.check || prompt.options?.length)) {
+        const open = computePending(true, (prompt.thread || "chat:main") === "chat:main").some((e) => e.id === id);
+        return json({ id, kind: prompt.options?.length ? "options" : "check", status: open ? "open" : "done", options: prompt.options });
       }
       if (!id && pane && liveOf(pane).approval) return json({ kind: "dialog", pane, status: "open", origin: liveOf(pane).approval.origin });
       return json({ error: "没有这个决策" }, 404);
@@ -2420,10 +2646,166 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ id: m?.id, title: m?.title, text, summary, read_at: new Date().toISOString() });
     }
     if ((m = /^\/api\/external\/([^/]+)\/earlier$/.exec(p))) return json(railEarlier(decodeURIComponent(m[1]), q));
+    if (p === "/api/delegated" || p === "/api/delegated/log") {
+      const id = q.get("pane") || q.get("external");
+      if (p === "/api/delegated") return json({
+        rev: "demo-delegated", observed_at: ago(1), tasks: delegatedDemo(id) ? delegatedFixture : [],
+      });
+      const task = delegatedDemo(id) && delegatedFixture.find((item) => item.id === q.get("task"));
+      if (!task) return json({ error: "子任务已结束" }, 404);
+      const steps = delegatedSteps[task.id] || [];
+      const append = q.get("cursor") === "470";
+      return json({
+        mode: append ? "append" : "replace", next_cursor: 470, bookmark: "demo-log",
+        steps: append ? [] : steps, text: append ? "" : steps.map((step) => `${step.time} [${step.kind}] ${step.text}`).join("\n"),
+      });
+    }
     if (p === "/api/external") return json({ sessions: external });
     if (p === "/api/history") return json({ sessions: history });
     if (p === "/api/transcript" && workerPreview && q.get("session") === endedWorker.session) {
       return json({ messages: extChats["h:h1"], earlier: 0 });
+    }
+    if (p === "/api/search/sessions" || p === "/api/transcript/search" || /^\/api\/(panes|external)\/[^/]+\/transcript\/search$/.test(p)) {
+      const demoAllSessions = () => {
+        const out = [];
+        for (const a of agents) {
+          if (a.hub) continue;
+          const msgs = chats[a.pane_id] || [];
+          out.push({
+            session_key: `demo:${a.kind}:${a.pane_id}`,
+            session_ref: "#/p/" + encodeURIComponent(a.pane_id),
+            source_type: "pane", pane_id: a.pane_id, kind: a.kind || "claude",
+            cwd: a.cwd || "", machine: a.machine || "", title: a.topic || a.name || a.pane_id,
+            msgs,
+          });
+        }
+        for (const e of external) {
+          const msgs = extChats[e.id] || [];
+          out.push({
+            session_key: `demo:${e.kind}:${e.id}`,
+            session_ref: "#/e/" + encodeURIComponent(e.id),
+            source_type: "external", ext_id: e.id, kind: e.kind || "claude",
+            cwd: e.cwd || "", machine: e.machine || "", title: e.title || e.id,
+            msgs,
+          });
+        }
+        for (const h of history) {
+          const msgs = extChats["h:" + h.id] || [];
+          out.push({
+            session_key: `demo:${h.kind}:h:${h.id}`,
+            session_ref: "#/h/" + encodeURIComponent(h.id),
+            source_type: "history", history_id: h.id, kind: h.kind || "claude",
+            session: h.session || "", cwd: h.cwd || "", machine: h.machine || "", title: h.title || h.name || h.id,
+            msgs,
+          });
+        }
+        return out;
+      };
+      const matchText = (text, qStr, cs) => {
+        const src = String(text || "");
+        const terms = String(qStr || "").trim().split(/\s+/).filter(Boolean);
+        if (!terms.length) return false;
+        const hay = cs ? src : src.toLowerCase();
+        return terms.every((t) => hay.includes(cs ? t : t.toLowerCase()));
+      };
+      const makeSnip = (text) => {
+        const s = String(text || "").replace(/\s+/g, " ").trim();
+        return s.length > 150 ? s.slice(0, 150) + "…" : s;
+      };
+      const msgListForSingle = () => {
+        let m2;
+        if ((m2 = /^\/api\/panes\/([^/]+)\/transcript\/search$/.exec(p))) {
+          return chats[decodeURIComponent(m2[1])] || [];
+        }
+        if ((m2 = /^\/api\/external\/([^/]+)\/transcript\/search$/.exec(p))) {
+          return extChats[decodeURIComponent(m2[1])] || [];
+        }
+        const sid = q.get("session") || "";
+        const h = history.find((x) => x.session === sid);
+        return h ? (extChats["h:" + h.id] || []) : [];
+      };
+      if (p === "/api/search/sessions") {
+        const qStr = String(body.query || "").trim();
+        const cs = !!body.case_sensitive;
+        const all = demoAllSessions();
+        const sessions = all.map((s) => ({
+          session_key: s.session_key, session_ref: s.session_ref, source_type: s.source_type,
+          pane_id: s.pane_id, ext_id: s.ext_id, history_id: s.history_id,
+          machine: s.machine, kind: s.kind, session: s.session, cwd: s.cwd, title: s.title,
+          doc_count: s.msgs.length,
+        }));
+        const results = [];
+        const matchedKeys = new Set();
+        if (qStr) {
+          for (const s of all) {
+            if (body.engine && s.kind !== body.engine) continue;
+            if (body.session && s.session_key !== body.session) continue;
+            s.msgs.forEach((msg, idx) => {
+              const role = msg.kind === "ask" ? "assistant" : msg.kind;
+              if (body.role && role !== body.role) return;
+              const txt = role === "tool" ? `${msg.name || ""} ${msg.input || ""}\n${msg.output || ""}` : (msg.text || "");
+              if (!matchText(txt, qStr, cs)) return;
+              matchedKeys.add(s.session_key);
+              results.push({
+                doc_id: `st:${s.session_key}:${idx + 1}:0`,
+                session_key: s.session_key, session_ref: s.session_ref, source_type: s.source_type,
+                pane_id: s.pane_id, ext_id: s.ext_id, history_id: s.history_id,
+                machine: s.machine, kind: s.kind, session: s.session, cwd: s.cwd, title: s.title,
+                role, tool_name: role === "tool" ? (msg.name || "") : "", turn: idx + 1,
+                at: Date.now() - (s.msgs.length - idx) * 60000,
+                loc: { at: (idx + 1) * 100, part: 0, slot: role === "tool" ? "tool_out" : "" },
+                snippet: makeSnip(txt),
+              });
+            });
+          }
+        }
+        return json({
+          query: qStr, total: results.length, has_more: false, results: results.reverse(), sessions,
+          coverage: { indexed_sessions: sessions.length, matched_sessions: matchedKeys.size, offline_machines: 0 },
+        });
+      }
+      const msgs = msgListForSingle();
+      if (body.around) {
+        const targetIdx = Math.max(0, Math.min(msgs.length - 1, Math.round((body.around.at || 100) / 100) - 1));
+        const bWin = body.context_before ?? 3, aWin = body.context_after ?? 3;
+        const from = Math.max(0, targetIdx - bWin), to = Math.min(msgs.length - 1, targetIdx + aWin);
+        const items = [];
+        for (let i = from; i <= to; i++) {
+          const msg = msgs[i];
+          const isT = i === targetIdx;
+          const outText = msg.output || "";
+          let matchLine = 0;
+          if (isT && msg.kind === "tool" && body.query && outText) {
+            const lines = outText.split("\n");
+            const idx = lines.findIndex((l) => matchText(l, body.query, !!body.case_sensitive));
+            if (idx >= 0) matchLine = idx + 1;
+          }
+          items.push({
+            loc: { at: (i + 1) * 100, part: 0, slot: msg.kind === "tool" ? "tool_out" : "" },
+            role: msg.kind === "ask" ? "assistant" : msg.kind,
+            turn: i + 1, at: Date.now() - (msgs.length - i) * 60000,
+            target: isT, text: msg.text || "", tool_name: msg.name || "",
+            tool_input: msg.input || "", tool_output: outText, tool_error: !!msg.error, match_line: matchLine,
+          });
+        }
+        return json({ generation: "demo-gen", around: body.around, items, more_before: from > 0, more_after: to < msgs.length - 1 });
+      }
+      const qStr = String(body.query || "").trim();
+      const cs = !!body.case_sensitive;
+      const roleSet = new Set(Array.isArray(body.roles) && body.roles.length ? body.roles : ["user", "assistant", "tool"]);
+      const hits = [];
+      msgs.forEach((msg, idx) => {
+        const role = msg.kind === "ask" ? "assistant" : msg.kind;
+        if (!roleSet.has(role)) return;
+        const txt = role === "tool" ? `${msg.name || ""} ${msg.input || ""}\n${msg.output || ""}` : (msg.text || "");
+        if (!matchText(txt, qStr, cs)) return;
+        hits.push({
+          loc: { at: (idx + 1) * 100, part: 0, slot: role === "tool" ? "tool_out" : "" },
+          role, tool_name: role === "tool" ? (msg.name || "") : "", tool_error: !!msg.error,
+          turn: idx + 1, at: Date.now() - (msgs.length - idx) * 60000, snippet: makeSnip(txt),
+        });
+      });
+      return json({ query: qStr, generation: "demo-gen", hits: hits.reverse(), total: hits.length, has_more: false });
     }
     if (p === "/api/marks") {
       if (method === "POST") {
@@ -2509,7 +2891,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ error: "找不到这个文件" }, 404);
     }
     if (p === "/api/fs/complete") {
-      const root = q.get("machine") === "macbook" ? "/Users/alex/.collie/router" : "/home/alex/.collie/router";
+      const root = q.get("machine") === "macbook" ? "/Users/alex/.duomu/router" : "/home/alex/.duomu/router";
       const files = [
         ["ROUTER.md", 3200], ["CLAUDE.md", 1800], ["memory/decisions.md", 640], ["memory/progress.md", 920],
         ["memory/reviews/input.md", 740], ["memory/reviews/2026/composer/inline-reference-layout-with-a-long-name.css", 1560],
@@ -2542,12 +2924,12 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           return rest && !rest.replace(/\/$/, "").includes("/");
         }).sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "directory" ? -1 : 1));
       }
-      return json({ root, display: "~/.collie/router", mode: query ? "fuzzy" : "browse", items: items.slice(0, 30), truncated: false });
+      return json({ root, display: "~/.duomu/router", mode: query ? "fuzzy" : "browse", items: items.slice(0, 30), truncated: false });
     }
     if (p === "/api/dirs") {
       if (q.has("path")) {
         const target = q.get("path");
-        return json({ path: target, display: "~/.collie/router", parent: target.split("/").slice(0, -1).join("/"), dirs: target.endsWith("/memory") ? ["reviews"] : ["memory", "notes"] });
+        return json({ path: target, display: "~/.duomu/router", parent: target.split("/").slice(0, -1).join("/"), dirs: target.endsWith("/memory") ? ["reviews"] : ["memory", "notes"] });
       }
       return json({ dirs: ["~/code/shop-api", "~/code/shop-web", "~/code/notes"] });
     }
@@ -2712,9 +3094,31 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       answerApproval(body.pane);
       return json({ ok: true, picked: body.choice });
     }
+    if ((m = /^\/api\/panes\/([^/]+)\/model\/pending$/.exec(p)) && method === "DELETE") {
+      const a = agents.find((x) => x.pane_id === decodeURIComponent(m[1]));
+      const had = !!a?.pending_switch;
+      if (a) delete a.pending_switch;
+      pushAll();
+      return json({ ok: true, cancelled: had });
+    }
     if ((m = /^\/api\/panes\/([^/]+)\/model$/.exec(p))) {
       const a = agents.find((x) => x.pane_id === decodeURIComponent(m[1]));
-      if (a) a.run = [body.model || "", body.effort || ""];
+      if (body.cancel) {
+        const had = !!a?.pending_switch;
+        if (a) delete a.pending_switch;
+        pushAll();
+        return json({ ok: true, cancelled: had });
+      }
+      if (a && body.queue && a.status === "working") {
+        a.pending_switch = { kind: body.kind || a.kind, model: body.model || "", effort: body.effort || "", from: body.from || a.run || ["", ""] };
+        pushAll();
+        return json({ ok: true, queued: true, pending_switch: a.pending_switch });
+      }
+      if (a) {
+        delete a.pending_switch;
+        a.run = [body.model || "", body.effort || ""];
+        pushAll();
+      }
       return json({ ok: true, effort: body.effort });
     }
     if ((m = /^\/api\/panes\/([^/]+)\/(keys|text)$/.exec(p))) {
@@ -2802,13 +3206,13 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
   };
 
   // The demo opens light unless this visitor picked a theme in 偏好设置.
-  try { if (localStorage.getItem("collie.theme") === null) { localStorage.setItem("collie.theme", JSON.stringify("light")); document.documentElement.dataset.theme = "light"; } } catch {}
+  try { if (localStorage.getItem("duomu.theme") === null && localStorage.getItem("collie.theme") === null) { localStorage.setItem("duomu.theme", JSON.stringify("light")); document.documentElement.dataset.theme = "light"; } } catch {}
 
   // A demo has nothing to notify about: never ask for the permission.
   try { if (window.Notification) Object.defineProperty(Notification, "permission", { get: () => "denied" }); Notification.requestPermission = async () => "denied"; } catch {}
 
   // ───────────────────────────── a quiet badge: this is a demo
-  if (!/[?&]clean\b/.test(location.search)) {
+  if (!failoverDemo && !/[?&]clean\b/.test(location.search)) {
     addEventListener("DOMContentLoaded", () => {
       const b = document.createElement("a");
       b.href = "../"; b.className = "demo-badge"; b.textContent = "演示 · 数据是虚构的 · 返回主页";

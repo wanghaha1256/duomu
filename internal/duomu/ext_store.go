@@ -215,6 +215,7 @@ type InboxMsg struct {
 }
 
 type extStore struct {
+	searchCache inboxSearchCache
 	db          *sql.DB
 	mu          sync.Mutex
 	convs       map[string]*InboxConv
@@ -230,7 +231,10 @@ func (st *extStore) notifyPending() {
 }
 
 func newExtStore(db *sql.DB) *extStore {
-	st := &extStore{db: db, convs: map[string]*InboxConv{}}
+	st := &extStore{
+		db: db, convs: map[string]*InboxConv{},
+		searchCache: inboxSearchCache{gate: make(chan struct{}, 1)},
+	}
 	loadRows(db, `SELECT data FROM ext_convs`, func(c *InboxConv) { st.convs[c.ID] = c })
 	// Saved before Collie's answers moved a chat's last message on: catch up with them.
 	for id, c := range st.convs {
@@ -433,10 +437,23 @@ func (st *extStore) updateMsgView(conv, id, text string, view *extproto.MessageV
 }
 
 func (st *extStore) updateMsgViewLocked(conv, id, text string, view *extproto.MessageView) error {
+	rowID := id
 	var raw string
-	err := st.db.QueryRow(`SELECT data FROM ext_msgs WHERE conv = ? AND id = ?`, conv, id).Scan(&raw)
+	err := st.db.QueryRow(`SELECT data FROM ext_msgs WHERE conv = ? AND id = ?`, conv, rowID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		var ref string
+		err = st.db.QueryRow(`SELECT ref FROM ext_outbox WHERE conv = ? AND json_extract(data, '$.message_id') = ? ORDER BY at DESC LIMIT 1`, conv, id).Scan(&ref)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rowID = "out:" + ref
+		err = st.db.QueryRow(`SELECT data FROM ext_msgs WHERE conv = ? AND id = ?`, conv, rowID).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 	}
 	if err != nil {
 		return err
@@ -447,6 +464,8 @@ func (st *extStore) updateMsgViewLocked(conv, id, text string, view *extproto.Me
 	}
 	if view != nil {
 		m.View = view
+	} else if text != "" && m.View != nil && m.View.Kind == "post" {
+		m.View = nil
 	}
 	if text != "" {
 		m.Text = text
@@ -458,7 +477,7 @@ func (st *extStore) updateMsgViewLocked(conv, id, text string, view *extproto.Me
 	if string(b) == raw {
 		return nil
 	}
-	_, err = st.db.Exec(`UPDATE ext_msgs SET data = ? WHERE conv = ? AND id = ?`, string(b), conv, id)
+	_, err = st.db.Exec(`UPDATE ext_msgs SET data = ? WHERE conv = ? AND id = ?`, string(b), conv, rowID)
 	return err
 }
 

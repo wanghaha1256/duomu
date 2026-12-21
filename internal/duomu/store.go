@@ -50,19 +50,19 @@ type Worker struct {
 	Alias *string `json:"alias,omitempty"`
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
-	Run        *[2]string `json:"run,omitempty"`
-	Status     string     `json:"status"` // starting | working | idle | done | blocked | unknown | gone | failed
-	BusySince  time.Time  `json:"busy_since,omitzero"`
-	Note       string     `json:"note,omitempty"`
-	LastReport string     `json:"last_report,omitempty"`
-	ReportAt   time.Time  `json:"report_at,omitempty"`
-	Ended        bool      `json:"ended,omitempty"`
-	EndedAt      time.Time `json:"ended_at,omitzero"`
-	ShellCleanup string    `json:"shell_cleanup,omitempty"` // "" | "pending" | "done": guarded cleanup of a failed or exited worker's leftover pane ("done": closed, kept in use, or gone)
-	launching    bool      // the launch has yet to publish or clean up its pane
-	stopping   bool       // pause scheduling until a stop request returns
-	Stopped    bool       `json:"stopped,omitempty"`    // explicitly stopped by the user or Router
-	Hibernated bool       `json:"hibernated,omitempty"` // ended losslessly by idle worker GC; resumable via --resume
+	Run          *[2]string `json:"run,omitempty"`
+	Status       string     `json:"status"` // starting | working | idle | done | blocked | unknown | gone | failed
+	BusySince    time.Time  `json:"busy_since,omitzero"`
+	Note         string     `json:"note,omitempty"`
+	LastReport   string     `json:"last_report,omitempty"`
+	ReportAt     time.Time  `json:"report_at,omitempty"`
+	Ended        bool       `json:"ended,omitempty"`
+	EndedAt      time.Time  `json:"ended_at,omitzero"`
+	ShellCleanup string     `json:"shell_cleanup,omitempty"` // "" | "pending" | "done": guarded cleanup of a failed or exited worker's leftover pane ("done": closed, kept in use, or gone)
+	launching    bool       // the launch has yet to publish or clean up its pane
+	stopping     bool       // pause scheduling until a stop request returns
+	Stopped      bool       `json:"stopped,omitempty"`    // explicitly stopped by the user or Router
+	Hibernated   bool       `json:"hibernated,omitempty"` // ended losslessly by idle worker GC; resumable via --resume
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
 	Session          string `json:"session,omitempty"`
@@ -194,6 +194,8 @@ type Timer struct {
 	NextRun       time.Time    `json:"next_run"`
 	LastRun       *time.Time   `json:"last_run,omitempty"`
 	Enabled       bool         `json:"enabled"`
+	Paused        bool         `json:"paused,omitempty"`
+	PausedAt      *time.Time   `json:"paused_at,omitempty"`
 	Owner         string       `json:"owner,omitempty"`
 	Timezone      string       `json:"timezone,omitempty"`
 	CreatedAt     time.Time    `json:"created_at,omitzero"`
@@ -203,6 +205,11 @@ type Timer struct {
 	WakeGen       int          `json:"wake_gen,omitempty"`
 
 	wakeOnRe *regexp.Regexp
+}
+
+// isActive reports whether t is enabled and not paused (eligible to fire or wake).
+func (t *Timer) isActive() bool {
+	return t != nil && t.Enabled && !t.Paused
 }
 
 // Policy is the deterministic fast-path filter for one trigger source.
@@ -239,8 +246,9 @@ type Settings struct {
 	RouterEffort string `json:"router_effort,omitempty"`
 	// A launcher alias in the shell of the computer it runs on, "" for the
 	// agent's own command: it brings the alias's endpoint, keys and model.
-	RouterAlias   string `json:"router_alias,omitempty"`
-	NotifyWebhook string `json:"notify_webhook,omitempty"`
+	RouterAlias    string               `json:"router_alias,omitempty"`
+	RouterFailover RouterFailoverPolicy `json:"router_failover"`
+	NotifyWebhook  string               `json:"notify_webhook,omitempty"`
 	// Also send them from the hub's lark-cli (its bot, to whoever is logged in).
 	NotifyLark   bool   `json:"notify_lark,omitempty"`
 	NotifyLevel  string `json:"notify_level"` // quiet | normal
@@ -338,6 +346,8 @@ type State struct {
 	// PinAuto marks pinned entries owned by the leader auto-pin feature. It is
 	// not part of the snapshot serialization; it persists through its own kv key.
 	PinAuto map[string]bool `json:"-"`
+	// Deferred holds undecided chat cards independently of ordinary pins.
+	Deferred []string `json:"deferred_pending,omitempty"`
 	// Held: --opt/--check messages still waiting on the human that fell out
 	// of Entries (pending_hold.go). RemindedAt: the last daily reminder.
 	Held       []string  `json:"held,omitempty"`
@@ -364,7 +374,8 @@ func defaultState() *State {
 		Settings: Settings{
 			RouterKind: "claude", WorkerAgentSettings: WorkerAgentSettings{WorkerKind: "claude", WorkerCwd: "~"},
 			NotifyLevel: "quiet", StallMinutes: 12, ReplyChars: 200,
-			WorkerTitle: workerTitleTopic, AutoArchiveHours: defaultAutoArchiveHours,
+			RouterFailover: defaultRouterFailoverPolicy(),
+			WorkerTitle:    workerTitleTopic, AutoArchiveHours: defaultAutoArchiveHours,
 			AutoPickSeconds:    defaultAutoPickSeconds,
 			AutoApproveCommand: true,
 		},

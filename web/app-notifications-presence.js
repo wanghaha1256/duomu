@@ -96,7 +96,9 @@ duomuApp.register(function* (shared) {
       notified.add(p.id); changed = true;
       if (fresh || !document.hidden || !canNotify() || pushSub) continue;
       const opts = p.options || [];
-      const body = needLine(p.task || "Duomu", opts, true) + (p.summary ? "\n" + p.summary : "");
+      const taskRaw = String(p.task || "").trim();
+      const taskShown = globalThis.duomuActor ? globalThis.duomuActor.display(taskRaw, "Duomu") : (!taskRaw || /^(?:collie|router|duomu)$/i.test(taskRaw) ? "Duomu" : taskRaw);
+      const body = needLine(taskShown, opts, true) + (p.summary ? "\n" + p.summary : "");
       systemNotify({ body, tag: "d:" + p.id, hash: "#/d/" + encodeURIComponent(p.id), choices: opts.length ? opts : [globalThis.DuomuI18n?.t("notify.seen") ?? "已看"], answer: { id: p.id } });
     }
     if (changed) shared.store.set("notified", [...notified].slice(-NOTIFIED_KEEP));
@@ -257,9 +259,9 @@ duomuApp.register(function* (shared) {
       }
     }
     for (const [id, loc] of pinnedLocal) {
-      if (s.pinned.some((p) => p?.id === id) === loc.pinned) pinnedLocal.delete(id);
+      if (s.pinned.some((p) => p?.id === id && (!p.deferred || p.regular)) === loc.pinned) pinnedLocal.delete(id);
     }
-    if (s.livePending && typeof shared.optCompose !== "undefined") shared.optCompose?.reconcileServerPending?.(s.pending);
+    if (s.livePending && typeof shared.optCompose !== "undefined") shared.optCompose?.reconcileServerPending?.([...s.pending, ...(s.other_pending || []), ...s.pinned.filter((p) => p?.deferred)]);
     if (typeof shared.reconcileClearPendingLocal === "function") shared.reconcileClearPendingLocal(s, shared.state?.agents);
     return s;
   }

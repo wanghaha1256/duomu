@@ -536,8 +536,12 @@ func (s *Server) stopWorkerGeneration(ctx context.Context, name string, force bo
 		for _, t := range sp.st.Triggers {
 			if t.Status == "queued" && slices.Contains(t.Targets, name) && t.Deliveries[name].Pane == "" {
 				t.cancelWorkerDelivery(name)
+				if t.Source == "timer" && len(t.Targets) == 0 {
+					sp.settleTimerRunByTriggerLocked(t.ID, timerRunStatusFailed, timerRunWorkerStoppedSummary, timerRunWorkerStoppedSummary, "", sp.now())
+				}
 			}
 		}
+		sp.settleTimerRunForWorkerLocked(name, "", timerRunStatusFailed, timerRunWorkerStoppedSummary, timerRunWorkerStoppedSummary, sp.now())
 		sp.addEntryLocked("event", wk.Thread, name+" 已停止", name, "info")
 	}
 	now := sp.now()
@@ -601,6 +605,7 @@ func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
 		cp.LarkText = ""
 		cp.LarkImages = nil
 		cp.LarkFiles = nil
+		cp.LarkMediaRefs = nil
 		out = append(out, cp)
 	}
 	ths := make([]Thread, 0, len(sp.st.Threads))

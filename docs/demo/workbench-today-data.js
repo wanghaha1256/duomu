@@ -3,15 +3,20 @@
   const titleLine = (raw, max) => window.duomuWorkbenchText.title(raw, max);
   const compact = (raw, max) => window.duomuWorkbenchText.line(raw, max);
   const itemPath = (id) => "#/wb/_/item/" + encodeURIComponent(id);
+  const isDuomuActor = (s) => /^(?:collie|router|duomu)$/i.test(String(s || "").trim());
+  const displayActor = (s, fb = "") => {
+    const v = String(s || "").trim();
+    return !v ? fb : isDuomuActor(v) ? "Duomu" : v;
+  };
 
   function decisionItem(pending, entry) {
     const id = pending.id;
     const terminal = !!entry?.ask;
-    const task = pending.task || entry?.ref;
+    const task = displayActor(pending.task || entry?.ref);
     const rawTitle = titleLine(pending.summary || entry?.text);
     const title = rawTitle || tx("wb.waitConfirm", "等待确认");
     const canonicalTitle = rawTitle || "等待确认";
-    const quote = entry?.re?.text ? { who: entry.re.who, text: entry.re.text } : null;
+    const quote = entry?.re?.text ? { who: displayActor(entry.re.who), text: entry.re.text } : null;
     const context = task ? [{ label: tx("wb.taskLabel", "任务"), text: task }] : [];
     return {
       id, key: "decision:" + id, title, canonicalTitle, at: pending.at, kind: "need", pane: entry?.ask?.pane, isWorker: terminal,
@@ -57,13 +62,14 @@
           });
         }
       } else if (entry.role === "event" && entry.tone === "error") {
-        rows.push({ at: entry.at, title: titleLine(entry.text), source: compact(entry.ref, 28) || tx("wb.srcEvent", "Duomu · 事件"), kind: "alert", href: "#/collie?entry=" + encodeURIComponent(entry.id), suggestion: tx("wb.sugAlert", "从对话查看异常记录"), action: tx("wb.view", "查看") });
+        const refLabel = isDuomuActor(entry.ref) ? "" : compact(entry.ref, 28);
+        rows.push({ at: entry.at, title: titleLine(entry.text), source: refLabel || tx("wb.srcEvent", "Duomu · 事件"), kind: "alert", href: "#/collie?entry=" + encodeURIComponent(entry.id), suggestion: tx("wb.sugAlert", "从对话查看异常记录"), action: tx("wb.view", "查看") });
       }
     }
     for (const timer of timeline ? timers : []) {
       const base = { title: timer.title || titleLine(timer.text), href: "#/auto", attrs: ' data-wb-link="auto:timers"' };
       if (timer.last_run) rows.push({ ...base, at: timer.last_run, sourceKind: "timer_done", source: tx("wb.srcTimerDone", "定时 · 已触发"), kind: "done" });
-      if (timer.enabled && timer.next_run) {
+      if (timer.enabled && !timer.paused && timer.next_run) {
         rows.push({ ...base, at: timer.next_run, kind: "event", sourceKind: "timer", source: tx("wb.srcTimer", "定时"),
           suggestion: tx("wb.sugTimer", "在定时页查看执行安排"), action: tx("wb.view", "查看") });
       }

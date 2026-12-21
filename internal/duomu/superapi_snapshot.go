@@ -14,10 +14,11 @@ import (
 // ---------------------------------------------------------------- snapshot
 
 type routerView struct {
-	Alive  bool   `json:"alive"`
-	Status string `json:"status"`
-	PaneID string `json:"pane_id,omitempty"`
-	Kind   string `json:"kind"`
+	Fallback *routerFallbackView `json:"fallback,omitempty"`
+	Alive    bool                `json:"alive"`
+	Status   string              `json:"status"`
+	PaneID   string              `json:"pane_id,omitempty"`
+	Kind     string              `json:"kind"`
 	// How full its context is (percent), and when it rotates to a fresh session.
 	Context  int    `json:"context,omitempty"`
 	Used     int    `json:"used,omitempty"`   // tokens in its window now
@@ -54,11 +55,11 @@ type superView struct {
 	// it to discard paged history and reload an open topic.
 	ChatRevision int `json:"chat_revision,omitempty"`
 	// Pending: Collie's --opt and --check messages in chat:main still waiting on the human.
-	Pending []PendingItem `json:"pending"`
+	Pending      []PendingItem `json:"pending"`
+	OtherPending []PendingItem `json:"other_pending,omitempty"` // chat cards rendered outside the main thread
 	// InboxPending: unread, unmuted external conversations still awaiting review.
 	InboxPending []InboxPendingItem `json:"inbox_pending,omitempty"`
-	// Pinned: messages in chat:main pinned by the human or leader auto-pin
-	// (Auto marks the latter); they stay until unpinned.
+	// Pinned: ordinary pins and chat decisions pinned for later.
 	Pinned          []PinnedItem                `json:"pinned"`
 	Workers         []*Worker                   `json:"workers"`
 	ResourceAlerts  []resourceAlertView         `json:"resource_alerts,omitempty"`
@@ -341,21 +342,29 @@ type followView struct {
 	NextText string    `json:"next_text"` // what it will look at then
 }
 
+// superState is for callers that need a fresh Router observation, such as
+// choosing the model for an aside. Only the Router's machine is queried.
 func (s *Server) superState(ctx context.Context) superView {
-	return s.superStateWindow(ctx, false, false)
+	sp := s.sup
+	id := sp.routerCacheIdentity()
+	sp.mu.Lock()
+	timeout := sp.routerViewTimeoutLocked()
+	sp.mu.Unlock()
+	liveCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	res := sp.probeRouterView(liveCtx, id)
+	return s.superStateSnapshot(false, false, &res)
 }
 
 func (s *Server) superStateWindow(ctx context.Context, startup, allWorkers bool) superView {
-	sp := s.sup
-	sp.mu.Lock()
-	timeout := superLiveAgentsColdTimeout
-	if sp.hasFreshRouterCacheLocked(time.Now()) {
-		timeout = superLiveAgentsTimeout
+	if ctx.Err() == nil {
+		s.sup.refreshRouterView()
 	}
-	sp.mu.Unlock()
-	liveCtx, cancel := context.WithTimeout(withCachedLists(ctx), timeout)
-	res := sp.liveAgentsDetailed(liveCtx)
-	cancel()
+	return s.superStateSnapshot(startup, allWorkers, nil)
+}
+
+func (s *Server) superStateSnapshot(startup, allWorkers bool, res *routerListResult) superView {
+	sp := s.sup
 	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Collie runs
 	inboxPend := s.inboxPending()
 	extLinks := s.ext.larkLinkStates(time.Now())
@@ -363,24 +372,14 @@ func (s *Server) superStateWindow(ctx context.Context, startup, allWorkers bool)
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	now := time.Now()
-	expectedMachine := sp.routerOnLocked()
-	// conn.SetDeadline(dl) can wake just before context.WithTimeout flips
-	// liveCtx.Err(), so rely on the per-machine timeout signal directly.
-	targetTimedOut := ctx.Err() == nil && res.timedOut[expectedMachine]
-	var routerLive liveAgent
-	var routerAlive bool
-	if res.ok && sp.routerIdentityCurrentLocked(res.identity, res.sampledAt[expectedMachine]) {
-		if a, ok := res.byName[routerName]; ok {
-			if sp.routerLiveSampleValidLocked(res.identity, a, res.sampledAt[expectedMachine]) {
-				routerLive, routerAlive = a, true
-			}
-		} else if !res.answered[expectedMachine] && targetTimedOut {
-			routerLive, routerAlive = sp.cachedRouterLiveLocked(now)
-		}
-	} else if !res.ok && targetTimedOut {
-		routerLive, routerAlive = sp.cachedRouterLiveLocked(now)
+	routerLive, routerAlive := sp.cachedRouterLiveLocked(now)
+	if res != nil {
+		// A fresh caller uses the same identity and close fences as the
+		// published view. Only a timeout can fall back to a last observation.
+		routerLive, routerAlive = sp.routerFromProbeLocked(*res, now)
 	}
-	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Status: "asleep"}, Paused: sp.st.Settings.Paused, WorkerTitle: normalizeWorkerTitle(sp.st.Settings.WorkerTitle), Workbench: wb, ResourceAlerts: resourceAlerts}
+	effective := sp.effectiveRouterSettingsLocked()
+	v := superView{Router: routerView{Kind: effective.Kind, Status: "asleep"}, Paused: sp.st.Settings.Paused, WorkerTitle: normalizeWorkerTitle(sp.st.Settings.WorkerTitle), Workbench: wb, ResourceAlerts: resourceAlerts}
 	if routerAlive {
 		v.Router = routerView{Alive: true, Status: routerLive.Status, PaneID: routerLive.Pane, Kind: routerLive.Kind}
 		if s.paneActivity(routerLive.Pane, routerLive.Kind, routerLive.Status) == compacting {
@@ -415,19 +414,23 @@ func (s *Server) superStateWindow(ctx context.Context, startup, allWorkers bool)
 	}
 	v.Leaders = sp.leaderViewsLocked()
 	st := sp.st.Settings
-	v.Router.Model, v.Router.Effort = st.RouterModel, st.RouterEffort
-	v.Router.LaunchModel, v.Router.LaunchEffort = st.RouterModel, st.RouterEffort
-	v.Router.Machine, v.Router.Alias = st.RouterMachine, st.RouterAlias
+	v.Router.Fallback = sp.routerFallbackViewLocked(now)
+	v.Router.Model, v.Router.Effort = effective.Model, effective.Effort
+	v.Router.LaunchModel, v.Router.LaunchEffort = effective.Model, effective.Effort
+	v.Router.Machine, v.Router.Alias = effective.Machine, effective.Alias
 	if v.Router.Alive {
 		l := sp.routerLaunchLocked()
 		v.Router.Machine, v.Router.Alias = l.Machine, l.Alias
 		if run := sp.routerRunLocked(); run != nil {
 			v.Router.Model, v.Router.Effort = run[0], run[1]
 			v.Router.LaunchModel, v.Router.LaunchEffort = run[0], run[1]
-			v.Router.Pending = *run != [2]string{st.RouterModel, st.RouterEffort} || kinds[v.Router.Kind] != kinds[st.RouterKind] || l.Machine != st.RouterMachine || l.Alias != st.RouterAlias
+			v.Router.Pending = *run != [2]string{effective.Model, effective.Effort} || kinds[v.Router.Kind] != kinds[effective.Kind] || l.Machine != effective.Machine || l.Alias != effective.Alias
 		}
 		if o := l.Options; o != nil {
-			v.Router.Pending = v.Router.Pending || !slices.Equal(o.Args, st.RouterArgs) || o.AskPermissions != st.AskPermissions
+			v.Router.Pending = v.Router.Pending || !slices.Equal(o.Args, effective.Args) || o.AskPermissions != st.AskPermissions
+		}
+		if sp.routerFallbackBlocksLaunchLocked() || sp.routerFallback.CascadeProbe {
+			v.Router.Pending = false
 		}
 		// What its latest reply used, when it says: an alias or the agent's
 		// own default may pick what the settings leave open.
@@ -455,7 +458,8 @@ func (s *Server) superStateWindow(ctx context.Context, startup, allWorkers bool)
 	v.LateReceipts = sp.lateReceiptViewsLocked(time.Now(), machines)
 	v.LateSummaries = sp.lateSummaryViewsLocked(time.Now(), machines)
 	v.Read = sp.mainRead
-	v.Pending = sp.pendingLocked(time.Now())
+	v.Pending = sp.pendingLocked(now)
+	v.OtherPending = sp.pendingForScopeLocked(now, false)
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
 	}

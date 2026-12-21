@@ -1,8 +1,19 @@
 package duomu
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSwitchCommands(t *testing.T) {
@@ -22,5 +33,817 @@ func TestSwitchCommands(t *testing.T) {
 		if got := switchCommands(c.kind, c.from, c.to); !slices.Equal(got, c.want) {
 			t.Errorf("switchCommands(%q, %q, %q) = %q, want %q", c.kind, c.from, c.to, got, c.want)
 		}
+	}
+}
+
+func TestPendingModelSwitchQueueOverwriteAndApplyAtTurnBoundary(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	p.screen = "working...\n"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	postModel := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.SetPathValue("id", pane)
+		w := httptest.NewRecorder()
+		s.switchModel(w, req)
+		return w
+	}
+
+	// First busy queue request.
+	w1 := postModel(`{"kind":"codex","model":"gpt-5.4","effort":"medium","from":["gpt-5.3","medium"],"queue":true}`)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first queue status %d: %s", w1.Code, w1.Body.String())
+	}
+	var res1 struct {
+		OK     bool `json:"ok"`
+		Queued bool `json:"queued"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &res1); err != nil || !res1.OK || !res1.Queued {
+		t.Fatalf("first queue body = %s", w1.Body.String())
+	}
+
+	// Overwrite before turn finishes: only the latest target should be sent.
+	w2 := postModel(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("overwrite queue status %d: %s", w2.Code, w2.Body.String())
+	}
+	if ps := s.pendingSwitch(pane); ps == nil || ps.Model != "gpt-5.4" || ps.Effort != "high" {
+		t.Fatalf("pending switch = %+v", ps)
+	}
+
+	// Blocked state must defer execution until unblocked and idle.
+	f.mu.Lock()
+	p.status = "blocked"
+	f.mu.Unlock()
+	time.Sleep(45 * time.Millisecond)
+	f.mu.Lock()
+	if len(p.said) != 0 {
+		t.Fatalf("switch ran while blocked: %v", p.said)
+	}
+	p.status = "idle"
+	p.screen = "› \n"
+	f.mu.Unlock()
+	h.listsChanged()
+
+	waitFor(t, "queued switch applied at turn boundary", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.4 --reasoning=high"}) {
+		t.Fatalf("sent commands = %v, want single final switch", said)
+	}
+	if run, ok := h.Run(pane); !ok || *run != [2]string{"gpt-5.4", "high"} {
+		t.Fatalf("recorded run = %v (ok=%v)", run, ok)
+	}
+}
+
+func TestPendingModelSwitchCancelAndSessionGone(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	// Queue then cancel via DELETE endpoint.
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	req.SetPathValue("id", pane)
+	w := httptest.NewRecorder()
+	s.switchModel(w, req)
+	if w.Code != http.StatusOK || s.pendingSwitch(pane) == nil {
+		t.Fatalf("queue failed: %d %s", w.Code, w.Body.String())
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/", nil)
+	delReq.SetPathValue("id", pane)
+	delW := httptest.NewRecorder()
+	s.cancelPendingModel(delW, delReq)
+	if delW.Code != http.StatusOK || s.pendingSwitch(pane) != nil {
+		t.Fatalf("cancel failed: %d %s", delW.Code, delW.Body.String())
+	}
+
+	// Re-queue then remove pane (session exited): must discard without sending.
+	req2 := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	req2.SetPathValue("id", pane)
+	w2 := httptest.NewRecorder()
+	s.switchModel(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("re-queue failed: %d %s", w2.Code, w2.Body.String())
+	}
+
+	f.mu.Lock()
+	delete(f.panes, pane)
+	f.mu.Unlock()
+	h.listsChanged()
+
+	waitFor(t, "pending switch dropped when pane exited", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+}
+
+func TestPendingModelSwitchFlushesBeforeSubmit(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = time.Hour // keep watcher idle so submitPane drives the flush
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	qReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	qReq.SetPathValue("id", pane)
+	qW := httptest.NewRecorder()
+	s.switchModel(qW, qReq)
+	if qW.Code != http.StatusOK || s.pendingSwitch(pane) == nil {
+		t.Fatalf("queue failed: %d %s", qW.Code, qW.Body.String())
+	}
+
+	// Turn becomes idle right as user submits the next message.
+	f.mu.Lock()
+	p.status = "idle"
+	p.screen = "› \n"
+	f.mu.Unlock()
+
+	subReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"text":"next turn message"}`))
+	subReq.SetPathValue("id", pane)
+	subW := httptest.NewRecorder()
+	s.submitPane(subW, subReq)
+	if subW.Code != http.StatusOK {
+		t.Fatalf("submit status %d: %s", subW.Code, subW.Body.String())
+	}
+	if s.pendingSwitch(pane) != nil {
+		t.Fatalf("pending switch still present after submit")
+	}
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.4 --reasoning=high", "next turn message"}) {
+		t.Fatalf("order = %v, want model switch before user message", said)
+	}
+}
+
+func TestPendingModelSwitchConcurrentWatchAndSubmitNoDuplicate(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	p.screen = "working...\n"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	// Queue while working.
+	qReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	qReq.SetPathValue("id", pane)
+	qW := httptest.NewRecorder()
+	s.switchModel(qW, qReq)
+	if qW.Code != http.StatusOK {
+		t.Fatalf("queue failed: %d %s", qW.Code, qW.Body.String())
+	}
+
+	// Gate pane.read so watchPendingSwitch pauses while holding the per-pane applying barrier.
+	readEntered := make(chan struct{}, 8)
+	readGate := make(chan struct{})
+	gateClosed := false
+	closeGate := func() {
+		if !gateClosed {
+			gateClosed = true
+			close(readGate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	f.mu.Lock()
+	f.readEntered = readEntered
+	f.readGate = readGate
+	p.status = "idle"
+	p.screen = "› \n"
+	f.mu.Unlock()
+	h.listsChanged()
+
+	select {
+	case <-readEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for watcher to enter readiness read")
+	}
+
+	// Concurrently submit a human prompt while the watcher is applying.
+	subDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		subReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"text":"human turn"}`))
+		subReq.SetPathValue("id", pane)
+		subW := httptest.NewRecorder()
+		s.submitPane(subW, subReq)
+		subDone <- subW
+	}()
+
+	// submitPane must wait for the in-flight watcher instead of racing ahead.
+	select {
+	case w := <-subDone:
+		t.Fatalf("submitPane completed before in-flight switch finished: status=%d body=%s", w.Code, w.Body.String())
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Release the gate; watcher finishes /model, then submitPane sends the user message.
+	closeGate()
+
+	select {
+	case subW := <-subDone:
+		if subW.Code != http.StatusOK {
+			t.Fatalf("submit status %d: %s", subW.Code, subW.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for submitPane to complete after switch")
+	}
+
+	waitFor(t, "pending switch cleared after concurrent watch+submit", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.4 --reasoning=high", "human turn"}) {
+		t.Fatalf("said = %v, want exactly one /model followed by human turn", said)
+	}
+}
+
+func TestPendingModelSwitchCancelRequeueMonotonicGen(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	p.screen = "working...\n"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	postModel := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.SetPathValue("id", pane)
+		w := httptest.NewRecorder()
+		s.switchModel(w, req)
+		return w
+	}
+	cancelModel := func() {
+		delReq := httptest.NewRequest(http.MethodDelete, "/", nil)
+		delReq.SetPathValue("id", pane)
+		delW := httptest.NewRecorder()
+		s.cancelPendingModel(delW, delReq)
+		if delW.Code != http.StatusOK {
+			t.Fatalf("cancel failed: %d %s", delW.Code, delW.Body.String())
+		}
+	}
+
+	// 1. Queue gen1 while working, cancel, and re-queue gen2 -> gen must be monotonic (never reset to 1).
+	if w := postModel(`{"kind":"codex","model":"gpt-5.4","effort":"medium","from":["gpt-5.3","medium"],"queue":true}`); w.Code != http.StatusOK {
+		t.Fatalf("first queue failed: %d %s", w.Code, w.Body.String())
+	}
+	s.pendingSwitches.mu.Lock()
+	gen1 := s.pendingSwitches.by[pane].gen
+	s.pendingSwitches.mu.Unlock()
+
+	cancelModel()
+
+	if w := postModel(`{"kind":"codex","model":"gpt-5.5","effort":"high","from":["gpt-5.3","medium"],"queue":true}`); w.Code != http.StatusOK {
+		t.Fatalf("re-queue failed: %d %s", w.Code, w.Body.String())
+	}
+	s.pendingSwitches.mu.Lock()
+	gen2 := s.pendingSwitches.by[pane].gen
+	s.pendingSwitches.mu.Unlock()
+	if gen2 <= gen1 {
+		t.Fatalf("generation did not increase monotonically after cancel+requeue: gen1=%d gen2=%d", gen1, gen2)
+	}
+	// Late cleanup from stale gen1 must NOT delete gen2.
+	if s.clearPendingSwitchIfGen(pane, gen1) {
+		t.Fatal("stale gen1 cleared newer queued switch gen2")
+	}
+	if ps := s.pendingSwitch(pane); ps == nil || ps.Model != "gpt-5.5" || ps.Effort != "high" {
+		t.Fatalf("gen2 switch corrupted after stale gen1 clear: %+v", ps)
+	}
+
+	// 2. Trap live watcher for gen2 mid-read, cancel gen2 and immediately re-queue gen3.
+	readEntered := make(chan struct{}, 8)
+	readGate := make(chan struct{})
+	gateClosed := false
+	closeGate := func() {
+		if !gateClosed {
+			gateClosed = true
+			close(readGate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	f.mu.Lock()
+	f.readEntered = readEntered
+	f.readGate = readGate
+	p.status = "idle"
+	p.screen = "› \n"
+	f.mu.Unlock()
+	h.listsChanged()
+
+	select {
+	case <-readEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for gen2 watcher to enter read")
+	}
+
+	// Cancel gen2 and re-queue gen3 directly while gen2 watcher is mid-read (fakeHerdr holds f.mu during readGate).
+	cancelModel()
+	_, stop3 := s.setPendingSwitch(pane, pendingModelSwitch{
+		Kind:   "codex",
+		Model:  "gpt-5.6",
+		Effort: "xhigh",
+		From:   [2]string{"gpt-5.3", "medium"},
+	})
+	if stop3 != nil {
+		go s.watchPendingSwitch(pane, stop3)
+	}
+	s.pendingSwitches.mu.Lock()
+	gen3 := s.pendingSwitches.by[pane].gen
+	s.pendingSwitches.mu.Unlock()
+	if gen3 <= gen2 {
+		t.Fatalf("gen3=%d must be > gen2=%d", gen3, gen2)
+	}
+
+	// Unblock gen2 watcher: it must NOT send gpt-5.5 and must NOT clear gen3; gen3 applies cleanly.
+	closeGate()
+	h.listsChanged()
+
+	waitFor(t, "re-queued gen3 switch applied", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.6 --reasoning=xhigh"}) {
+		t.Fatalf("said = %v, want only gen3 switch (cancelled gen2 must not run)", said)
+	}
+	if run, ok := h.Run(pane); !ok || *run != [2]string{"gpt-5.6", "xhigh"} {
+		t.Fatalf("recorded run = %v (ok=%v), want [gpt-5.6 xhigh]", run, ok)
+	}
+}
+
+func TestPendingModelSwitchOverwriteMidReadKeepsSoleWatcherAlive(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	p.screen = "working...\n"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	// 1. Queue A (gpt-5.4 / medium) while working -> starts the sole watcher.
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"medium","from":["gpt-5.3","medium"],"queue":true}`))
+	req.SetPathValue("id", pane)
+	w := httptest.NewRecorder()
+	s.switchModel(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("queue A failed: %d %s", w.Code, w.Body.String())
+	}
+	s.pendingSwitches.mu.Lock()
+	gen1 := s.pendingSwitches.by[pane].gen
+	stop1 := s.pendingSwitches.by[pane].stop
+	s.pendingSwitches.mu.Unlock()
+
+	// 2. Trap the sole watcher mid-read when the pane turns idle.
+	readEntered := make(chan struct{}, 8)
+	readGate := make(chan struct{})
+	gateClosed := false
+	closeGate := func() {
+		if !gateClosed {
+			gateClosed = true
+			close(readGate)
+		}
+	}
+	t.Cleanup(closeGate)
+
+	f.mu.Lock()
+	f.readEntered = readEntered
+	f.readGate = readGate
+	p.status = "idle"
+	p.screen = "› \n"
+	f.mu.Unlock()
+	h.listsChanged()
+
+	select {
+	case <-readEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sole watcher to enter read")
+	}
+
+	// 3. Overwrite in-place with B (gpt-5.5 / high) while watcher is mid-read:
+	//    reuses the same entry & stopCh (startStop == nil) and bumps gen.
+	_, startStop := s.setPendingSwitch(pane, pendingModelSwitch{
+		Kind:   "codex",
+		Model:  "gpt-5.5",
+		Effort: "high",
+		From:   [2]string{"gpt-5.3", "medium"},
+	})
+	if startStop != nil {
+		t.Fatal("in-place overwrite unexpectedly spawned a second watcher")
+	}
+	s.pendingSwitches.mu.Lock()
+	gen2 := s.pendingSwitches.by[pane].gen
+	stop2 := s.pendingSwitches.by[pane].stop
+	s.pendingSwitches.mu.Unlock()
+	if gen2 <= gen1 || stop2 != stop1 {
+		t.Fatalf("overwrite state mismatch: gen1=%d gen2=%d sameStop=%v", gen1, gen2, stop2 == stop1)
+	}
+
+	// 4. Unblock read: the sole watcher must NOT send A and must NOT exit;
+	//    it must loop to pick up gen2 and apply B.
+	closeGate()
+	h.listsChanged()
+
+	waitFor(t, "sole watcher applied overwritten switch B", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.5 --reasoning=high"}) {
+		t.Fatalf("said = %v, want only overwritten switch B", said)
+	}
+	if run, ok := h.Run(pane); !ok || *run != [2]string{"gpt-5.5", "high"} {
+		t.Fatalf("recorded run = %v (ok=%v), want [gpt-5.5 high]", run, ok)
+	}
+}
+
+func TestSwitchModelQueueReturnsErrorOnCommAndReadFailures(t *testing.T) {
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "idle"
+	p.screen = "› \n"
+
+	var dialFail atomic.Bool
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = func(ctx context.Context) (net.Conn, error) {
+		if dialFail.Load() {
+			return nil, errors.New("tunnel disconnected")
+		}
+		return f.dial(ctx)
+	}
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	postQueue := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+		req.SetPathValue("id", pane)
+		w := httptest.NewRecorder()
+		s.switchModel(w, req)
+		return w
+	}
+
+	// 1. Transport/dial error on agent.get: readiness returns "", err; HTTP must fail (502), NOT return 200 queued.
+	dialFail.Store(true)
+	readiness, err := s.paneSwitchReadiness(context.Background(), pane, "codex")
+	if err == nil || readiness != "" {
+		t.Fatalf("transport error readiness = (%q, %v), want (\"\", non-nil)", readiness, err)
+	}
+	w1 := postQueue()
+	if w1.Code != http.StatusBadGateway {
+		t.Fatalf("transport error switchModel status = %d, want 502: %s", w1.Code, w1.Body.String())
+	}
+	if s.pendingSwitch(pane) != nil {
+		t.Fatalf("transport error unexpectedly queued pending switch: %+v", s.pendingSwitch(pane))
+	}
+
+	// 2. Non-notFound HerdrError on agent.get: must return error (409), NOT 200 queued.
+	dialFail.Store(false)
+	f.mu.Lock()
+	f.agentGetError = &HerdrError{Code: "internal_error", Message: "herdr overloaded"}
+	f.mu.Unlock()
+	readiness, err = s.paneSwitchReadiness(context.Background(), pane, "codex")
+	if err == nil || readiness != "" {
+		t.Fatalf("agent.get rpc error readiness = (%q, %v), want (\"\", non-nil)", readiness, err)
+	}
+	w2 := postQueue()
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("agent.get rpc error switchModel status = %d, want 409: %s", w2.Code, w2.Body.String())
+	}
+	if s.pendingSwitch(pane) != nil {
+		t.Fatalf("agent.get rpc error unexpectedly queued pending switch: %+v", s.pendingSwitch(pane))
+	}
+
+	// 3. herdr.Read failure while agent.get reports idle: readiness must conservatively return "busy", err
+	//    and switchModel must fail instead of blindly writing /model into an unreadable screen.
+	f.mu.Lock()
+	f.agentGetError = nil
+	f.readError = &HerdrError{Code: "read_timeout", Message: "screen read timed out"}
+	f.mu.Unlock()
+	readiness, err = s.paneSwitchReadiness(context.Background(), pane, "codex")
+	if err == nil || readiness != "busy" {
+		t.Fatalf("herdr.Read error readiness = (%q, %v), want (\"busy\", non-nil)", readiness, err)
+	}
+	w3 := postQueue()
+	if w3.Code != http.StatusConflict {
+		t.Fatalf("herdr.Read error switchModel status = %d, want 409: %s", w3.Code, w3.Body.String())
+	}
+	if s.pendingSwitch(pane) != nil {
+		t.Fatalf("herdr.Read error unexpectedly queued pending switch: %+v", s.pendingSwitch(pane))
+	}
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if len(said) != 0 {
+		t.Fatalf("herdr.Read error blindly wrote commands to pane: %v", said)
+	}
+}
+
+func TestWatchPendingSwitchRetriesAfterTransientAgentAndReadErrors(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	p.screen = "working...\n"
+
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	// Queue while working.
+	qReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	qReq.SetPathValue("id", pane)
+	qW := httptest.NewRecorder()
+	s.switchModel(qW, qReq)
+	if qW.Code != http.StatusOK || s.pendingSwitch(pane) == nil {
+		t.Fatalf("queue failed: %d %s", qW.Code, qW.Body.String())
+	}
+
+	// Phase 1: transient agent.get error -> watcher must keep pending switch queued and not write.
+	f.mu.Lock()
+	f.calls = nil
+	f.agentGetError = &HerdrError{Code: "internal_error", Message: "transient disconnect"}
+	f.mu.Unlock()
+	waitFor(t, "watcher hit transient agent.get error", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := 0
+		for _, c := range f.calls {
+			if c == "agent.get" {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	if s.pendingSwitch(pane) == nil {
+		t.Fatal("watcher dropped pending switch on transient agent.get error")
+	}
+
+	// Phase 2: agent turns idle, but herdr.Read fails -> must conservatively skip without writing.
+	f.mu.Lock()
+	f.agentGetError = nil
+	p.status = "idle"
+	p.screen = "Do you trust this directory? (y/n)\n"
+	f.readError = &HerdrError{Code: "read_timeout", Message: "transient read failure"}
+	f.mu.Unlock()
+	time.Sleep(45 * time.Millisecond)
+	if s.pendingSwitch(pane) == nil {
+		t.Fatal("watcher dropped pending switch on transient herdr.Read error")
+	}
+	f.mu.Lock()
+	if len(p.said) != 0 {
+		t.Fatalf("watcher blindly wrote during herdr.Read failure: %v", p.said)
+	}
+	// Phase 3: read recovers and screen is cleanly idle -> watcher applies switch.
+	f.readError = nil
+	p.screen = "› \n"
+	f.mu.Unlock()
+	h.listsChanged()
+
+	waitFor(t, "watcher applied queued switch after transient errors cleared", func() bool {
+		return s.pendingSwitch(pane) == nil
+	})
+	f.mu.Lock()
+	said := slices.Clone(p.said)
+	f.mu.Unlock()
+	if !slices.Equal(said, []string{"/model gpt-5.4 --reasoning=high"}) {
+		t.Fatalf("said = %v, want single switch after recovery", said)
+	}
+}
+
+func TestFlushPendingSwitchBeforeSubmitTransientReadAndExecuteErrorLog(t *testing.T) {
+	prevPoll := pendingSwitchPollInterval
+	pendingSwitchPollInterval = time.Hour
+	t.Cleanup(func() { pendingSwitchPollInterval = prevPoll })
+
+	f := newFakeHerdr(t)
+	pane := f.add("w1", "codex", "codex-1", "codex", "/")
+	p := f.panes[pane]
+	p.status = "working"
+	h := newHerdr("", "test", t.TempDir())
+	h.local.conn.dial = f.dial
+	s := &Server{herdr: h}
+	t.Cleanup(func() { s.clearPendingSwitch(pane) })
+
+	qReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","effort":"high","from":["gpt-5.3","medium"],"queue":true}`))
+	qReq.SetPathValue("id", pane)
+	qW := httptest.NewRecorder()
+	s.switchModel(qW, qReq)
+	if qW.Code != http.StatusOK || s.pendingSwitch(pane) == nil {
+		t.Fatalf("queue failed: %d %s", qW.Code, qW.Body.String())
+	}
+
+	// 1. Transient herdr.Read error during flush: must keep switch queued and not write /model.
+	f.mu.Lock()
+	p.status = "idle"
+	p.screen = "› \n"
+	f.readError = &HerdrError{Code: "read_timeout", Message: "read failed"}
+	f.mu.Unlock()
+
+	s.flushPendingSwitchBeforeSubmit(context.Background(), pane, nil)
+	if s.pendingSwitch(pane) == nil {
+		t.Fatal("flush cleared pending switch on transient herdr.Read error")
+	}
+	f.mu.Lock()
+	if len(p.said) != 0 {
+		t.Fatalf("flush wrote during herdr.Read error: %v", p.said)
+	}
+	// 2. Readiness passes, but executeModelSwitch fails with non-paneChanged/non-notFound error: must log.
+	f.readError = nil
+	f.promptError = &HerdrError{Code: "agent_busy", Message: "still busy"}
+	f.mu.Unlock()
+
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	s.flushPendingSwitchBeforeSubmit(context.Background(), pane, nil)
+	if s.pendingSwitch(pane) == nil {
+		t.Fatal("flush cleared pending switch on transient execute error")
+	}
+	if !strings.Contains(buf.String(), "flush pending model switch for "+pane) || !strings.Contains(buf.String(), "still busy") {
+		t.Fatalf("expected log for execute error, got %q", buf.String())
+	}
+}
+
+func TestRemoteNodeModelSwitchAndCancelInvalidateTitlesCache(t *testing.T) {
+	const machine = "remote-host"
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/panes/w1:p1/model":
+			if strings.Contains(r.URL.RawQuery, "fail=1") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad model"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": true})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/panes/w1:p1/model/pending":
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer nodeSrv.Close()
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, nodeSrv.Listener.Addr().String())
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	h := newHerdr("", "test", t.TempDir())
+	h.attach(&Machine{
+		ID:     machine,
+		Online: true,
+		client: &http.Client{Transport: transport},
+	})
+	s := &Server{herdr: h}
+	mux := http.NewServeMux()
+	mux.Handle(paneModelRoute, s.routed(s.switchModel))
+	mux.Handle(paneModelPendingRoute, s.routed(s.cancelPendingModel))
+
+	updates, stopUpdates := h.listsUpdates()
+	defer stopUpdates()
+
+	primeCache := func() uint64 {
+		titles.Lock()
+		defer titles.Unlock()
+		c := &titleCache{at: time.Now(), fetchedAt: time.Now(), invalidation: 7}
+		titles.by[machine] = c
+		return c.invalidation
+	}
+	t.Cleanup(func() {
+		titles.Lock()
+		delete(titles.by, machine)
+		titles.Unlock()
+	})
+	drainUpdates := func() {
+		for {
+			select {
+			case <-updates:
+			default:
+				return
+			}
+		}
+	}
+
+	// 1. POST /api/panes/{id}/model returning 200 clears remote machine title cache and wakes lists.
+	inv1 := primeCache()
+	drainUpdates()
+	req1 := httptest.NewRequest(http.MethodPost, "/api/panes/w1:p1@"+machine+"/model", strings.NewReader(`{"kind":"codex","model":"gpt-5.4","queue":true}`))
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("POST /model status %d: %s", rec1.Code, rec1.Body.String())
+	}
+	titles.Lock()
+	c1 := titles.by[machine]
+	at1, invAfter1 := c1.at, c1.invalidation
+	titles.Unlock()
+	if !at1.IsZero() || invAfter1 <= inv1 {
+		t.Fatalf("POST /model did not invalidate remote titles cache: at=%v inv=%d (before %d)", at1, invAfter1, inv1)
+	}
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("POST /model did not notify listsChanged")
+	}
+
+	// 2. DELETE /api/panes/{id}/model/pending returning 200 also clears cache and wakes lists.
+	inv2 := primeCache()
+	drainUpdates()
+	req2 := httptest.NewRequest(http.MethodDelete, "/api/panes/w1:p1@"+machine+"/model/pending", nil)
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("DELETE /model/pending status %d: %s", rec2.Code, rec2.Body.String())
+	}
+	titles.Lock()
+	c2 := titles.by[machine]
+	at2, invAfter2 := c2.at, c2.invalidation
+	titles.Unlock()
+	if !at2.IsZero() || invAfter2 <= inv2 {
+		t.Fatalf("DELETE /model/pending did not invalidate remote titles cache: at=%v inv=%d (before %d)", at2, invAfter2, inv2)
+	}
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("DELETE /model/pending did not notify listsChanged")
+	}
+
+	// 3. Non-200 response must leave cache intact and not spuriously broadcast.
+	inv3 := primeCache()
+	drainUpdates()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/panes/w1:p1@"+machine+"/model?fail=1", strings.NewReader(`{}`))
+	rec3 := httptest.NewRecorder()
+	mux.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rec3.Code)
+	}
+	titles.Lock()
+	c3 := titles.by[machine]
+	at3, invAfter3 := c3.at, c3.invalidation
+	titles.Unlock()
+	if at3.IsZero() || invAfter3 != inv3 {
+		t.Fatalf("non-200 /model unexpectedly invalidated cache: at=%v inv=%d", at3, invAfter3)
 	}
 }

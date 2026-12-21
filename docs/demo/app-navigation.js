@@ -157,13 +157,13 @@ duomuApp.register(function* (shared) {
   const { deliveryLink, deliveryPath } = duomuTaskDelivery;
   let deliveryVisit = null;
   let deliveryLayer = null;
-  function openTaskDelivery(path, title, panelState) {
+  function openTaskDelivery(path, title, panelState, meta) {
     clearDeliveryLink();
     if (!(0, shared.narrow)()) {
-      void shared.taskDelivery.open(path, title, panelState);
+      void shared.taskDelivery.open(path, title, panelState, undefined, meta);
       return;
     }
-    const layer = { path, title, panelState, start: navCur + 1 };
+    const layer = { path, title, panelState, meta, start: navCur + 1 };
     layerStep({ delivery: layer });
     syncDeliveryLayer(layer);
   }
@@ -174,11 +174,18 @@ duomuApp.register(function* (shared) {
     deliveryLayer = layer;
     if (!layer) return;
     const { path, title, panelState, start } = layer;
-    void shared.taskDelivery.open(path, title, panelState, () => {
+    void shared.taskDelivery.open(path, title, panelState, (err, opts) => {
       if (navCur !== start || history.state?.delivery?.start !== start) return;
-      if (!history.state?.leaderChat) { history.back(); return; }
+      if (!history.state?.leaderChat) {
+        if (!err && opts?.forDraft && panelState?.layer && !shared.taskDock?.pinned) {
+          history.go(panelState.layer - start - 1);
+          return;
+        }
+        history.back();
+        return;
+      }
       history.replaceState({ ...history.state, delivery: undefined }, ""); syncDeliveryLayer(null);
-    });
+    }, layer.meta);
   }
   function clearDeliveryLink(keepHash = false) {
     const visit = deliveryVisit;
@@ -222,7 +229,9 @@ duomuApp.register(function* (shared) {
   function routeView() {
     if ((0, shared.$)("#app").hidden) return;
     const prevView = shared.view, prevId = shared.view === "ext" ? shared.extCur : shared.current, prevIdx = navCur;
-    const wasExistingIdx = typeof history.state?.duomuIdx === "number";
+    const targetIdx = history.state?.duomuIdx;
+    const wasExistingIdx = typeof targetIdx === "number";
+    if (wasExistingIdx && typeof shared.restoreEdgeSwipe === "function" && shared.restoreEdgeSwipe(targetIdx)) return;
     syncHistoryIndex();
     (0, shared.syncFileSwipeState)();
     let h = location.hash;
@@ -361,11 +370,14 @@ duomuApp.register(function* (shared) {
       shared.captureViewScroll?.(prevView, prevId, prevIdx);
     }
     if (next !== "file" && prevView === "file") shared.quoteSelection.clear();
-    if (!shared.keepFeedbackFile && (0, shared.$)("#app").classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) (0, shared.closeFilePane)();
+    if (!shared.keepFeedbackFile && (0, shared.$)("#app").classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) {
+      (0, shared.closeFilePane)({ routeChange: true });
+    }
     if (shared.view === "file" && next !== "file") {
       if (typeof shared.abortWideFileLoad === "function") (0, shared.abortWideFileLoad)();
       (0, shared.$)("#rv-body > .fv-html-sandbox")?.remove();
     }
+    if (next !== prevView || id !== prevId) typeof shared.delegated !== "undefined" && shared.delegated.leave();
     if (shared.view === "ext" && (next !== "ext" || id !== shared.extCur)) { (0, shared.closeExt)(); shared.extCur = null; }
     if (shared.view === "pane" && (next !== "pane" || id !== shared.current)) (0, shared.closeStream)();
     if (shared.activeInboxLink && id !== shared.current) (0, shared.endInboxLink)();
@@ -374,6 +386,7 @@ duomuApp.register(function* (shared) {
       // The hidden auto view keeps its DOM connected; stop the KB settings
       // poll explicitly so a detached-looking card cannot keep requesting.
       shared.stopKBSettingsPoll?.();
+      if (typeof shared.closeTimerHistory === "function") shared.closeTimerHistory({ silent: true });
     }
     if (shared.view === "devices" && next !== "devices") {
       clearInterval(shared.devTimer);

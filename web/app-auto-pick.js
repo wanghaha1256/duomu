@@ -19,7 +19,7 @@ duomuApp.register(function* (shared) {
 
   // Hub-validated tiers; 0 disables the feature. Keep in sync with the backend enum.
   const AUTO_PICK_PRESETS = [0, 180, 300, 600, 900, 1800, 3600, 7200, 10800, 18000, 43200, 86400];
-  const DEFAULT_AUTO_PICK_SECONDS = 1800;
+  const DEFAULT_AUTO_PICK_SECONDS = 900;
   const CHOICE_CLIP = 60;
   const TICK_MS = 1000;
 
@@ -109,6 +109,10 @@ duomuApp.register(function* (shared) {
     }
     if (effective.state === "cancelled") return { state: "cancelled", id, choice: String(effective.choice || "") };
     if (effective.state !== "scheduled") return null;
+    if (shared.sup?.livePending && ((pendingItem && !pendingItem.auto_pick) ||
+        shared.sup.pinned?.some((p) => p?.id === id && p.deferred))) {
+      return { state: "cancelled", id, choice: String(effective.choice || "") };
+    }
     const deadline = parseAutoPickDeadline(pendingItem?.auto_pick?.deadline)
       ?? parseAutoPickDeadline(effective.deadline);
     const remainingMs = deadline == null ? null : deadline - now;

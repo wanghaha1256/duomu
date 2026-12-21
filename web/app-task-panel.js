@@ -46,7 +46,50 @@ duomuApp.register(function* (shared) {
   const taskDelivery = duomuTaskDelivery.create(taskPanel, { api:shared.api, busy:shared.busy, esc:shared.esc, openPR: (path, pr) => (0, shared.openDeliveryPR)(path, pr),
     openDiff: (path, change) => (0, shared.openDeliveryDiff)(path, change),
     openArtifact: (path, machine) => (0, shared.openFile)(path, false, { machine, inPane: true }),
-    fileHref: (path, machine) => (0, shared.wideFileHash)(path, machine, null, true), reopenPanel: (snapshot = {}) => syncTaskPanel(snapshot) });
+    fileHref: (path, machine) => (0, shared.wideFileHash)(path, machine, null, true), reopenPanel: (snapshot = {}) => syncTaskPanel(snapshot),
+    async draftGap(text, { closeForDraft } = {}) {
+      const auth = shared.signOutVersion;
+      const t = (key, zh) => globalThis.DuomuI18n?.t(key, undefined, zh) ?? zh;
+      try {
+        await shared.loadTargetDefault?.();
+        if (auth !== shared.signOutVersion) return;
+        const target = shared.mainChatTarget?.();
+        if (!target?.form?._appendShare) {
+          shared.toast?.(t("deliv.draftUnavailable", "主会话还没准备好，请稍后再试"), "attn");
+          return;
+        }
+        const existingDraft = target.form._optDraft?.() || target.form._draftFor?.(target.scope, target.node);
+        const hadDraft = Boolean(existingDraft?.text?.length);
+        const popsTaskPanel = Boolean(history.state?.delivery?.start === shared.navCur && !history.state?.leaderChat && !shared.taskDock.pinned);
+        if (closeForDraft?.() === false) return;
+        if (!shared.taskDock.pinned && !taskPanel.hidden && !popsTaskPanel) dismissTaskPanel();
+        if (shared.view !== "collie") {
+          shared.replaceHash?.("#/collie");
+          shared.route?.();
+        }
+        const inChat = () => auth === shared.signOutVersion && shared.view === "collie";
+        if (!inChat()) return;
+        const { saved, undo } = await target.form._appendShare(text, [], target.node, inChat);
+        await saved;
+        if (!inChat()) return;
+        if (!shared.narrow()) shared.$("#super-input")?.focus({ preventScroll: true });
+        const msg = hadDraft ? t("deliv.draftAppended", "已追加到现有草稿末尾，尚未发送")
+          : t("deliv.draftInserted", "已放入主会话草稿，尚未发送");
+        shared.toast?.(msg, "", { action: {
+          label: t("deliv.draftUndo", "撤销"),
+          onClick: async () => {
+            if (auth !== shared.signOutVersion) return;
+            const undone = await undo();
+            if (auth === shared.signOutVersion) {
+              shared.toast?.(undone ? t("share.undone", "已撤销") : t("deliv.draftUndoEdited", "草稿已变化，未撤销"));
+            }
+          },
+        } });
+      } catch (err) {
+        if (auth === shared.signOutVersion) shared.toast?.(err?.message || t("deliv.draftUnavailable", "主会话还没准备好，请稍后再试"), "attn");
+      }
+    },
+  });
   // Use live decisions and workers before the file's newest entry.
   const TASK_STATE = {
     wait: ["task.st.wait", "等你", "blocked"],
@@ -169,7 +212,8 @@ duomuApp.register(function* (shared) {
     const memory = window.duomuTasks.memoryAction(path, shared.esc,
       globalThis.DuomuI18n?.t("task.openInMem", { name: path }) ?? `在记忆里打开 ${path}`);
     if (!f) return `<div class="tp-followup">${(0, shared.esc)(globalThis.DuomuI18n?.t("task.followupNone") ?? "待补跟进")}</div><div class="tp-actions">${delivery}${memory}</div>`;
-    const owner = f.owner || "Duomu";
+    const ownerRaw = String(f.owner || "").trim();
+    const owner = globalThis.duomuActor ? globalThis.duomuActor.display(ownerRaw, "Duomu") : (!ownerRaw || /^(?:collie|router|duomu)$/i.test(ownerRaw) ? "Duomu" : ownerRaw);
     const decision = activeDecision === undefined ? (f.decision || "") : activeDecision;
     const state = {
       review: globalThis.DuomuI18n?.t("task.followupReview", { owner }) ?? `${owner} 核查中`,
@@ -210,14 +254,41 @@ duomuApp.register(function* (shared) {
       const r = d.receipt;
       if (!r?.state) return "";
       const at = stateAt(r) ? `<time class="tp-delivery-time">${(0, shared.esc)(shared.hhmm(stateAt(r)))}</time>` : "";
-      return `<div class="tp-delivery" data-delivery-trigger="${(0, shared.esc)(d.trigger_id || "")}"><span class="tp-delivery-where">${(0, shared.esc)(kindLabel(d.kind))} · ${(0, shared.esc)(d.target || "Duomu")}</span>${window.duomuDeliveryReceipts.status(r.state, at)}</div>`;
+      const targetRaw = String(d.target || "").trim();
+      const targetShown = globalThis.duomuActor ? globalThis.duomuActor.display(targetRaw, "Duomu") : (!targetRaw || /^(?:collie|router|duomu)$/i.test(targetRaw) ? "Duomu" : targetRaw);
+      return `<div class="tp-delivery" data-delivery-trigger="${(0, shared.esc)(d.trigger_id || "")}"><span class="tp-delivery-where">${(0, shared.esc)(kindLabel(d.kind))} · ${(0, shared.esc)(targetShown)}</span>${window.duomuDeliveryReceipts.status(r.state, at)}</div>`;
     }).join("");
     return items ? `<div class="tp-deliveries">${items}</div>` : "";
   }
-  // A worker on a task by the name the file uses, its session title after.
+  function taskWorkerCIHTML(ci) {
+    if (!ci) return "";
+    const esc = shared.esc;
+    if (ci.state === "ok") return `<span class="tp-ci ok">${(0, shared.ico)("circle-check")}<span>${esc(ci.label)}</span></span>`;
+    if (ci.state === "running") return `<span class="tp-ci running"><span class="ci-pulse" aria-hidden="true"></span><span>${esc(ci.label)}</span></span>`;
+    if (ci.state === "fail") return `<span class="tp-ci fail">${(0, shared.ico)("circle-x")}<span>${esc(ci.label)}</span></span>`;
+    return `<span class="tp-ci unknown"><span>${esc(ci.label)}</span></span>`;
+  }
+  // A worker on a task by the name the file uses, with read-only machine/PR/CI/diff metadata.
   function taskChipHTML(w) {
     const label = (0, shared.workerLabel)(w);
-    return (0, shared.workerLinkHTML)(w, { cls: "chip tp-chip", name: w.name, more: label !== w.name ? label : "" });
+    const eng = shared.workerEngMeta?.(w);
+    if (!eng) {
+      return (0, shared.workerLinkHTML)(w, { cls: "chip tp-chip", name: w.name, more: label !== w.name ? label : "" });
+    }
+    const esc = shared.esc;
+    const chip = (0, shared.workerLinkHTML)(w, { cls: "chip tp-chip", name: w.name, more: "" });
+    const parts = [];
+    if (eng.machine) {
+      parts.push(`<span class="tp-wmach">${(0, shared.ico)(eng.machIcon || "server")}<span>${esc(eng.machine)}</span></span>`);
+    }
+    if (eng.pr) {
+      const draftTag = eng.pr.state === "draft" ? " " + (globalThis.DuomuI18n?.t("pr.draft") ?? "草稿") : "";
+      const tip = [eng.pr.title, eng.ci?.label, eng.hasDiff ? `+${eng.add} -${eng.del}` : ""].filter(Boolean).join(" · ");
+      parts.push(`<a class="tp-pr-link git-pr-${esc(eng.pr.state)}" href="${esc(eng.pr.url)}" target="_blank" rel="noopener" title="${esc(tip || `#${eng.pr.number}`)}">${(0, shared.ico)(eng.pr.icon)}#${esc(eng.pr.number)}${esc(draftTag)}</a>`);
+    }
+    if (eng.ci) parts.push(taskWorkerCIHTML(eng.ci));
+    if (eng.hasDiff) parts.push(`<span class="tp-diff"><span class="add">+${eng.add}</span><span class="del">-${eng.del}</span></span>`);
+    return `<div class="tp-worker-row">${chip}<span class="tp-wmeta">${parts.join('<span class="tp-wmeta-sep" aria-hidden="true">·</span>')}</span></div>`;
   }
   // 自动化 › 记忆, scrolled to a task file and unfolded (or at the top).
   let memReveal = "";
@@ -275,35 +346,40 @@ duomuApp.register(function* (shared) {
   }
   function renderTaskPanel() {
     if (taskPanel.hidden) return;
+    const focused = document.activeElement;
+    const bmInputFocused = focused?.id === "bm-panel-q";
+    if (bmInputFocused && shared.bmInputComposing) return;
     const html = taskPanelHTML();
     if (taskPanel._html !== html) {
-      const focused = document.activeElement;
-      const tab = focused?.dataset.taskTab, group = focused?.dataset.taskGroup, control = focused?.dataset.taskControl;
-      const topicFilter = focused?.dataset?.ptxFilter;
-      const bmInputFocused = focused?.id === "bm-panel-q";
-      const bmSelStart = bmInputFocused ? focused.selectionStart : null;
-      const bmSelEnd = bmInputFocused ? focused.selectionEnd : null;
-      const segScroll = taskPanel.querySelector?.(".tp-tabs .seg")?.scrollLeft || 0;
-      taskPanel.innerHTML = taskPanel._html = html;
-      if (typeof window !== "undefined") window.duomuTime?.syncTimers?.(taskPanel);
-      shared.taskDock.syncControls();
-      if (segScroll) taskPanel.querySelector?.(".tp-tabs .seg")?.scrollTo({ left: segScroll });
-      if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: false });
-      if (bmInputFocused) {
-        const nextIn = taskPanel.querySelector("#bm-panel-q");
-        if (nextIn) {
-          nextIn.focus({ preventScroll: true });
-          if (bmSelStart != null) nextIn.setSelectionRange(bmSelStart, bmSelEnd ?? bmSelStart);
-        }
+      if (bmInputFocused && taskTab === "bookmarks" && typeof shared.patchBookmarkPanel === "function" && shared.patchBookmarkPanel(taskPanel)) {
+        taskPanel._html = html;
       } else {
-        const selector = tab ? `#tp-tab-${tab}` : group ? `[data-task-group="${CSS.escape(group)}"]`
-          : control ? `[data-task-control="${control}"]`
-          : topicFilter !== undefined ? `[data-ptx-filter="${CSS.escape(topicFilter)}"]` : "";
-        const refocus = selector ? taskPanel.querySelector(selector) : null;
-        if (refocus) refocus.focus({ preventScroll: true });
-        // The 全部对话 row disappears once its filter clears; keep keyboard place on the list or tab.
-        else if (topicFilter !== undefined)
-          (taskPanel.querySelector(".pt-row") || taskPanel.querySelector("[data-task-tab]"))?.focus({ preventScroll: true });
+        const tab = focused?.dataset.taskTab, group = focused?.dataset.taskGroup, control = focused?.dataset.taskControl;
+        const topicFilter = focused?.dataset?.ptxFilter;
+        const bmSelStart = bmInputFocused ? focused.selectionStart : null;
+        const bmSelEnd = bmInputFocused ? focused.selectionEnd : null;
+        const segScroll = taskPanel.querySelector?.(".tp-tabs .seg")?.scrollLeft || 0;
+        taskPanel.innerHTML = taskPanel._html = html;
+        if (typeof window !== "undefined") window.duomuTime?.syncTimers?.(taskPanel);
+        shared.taskDock.syncControls();
+        if (segScroll) taskPanel.querySelector?.(".tp-tabs .seg")?.scrollTo({ left: segScroll });
+        if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: false });
+        if (bmInputFocused) {
+          const nextIn = taskPanel.querySelector("#bm-panel-q");
+          if (nextIn) {
+            nextIn.focus({ preventScroll: true });
+            if (bmSelStart != null) nextIn.setSelectionRange(bmSelStart, bmSelEnd ?? bmSelStart);
+          }
+        } else {
+          const selector = tab ? `#tp-tab-${tab}` : group ? `[data-task-group="${CSS.escape(group)}"]`
+            : control ? `[data-task-control="${control}"]`
+            : topicFilter !== undefined ? `[data-ptx-filter="${CSS.escape(topicFilter)}"]` : "";
+          const refocus = selector ? taskPanel.querySelector(selector) : null;
+          if (refocus) refocus.focus({ preventScroll: true });
+          // The 全部对话 row disappears once its filter clears; keep keyboard place on the list or tab.
+          else if (topicFilter !== undefined)
+            (taskPanel.querySelector(".pt-row") || taskPanel.querySelector("[data-task-tab]"))?.focus({ preventScroll: true });
+        }
       }
     } else if (typeof window !== "undefined") {
       window.duomuTime?.syncTimers?.();
@@ -595,7 +671,10 @@ duomuApp.register(function* (shared) {
     const item = !e.target.closest("a") && e.target.closest("[data-task]");
     if (!item) return;
     if (e.target.closest("[data-task-delivery]")) {
-      (0, shared.openTaskDelivery)(item.dataset.task, item.querySelector(".tp-name").textContent, taskPanelSnapshot());
+      const path = item.dataset.task;
+      const followup = taskFollowup[path];
+      const reportText = String(followup?.evidence || followup?.detail || "").trim();
+      (0, shared.openTaskDelivery)(path, item.querySelector(".tp-name").textContent, taskPanelSnapshot(), reportText ? { reportText } : undefined);
     } else if (e.target.closest("[data-task-remind]")) editTaskReminder(item.dataset.task);
   });
   function closeTaskOnOutsideClick(e) {

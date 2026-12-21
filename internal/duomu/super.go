@@ -41,6 +41,7 @@ type Super struct {
 	searchBackfillDone    chan struct{}
 	searchStop            chan struct{}
 	searchStopOnce        sync.Once
+	stateSaveVersions     stateSaveVersions
 	searchHashes          map[string]string
 	searchHashesInit      bool
 	memMetaMu             sync.Mutex
@@ -75,21 +76,28 @@ type Super struct {
 	semanticSem               chan struct{}
 	semanticWg                sync.WaitGroup
 	selfMentionTakeovers      map[string]*selfMentionTakeover
+	mediaFetchMu              sync.Mutex
+	mediaFetching             map[string]chan struct{}
+	mediaFetchRetry           map[string]mediaFetchBackoff
 
 	searchBackfillFirstDone chan struct{}                // first attempt finished; retries may still be running
 	searchBackfillRetryBase time.Duration                // test override; zero uses the production default
 	searchBackfillRetryHook func(attempt int, err error) // test hook for repairing an injected failure
 
-	routerLaunching  bool
-	routerFilesWG    sync.WaitGroup
-	promiseMu        sync.Mutex
-	promiseCheckFn   func(*promiseTurn) // optional synchronous test hook
-	routerRestarting bool
-	rereadTrig       *Trigger // the pending "re-read ROUTER.md", if any
-	routerLaunchAt   time.Time
-	routerFresh      bool
-	routerTurn       *routerTurn
-	routerSending    bool
+	routerLaunching      bool
+	routerFilesWG        sync.WaitGroup
+	promiseMu            sync.Mutex
+	promiseCheckFn       func(*promiseTurn) // optional synchronous test hook
+	routerRestarting     bool
+	rereadTrig           *Trigger // the pending "re-read ROUTER.md", if any
+	routerLaunchAt       time.Time
+	routerFresh          bool
+	routerTurn           *routerTurn
+	routerFallback       routerFallbackRuntime
+	routerProbeCache     *routerPrimaryProbeCache
+	routerProbeRunning   bool
+	routerCascadeRunning bool
+	routerSending        bool
 	// delivering counts prompt dispatches currently in flight per target,
 	// including sends spawned outside tick's sending.Wait (detached worker
 	// auto-compact handoffs). recoverDeliveries leaves their ReadBack-less
@@ -112,11 +120,12 @@ type Super struct {
 	routerFailTold         bool      // the human heard about this run of failures
 	dreamFailAt            time.Time // the last dream that failed; the next waits a while
 	routerUsage            ctxUsage
-	routerCacheGen         uint64           // bumped on router close, restart, launch, or target change
-	routerInvalidatedAt    time.Time        // latest router identity invalidation timestamp
-	routerLiveKnownAt      time.Time        // when the target machine last confirmed router presence/absence
-	routerLiveKnown        bool             // whether routerLiveKnownAt applies to current gen/closeSeq
-	routerLiveClose        uint64           // Herdr.closeSeq at the time router presence was confirmed
+	routerCacheGen         uint64    // bumped on router close, restart, launch, or target change
+	routerInvalidatedAt    time.Time // latest router identity invalidation timestamp
+	routerLiveKnownAt      time.Time // when the target machine last confirmed router presence/absence
+	routerLiveKnown        bool      // whether routerLiveKnownAt applies to current gen/closeSeq
+	routerLiveSampleAt     time.Time // source timestamp for ordering observations
+	routerViewProbe        routerViewProbe
 	lastRouterLive         *routerLiveCache // most recently confirmed live Router for current identity
 	closingRetiredRouters  map[string]*retiredRouter
 	// The model and effort the running router was launched with (unknown after a hub restart).
@@ -165,6 +174,7 @@ type Super struct {
 	workerSpawnCancels      map[string]workerSpawnHandle
 	workerCompacts          map[string]*workerCompactState
 	tickListStartedAt       time.Time
+	tickAgentPolls          tickAgentPolls
 	workerUsageFn           func(ctx context.Context, kind, pane, session, cwd string) ctxUsage
 	startingRecoveryPending bool
 	startingRecovery        startingRecoveryState
@@ -184,6 +194,7 @@ type Super struct {
 	topicColorsPending      map[string]int // topic -> color awaiting retry after transient SQLite error
 	taskIndexAt             time.Time      // last refresh of the generated task index
 	remindLookAt            time.Time      // when to look again for the daily reminder
+	notifications           notificationQueue
 	notifyBuf               []notice
 	notifyAt                time.Time
 	seenAt                  time.Time           // when a page of Collie was last open in front of you
@@ -223,11 +234,7 @@ const (
 const mainThread = "chat:main"
 
 func newSuper(s *Server, dir string) (*Super, error) {
-	bin, _ := os.Executable()
-	if r, err := filepath.EvalSymlinks(bin); err == nil {
-		bin = r
-	}
-	bin = stableBin(bin, dir)
+	bin := agentCLIPath(dir)
 	sp := &Super{
 		s: s, dir: dir, bin: bin,
 		subs:              map[chan struct{}]bool{},
@@ -261,6 +268,12 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	if sp.st, err = loadState(db); err != nil {
 		return nil, err
 	}
+	if err := sp.initStateSaveVersions(); err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			log.Printf("close state database: %v", closeErr)
+		}
+		return nil, fmt.Errorf("initialize state save versions: %w", err)
+	}
 	sp.loadLastDBMaint()
 	if sp.mainRead, err = loadMainChatRead(db); err != nil {
 		return nil, fmt.Errorf("load main chat read cursor: %w", err)
@@ -270,6 +283,9 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	}
 	if err := sp.loadRouterTurn(); err != nil {
 		return nil, fmt.Errorf("load Router turn: %w", err)
+	}
+	if err := sp.loadRouterFallback(); err != nil {
+		return nil, fmt.Errorf("load Router failover: %w", err)
 	}
 	if err := sp.loadTopicChatAt(); err != nil {
 		return nil, fmt.Errorf("load topic chat times: %w", err)
@@ -448,7 +464,7 @@ func (sp *Super) reply(thread, text, reID string, options []string, check bool, 
 	return sp.replyWithAutoPick(thread, text, reID, options, check, reminder, files, origin, cwd, topic, nil)
 }
 
-func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, check bool, reminder *inboxReminder, files []replyFile, origin, cwd, topic string, declaration *autoPickDeclaration) (*Entry, string, error) {
+func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, check bool, reminder *inboxReminder, files []replyFile, origin, cwd, topic string, declaration *autoPickDeclaration, sources ...string) (*Entry, string, error) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
@@ -476,6 +492,13 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 	}
 	e := &Entry{ID: sp.st.nextID("e"), Role: "collie", Thread: thread, Text: text, At: time.Now(), Re: re, Options: opts, Check: check, InboxReminder: reminder, Files: files, Machine: origin, Cwd: cwd}
 	e.Topic = sp.replyTopicLocked(topic, reID)
+	pane := ""
+	if (sp.st.Settings.RouterFailover.Enabled || sp.routerFallback.Intent != nil) &&
+		len(sources) != 0 && sources[0] != "" && sp.s != nil && sp.s.herdr != nil &&
+		sp.listedRouterPaneLocked() == sources[0] {
+		pane = sources[0]
+		sp.markColdSwitchReplyOriginLocked(e, reID, pane)
+	}
 	if e.Topic != "" && (e.Re == nil || e.Re.Entry == "") {
 		if q := sp.topicChatQuoteLocked(reID); q != nil {
 			re, e.Re = q, q
@@ -489,23 +512,52 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 	autoWarn := ""
 	var changes *autoPickChanges
 	if declaration != nil {
-		reason := autoPickBlockedReason(e.Text, e.Options, declaration.Rollback)
+		blocked := autoPickBlockCheck(declaration.Action, e.Text, declaration.Choice, declaration.Rollback)
 		duration, validDuration := autoPickDuration(sp.st.Settings.AutoPickSeconds)
+		evidenceCount := len(e.Files)
 		switch {
-		case reason != "":
-			autoWarn = autoPickWarning(reason)
+		case blocked.Reason != "":
+			autoWarn = autoPickWarning(blocked.Reason)
+			changes = &autoPickChanges{
+				Activity: autoPickActivity("auto-pick-rejected-soft", "倒计时代选被红线门禁降级为人工卡", e, e.At, map[string]string{
+					"action":         declaration.Action,
+					"reason":         blocked.Reason,
+					"scope":          blocked.Scope,
+					"evidence_files": fmt.Sprint(evidenceCount),
+				}),
+			}
 		case !validDuration || duration <= 0:
 			autoWarn = autoPickWarning("disabled by settings")
+			changes = &autoPickChanges{
+				Activity: autoPickActivity("auto-pick-rejected-soft", "倒计时代选已关闭，保留人工卡", e, e.At, map[string]string{
+					"action":         declaration.Action,
+					"reason":         "disabled by settings",
+					"scope":          "settings",
+					"evidence_files": fmt.Sprint(evidenceCount),
+				}),
+			}
 		default:
 			timer := &Timer{
 				ID: sp.st.nextID("ap"), Spec: autoPickSource, Thread: mainThread, Target: routerName,
 				Topic: e.Topic, Text: "automatic recommended option settlement", DecisionID: e.ID,
 				NextRun: e.At.Add(duration), Enabled: true, CreatedAt: e.At,
 			}
-			e.AutoPick = &AutoPick{Choice: declaration.Choice, Rollback: declaration.Rollback, TimerID: timer.ID, State: autoPickScheduled}
+			e.AutoPick = &AutoPick{
+				Action:   declaration.Action,
+				Choice:   declaration.Choice,
+				Rollback: declaration.Rollback,
+				TimerID:  timer.ID,
+				State:    autoPickScheduled,
+			}
 			changes = &autoPickChanges{
-				Timers:   []*Timer{timer},
-				Activity: autoPickActivity("auto-pick-scheduled", "已为推荐项开启倒计时代选", e, e.At, map[string]string{"choice": declaration.Choice, "timer_id": timer.ID}),
+				Timers: []*Timer{timer},
+				Activity: autoPickActivity("auto-pick-scheduled", "已为推荐项开启倒计时代选", e, e.At, map[string]string{
+					"action":         declaration.Action,
+					"choice":         declaration.Choice,
+					"timer_id":       timer.ID,
+					"seconds":        fmt.Sprint(sp.st.Settings.AutoPickSeconds),
+					"evidence_files": fmt.Sprint(evidenceCount),
+				}),
 			}
 		}
 	}
@@ -514,10 +566,15 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 			sp.mu.Unlock()
 			return nil, "", err
 		}
+	} else if e.TailSourceTrigger != "" {
+		if err := sp.commitTriggerLocked(nil, nil, e, nil); err != nil {
+			sp.mu.Unlock()
+			return nil, "", err
+		}
 	} else {
 		sp.appendEntryLocked(e)
 	}
-	sp.confirmReferencedReceiptLocked(reID, routerName, "", e.At)
+	sp.confirmReferencedReceiptLocked(reID, routerName, pane, e.At)
 	sp.mu.Unlock()
 	var warn string
 	if strings.TrimSpace(reID) != "" && re == nil {
@@ -675,6 +732,8 @@ func (sp *Super) now() time.Time {
 }
 
 func (sp *Super) Run(ctx context.Context) {
+	stopNotifications := context.AfterFunc(ctx, sp.notifications.stop)
+	defer stopNotifications()
 	if sp.s != nil && sp.s.ext != nil {
 		go sp.s.ext.runDocAI(ctx)
 	}
@@ -718,6 +777,8 @@ func (sp *Super) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			sp.notifications.stop()
+			sp.stopRouterViewProbe()
 			sp.stopRouterDebounceTimer()
 			sp.stopSearchBackfill()
 			if sp.kb != nil {
@@ -735,6 +796,9 @@ func (sp *Super) Run(ctx context.Context) {
 				if !sp.waitDBMaintenanceWithTimeout(rem) {
 					log.Printf("db maintenance still running after %s shutdown wait; exiting without waiting", rem.Round(time.Millisecond))
 				}
+			}
+			if !waitWithTimeout(time.Until(deadline), sp.notifications.wg.Wait) {
+				log.Printf("notification shutdown exceeded budget")
 			}
 			if sp.db != nil && time.Until(deadline) > dbShutdownCheckpointFloor {
 				_, _ = walCheckpoint(sp.db, "TRUNCATE")
@@ -769,6 +833,17 @@ func firstLine(s string) string {
 	return s
 }
 
+func agentCLIPath(dir string) string {
+	bin := currentMigrationStatus().binary
+	if bin == "" {
+		bin, _ = os.Executable()
+	}
+	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
+		bin = resolved
+	}
+	return stableBin(bin, dir)
+}
+
 func stableBin(exe, dir string) string {
 	if !strings.Contains(exe, "go-build") {
 		return exe
@@ -789,23 +864,21 @@ func stableBin(exe, dir string) string {
 		os.Remove(tmp)
 		return exe
 	}
-	_ = atomicSymlink("duomu", filepath.Join(dir, "bin", "collie"))
 	return dst
 }
 
-// collieAllow is the Claude Code permission rule set for calling the duomu
-// (and legacy collie) CLI, by its absolute path and by name.
+// collieAllow is the Claude Code permission rule set for calling the Duomu
+// CLI by its supplied path and by name.
 func collieAllow(bin string, extra ...string) []string {
 	rules := []string{
 		"Bash(duomu:*)", "Bash(duomu *)",
-		"Bash(collie:*)", "Bash(collie *)",
-		"Read(~/.duomu/uploads/**)", "Read(~/.collie/uploads/**)",
+		"Read(~/.duomu/uploads/**)",
 	}
 	// Claude matches the resolved path too; home is often a symlink.
 	if up, err := filepath.EvalSymlinks(filepath.Join(collieDir(), "uploads")); err == nil {
 		rules = append(rules, "Read(/"+up+"/**)")
 	}
-	if bin != "" && bin != "duomu" && bin != "collie" {
+	if bin != "" && bin != "duomu" {
 		rules = append(rules, "Bash("+bin+":*)", "Bash("+bin+" *)")
 	}
 	return append(rules, extra...)

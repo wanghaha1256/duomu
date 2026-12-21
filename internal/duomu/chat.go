@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+// TranscriptLoc identifies a message or tool slot inside an agent JSONL log.
+type TranscriptLoc struct {
+	At   int64  `json:"at"`
+	Part int    `json:"part,omitempty"`
+	Slot string `json:"slot,omitempty"` // "" (body) | "tool_in" | "tool_out"
+}
+
 // Message is one entry of the conversation view that wraps an agent terminal.
 type Message struct {
 	Kind string `json:"kind"` // user | assistant | tool | ask | compaction | retry
@@ -29,23 +36,27 @@ type Message struct {
 	ToolDone bool `json:"tool_done,omitempty"`
 	// TurnMS: this message ends a turn that took this long, so the
 	// steps before it can fold away once the turn is done.
-	TurnMS      int64        `json:"turn_ms,omitempty"`
-	TurnDone    bool         `json:"turn_done,omitempty"`
-	ToolFiles   []*TurnFile  `json:"tool_files,omitempty"`
-	ToolFailure string       `json:"tool_failure,omitempty"`
-	ToolAt      int64        `json:"tool_at,omitempty"`
-	ToolEndAt   int64        `json:"tool_end_at,omitempty"`
-	ToolRunning bool         `json:"tool_running,omitempty"`
-	ToolStep    int          `json:"tool_step,omitempty"`
-	TurnFiles   *turnSummary `json:"turn_files,omitempty"`
-	LoggedAt    int64        `json:"at,omitempty"` // unix ms when the message was logged, if known
+	TurnMS      int64          `json:"turn_ms,omitempty"`
+	TurnDone    bool           `json:"turn_done,omitempty"`
+	ToolFiles   []*TurnFile    `json:"tool_files,omitempty"`
+	ToolFailure string         `json:"tool_failure,omitempty"`
+	ToolAt      int64          `json:"tool_at,omitempty"`
+	ToolEndAt   int64          `json:"tool_end_at,omitempty"`
+	ToolRunning bool           `json:"tool_running,omitempty"`
+	ToolStep    int            `json:"tool_step,omitempty"`
+	TurnFiles   *turnSummary   `json:"turn_files,omitempty"`
+	LoggedAt    int64          `json:"at,omitempty"`  // unix ms when the message was logged, if known
+	Location    *TranscriptLoc `json:"loc,omitempty"` // byte offset + part inside the JSONL log
 	toolEvent   bool
 	turnFiles   []*TurnFile
 	at          int64 // where in the log its line starts
+	part        int   // sub-message index on the same JSONL line
 	agyStep     int
 	agyHasStep  bool
 	wbHidden    bool // private Workbench turn or unknown leading fragment of a log
 	compact     bool // synthetic context summary, not a new user turn
+	keepFullOut bool
+	fullOutput  string
 }
 
 // line parses one complete log line.
@@ -562,12 +573,18 @@ func (t *transcript) codexLine(line []byte) bool {
 			if m.toolEvent {
 				if m.Output == "" && output != "" {
 					m.Output = clip(output, maxOutput)
+					if m.keepFullOut && m.fullOutput == "" {
+						m.fullOutput = strings.TrimRight(output, "\r\n")
+					}
 					return true
 				}
 				return false
 			}
 			if running {
 				m.Output = clip(output, maxOutput)
+				if m.keepFullOut {
+					m.fullOutput = strings.TrimRight(output, "\r\n")
+				}
 				m.ToolRunning = true
 			} else {
 				m.ToolRunning = false
@@ -806,6 +823,10 @@ func (s *Server) chatTarget(ctx context.Context, pane, kind string, a agentDetai
 
 // transcriptFor resolves (and caches) the transcript for the agent in a pane.
 func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
+	return s.transcriptForContext(context.Background(), key, pane, a, cache)
+}
+
+func (s *Server) transcriptForContext(parent context.Context, key, pane string, a agentDetail, cache map[string]*transcript) *transcript {
 	kind := deref(a.Agent)
 	cwd := deref(a.Cwd)
 	ordinary := cwd != "" && !s.isWorkbenchRouterDir(cwd)
@@ -814,7 +835,7 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 		sessKind, value = a.Session.Kind, a.Session.Value
 	}
 	if kind == "agy" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 		defer cancel()
 		path, _ := s.agyPaneSession(ctx, pane, cwd, sessKind, value)
 		ck := key + "|agy"
@@ -1422,6 +1443,8 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cache := map[string]*transcript{}
+	var delegated delegatedSignal
+	watchDelegated := r.URL.Query().Get("delegated") == "1"
 	var (
 		tr                       *transcript
 		lastLive                 []byte
@@ -1583,6 +1606,10 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		live := map[string]any{"status": status}
 		// Wait for evidence of a public Router turn before showing terminal details.
 		publicLive := !private && (tr == nil || !tr.wbTurn) && (!needBoundary || tr != nil && tr.wbBoundary)
+		if watchDelegated && publicLive && !routerPane && cwd != "" && supportedDelegated(externalKinds[kind]) && known {
+			scope := delegatedPaneScope(id, externalKinds[kind], target.Session, cwd, info.Agent.Session)
+			live["delegated_sig"] = delegated.update(s, scope)
+		}
 		if !publicLive {
 			lastAsk, lastAskSig, askMisses, queuedAgy = nil, "", 0, nil
 		} else if status == "blocked" {

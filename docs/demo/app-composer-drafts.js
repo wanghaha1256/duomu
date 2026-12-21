@@ -193,8 +193,10 @@ duomuApp.register(function* (shared) {
     let active;
     const draw = (draft) => {
       if (draft !== active || form._isOptLinked?.()) return;
-      if (input.value !== draft.text) input.value = draft.text;
+      const textChanged = input.value !== draft.text;
+      if (textChanged) input.value = draft.text;
       (0, shared.grow)(input);
+      if (textChanged) form._resetPromptColon?.();
       fileBox?.draw();
       onSelect?.(draft);
       quoteBox.draw(draft);
@@ -288,6 +290,7 @@ duomuApp.register(function* (shared) {
       if (active === next) { active.hub = (0, shared.hubOf)(node); return active; }
       if (active && !form._isOptLinked?.() && active.text !== input.value) save(active);
       active = next;
+      form._resetPromptColon?.();
       if (!active.loading) active.loading = reload(active);
       active.hub = (0, shared.hubOf)(node);
       draw(active);
@@ -353,6 +356,7 @@ duomuApp.register(function* (shared) {
     form._syncOptDraft = () => {
       const opt = form._optDraft?.();
       if (!opt) return;
+      form._resetPromptColon?.();
       fileBox?.draw();
       quoteBox.draw(opt);
       if (form.id === "super-composer") shared.syncComposerTopic?.();
@@ -373,22 +377,30 @@ duomuApp.register(function* (shared) {
       const text = !!draft?.text.trim() || !!draft?.pastes?.some((p) => p.text?.trim()) || !!stored?.text;
       return { text, any: text || !!draft?.reply || !!draft?.files.length || !!draft?.quotes.length || !!draft?.pastes?.length || !!stored };
     };
-    form._appendShare = async (text, files, node) => {
+    form._appendShare = async (text, files, node, stillVisible) => {
+      const auth = shared.signOutVersion;
       const draft = selectDraft();
       await draft.loading;
       await draft.writing;
       const session = await draftSession;
-      if (draft.revoked || draftsSignedOut || draft.machine !== node ||
-          (session != null && session !== await draftStorage.epoch())) throw new Error(globalThis.DuomuI18n?.t("pane.shareChanged") ?? "分享会话已变更");
+      const epoch = session != null ? await draftStorage.epoch() : null;
+      // Delivery gap follow-up needs the visible editor. System shares have an explicit destination.
+      if (auth !== shared.signOutVersion || draft.revoked || draftsSignedOut || draft.machine !== node || session !== epoch ||
+          (stillVisible && (draft !== active || form._isOptLinked?.() || !stillVisible()))) {
+        throw new Error(globalThis.DuomuI18n?.t("pane.shareChanged") ?? "分享会话已变更");
+      }
       const before = draft.text, submits = draft.submits;
       const suffix = text ? (before ? "\n\n" : "") + text : "";
       const setText = (value) => { draft.text = value; draw(draft); };
       if (suffix) setText(before + suffix);
       const { added, saved } = fileBox.add(files, draft);
+      // Reveal the appended lines without focusing the editor or opening the keyboard.
+      if (suffix && draft === active && !form._isOptLinked?.()) input.scrollTop = input.scrollHeight;
       const ids = new Set(added.map((f) => f.id));
       const undo = async () => {
-        if (draft.revoked || draft.submits !== submits) return false;
-        const value = draft === active ? input.value : draft.text;
+        if (auth !== shared.signOutVersion || draft.revoked || draft.submits !== submits) return false;
+        // Answering a pending question borrows the input from the ordinary draft.
+        const value = draft === active && !form._isOptLinked?.() ? input.value : draft.text;
         const at = suffix ? duomuShare.undoPosition(value, before.length, suffix) : -1;
         const removed = draft.files.filter((f) => ids.has(f.id));
         if (at < 0 && !removed.length) return false;
@@ -435,6 +447,7 @@ duomuApp.register(function* (shared) {
       || !!(form._optHasDraft?.());
     form._activeFiles = () => [...(active?.files || []), ...(form._optDraft?.()?.files || []), ...inflightFiles];
     if (slashOf) input._slashPrefetch = (0, shared.bindSlash)(input, slashOf);
+    if (typeof shared.bindPromptColon === "function") (0, shared.bindPromptColon)(form, input, selectDraft);
     input.addEventListener("input", () => {
       if (form._isOptLinked?.()) { (0, shared.grow)(input); return; }
       form._saveDraft();
@@ -460,6 +473,7 @@ duomuApp.register(function* (shared) {
       if (owner === active) {
         input.value = owner.text;
         (0, shared.grow)(input);
+        form._resetPromptColon?.();
         fileBox?.draw();
         quoteBox.draw(owner);
         pasteBox?.draw(owner);

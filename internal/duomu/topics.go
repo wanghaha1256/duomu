@@ -162,7 +162,7 @@ func topicStateRank(state string) int {
 }
 
 func isWaitingTopicTimer(t *Timer) bool {
-	return t != nil && t.Enabled && !t.NextRun.IsZero() && isMainThread(t.Thread) && isOneShotTimerSpec(t.Spec)
+	return t != nil && t.Enabled && !t.Paused && !t.NextRun.IsZero() && isMainThread(t.Thread) && isOneShotTimerSpec(t.Spec)
 }
 
 // topicViewsLocked summarises the topics of the main chat entries in memory.
@@ -188,6 +188,21 @@ func (sp *Super) topicViewsLocked(pending []PendingItem) []topicView {
 			out[i].LastChatAt = e.At
 			out[i].Latest = e.At
 		}
+	}
+	for _, id := range sp.st.Deferred {
+		e := sp.heldEntryLocked(id)
+		if e == nil || e.Topic == "" || !isMainThread(e.Thread) {
+			continue
+		}
+		_, existed := index[e.Topic]
+		i := ensure(e.Topic)
+		if !existed {
+			out[i].Count = 1
+		}
+		if e.At.After(out[i].LastChatAt) {
+			out[i].LastChatAt, out[i].Latest = e.At, e.At
+		}
+		out[i].State = topicDoing
 	}
 	for _, p := range pending {
 		e := sp.memEntryLocked(p.ID)
