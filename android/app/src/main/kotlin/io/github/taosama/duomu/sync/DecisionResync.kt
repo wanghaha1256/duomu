@@ -8,8 +8,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -17,6 +19,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 import java.io.IOException
+import java.time.Duration
+import java.time.Instant
 
 /**
  * While the event stream is held open, the decision snapshot is also re-read on a tiered cadence so
@@ -25,6 +29,8 @@ import java.io.IOException
 internal const val DECISION_RESYNC_FOREGROUND_PENDING_MILLIS = 3_000L
 internal const val DECISION_RESYNC_BACKGROUND_PENDING_MILLIS = 8_000L
 internal const val DECISION_RESYNC_IDLE_MILLIS = 25_000L
+internal const val OVERVIEW_RECOVERY_FEED_TIMEOUT_MILLIS = 15_000L
+internal val OVERVIEW_STALE_REFRESH_AGE: Duration = Duration.ofMinutes(3)
 
 internal const val SYNC_LOG_TAG = "DuomuSync"
 
@@ -66,18 +72,45 @@ internal fun CompanionRuntime.decisionResyncIntervals(
 internal suspend fun CompanionRuntime.resyncDecisions(
     session: PairedSession,
     cadence: DecisionResyncCadence = DecisionResyncCadence(),
-    onTick: suspend () -> Unit = { refreshDecisions(session, DecisionSource.RESYNC) },
+    onTick: (suspend () -> Unit)? = null,
 ) {
+    var lastOverviewRecoveryAt: Instant? = null
     decisionResyncIntervals(session, cadence).collectLatest { intervalMillis ->
         while (true) {
             delay(intervalMillis)
-            try {
-                onTick()
-            } catch (error: IOException) {
-                if (error is HubHttpException && error.status == 401) {
-                    scheduleAuthRecheck(session)
+            if (onTick != null) {
+                try {
+                    onTick()
+                } catch (error: IOException) {
+                    if (error is HubHttpException && error.status == 401) {
+                        scheduleAuthRecheck(session)
+                    }
+                    Log.w(SYNC_LOG_TAG, "Decision resync failed; retrying next interval", error)
                 }
-                Log.w(SYNC_LOG_TAG, "Decision resync failed; retrying next interval", error)
+            } else {
+                val now = Instant.now()
+                val allowOverviewRetry = lastOverviewRecoveryAt == null ||
+                    !now.isBefore(lastOverviewRecoveryAt!!.plusMillis(OVERVIEW_STEADY_INTERVAL_MILLIS))
+                val shouldRefreshOverview = allowOverviewRetry && needsOverviewRecovery(session, now)
+                var decisionsError: IOException? = null
+                try {
+                    refreshDecisions(session, DecisionSource.RESYNC)
+                } catch (error: IOException) {
+                    decisionsError = error
+                    if (error is HubHttpException && error.status == 401) {
+                        scheduleAuthRecheck(session)
+                    }
+                    Log.w(SYNC_LOG_TAG, "Decision resync failed; retrying next interval", error)
+                }
+                val unauthorized = decisionsError is HubHttpException && decisionsError.status == 401
+                if (shouldRefreshOverview && !unauthorized && paired.value === session) {
+                    lastOverviewRecoveryAt = now
+                    if (decisionsError == null) {
+                        requestSync()
+                    } else {
+                        recoverOverviewFeeds(session)
+                    }
+                }
             }
         }
     }
@@ -295,3 +328,40 @@ internal suspend fun CompanionRuntime.applyDecisions(
 
 private fun CompanionRuntime.pendingIds(session: PairedSession): List<String> =
     state.value.takeIf { it.scopeKey == session.scope }?.dashboard?.pending?.map { it.id }.orEmpty()
+
+internal fun CompanionRuntime.needsOverviewRecovery(
+    session: PairedSession,
+    now: Instant = Instant.now(),
+): Boolean {
+    val current = state.value
+    if (current.scopeKey != session.scope) return false
+    if (current.status == SyncStatus.OFFLINE) return true
+    val cutoff = now.minus(OVERVIEW_STALE_REFRESH_AGE)
+    val dash = current.dashboard
+    return listOf(dash.stateFetchedAt, dash.tasksFetchedAt, dash.completedFetchedAt)
+        .any { it == null || it.isBefore(cutoff) }
+}
+
+/**
+ * Best-effort recovery for independent overview feeds when `/api/super` is failing or unreachable.
+ * Each feed runs with its own timeout and is applied immediately on completion, so a slow or
+ * hanging optional feed (such as `INBOX`) never discards already-completed healthy feeds (`STATE`,
+ * `TASKS`, `COMPLETED`) while still preserving session identity, feed versioning, and 401 recheck.
+ */
+internal suspend fun CompanionRuntime.recoverOverviewFeeds(
+    session: PairedSession,
+    feedTimeoutMillis: Long = overviewRecoveryFeedTimeoutMillis,
+) = coroutineScope {
+    val version = nextVersion(session)
+    setOf(Feed.STATE, Feed.TASKS, Feed.COMPLETED, Feed.INBOX, Feed.TIMERS).map { feed ->
+        async {
+            val payload = withTimeoutOrNull(feedTimeoutMillis) {
+                fetch.readOptionalFeed(session.credentials, feed) { scheduleAuthRecheck(session) }
+            }
+            if (payload != null) {
+                apply(session, version, mapOf(feed to payload))
+            }
+        }
+    }.awaitAll()
+    Unit
+}

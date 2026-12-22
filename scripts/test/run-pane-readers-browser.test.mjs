@@ -54,7 +54,7 @@ for (const viewport of [
         await page.evaluate((restore) => restore(), restoreHistory);
         await restoreHistory.dispose();
         await page.evaluate(() => { location.hash = "#/prefs"; });
-        await page.locator("#v-prefs").waitFor({ state: "visible" });
+        await page.locator("#v-settings").waitFor({ state: "visible" });
         await page.goBack();
         await readInPanel.waitFor({ state: "visible" });
         assert.equal(await reader.isHidden(), true);
@@ -147,4 +147,100 @@ for (const viewport of [
         await browser.close();
       }
     });
+}
+
+for (const viewport of [
+  { width: 1440, height: 900, mobile: false },
+  { width: 390, height: 844, mobile: true },
+]) {
+  for (const kind of ["reply run", "bookmark"]) {
+    test(`${kind} closes with modern and legacy history at ${viewport.width}px`,
+      { skip: !playwrightPath, timeout: 25000 }, async (t) => {
+        const { chromium } = createRequire(import.meta.url)(playwrightPath);
+        const browser = await chromium.launch({ executablePath: process.env.COLLIE_TEST_CHROMIUM || undefined });
+        try {
+          const { page } = await openDemoPage(browser, viewport);
+          page.setDefaultTimeout(3500);
+          const errors = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
+          const reader = page.locator("#run-view");
+          const close = reader.locator("[data-run-close]:visible");
+          await page.evaluate(() => { location.hash = "#/prefs"; });
+          await page.locator("#v-settings").waitFor();
+          await page.evaluate(() => { location.hash = "#/collie"; });
+          if (kind === "bookmark") {
+            await page.locator("#task-btn").click();
+            await page.locator("#task-panel [data-task-tab=bookmarks]").click();
+            await page.locator("#task-panel [data-bm-open]").first().click();
+            await reader.locator(".bm-reader").waitFor();
+          } else {
+            const root = await page.evaluate(async () => {
+              const say = async (text, re) => {
+                const response = await fetch("/api/super/say", { method: "POST", body: JSON.stringify({ text, re }) });
+                return (await response.json()).entry;
+              };
+              const first = await say("Reader history fixture");
+              await say("First reply", first);
+              await say("Second reply", first);
+              return first;
+            });
+            await page.locator(`#super-thread [data-run="${root}"]`).click();
+          }
+
+          const cdp = await page.context().newCDPSession(page);
+          const addChildSteps = async () => {
+            const { currentIndex } = await cdp.send("Page.getNavigationHistory");
+            const route = await page.evaluate(async () => {
+              const frame = document.createElement("iframe");
+              frame.id = "reply-history-fixture";
+              frame.hidden = true;
+              frame.srcdoc = "<p>History fixture</p>";
+              await new Promise((resolve) => {
+                frame.addEventListener("load", resolve, { once: true });
+                document.querySelector("#run-view").append(frame);
+              });
+              for (const step of [1, 2]) frame.contentWindow.history.pushState({ step }, "");
+              return { parent: history.state.duomuIdx - 1, hash: location.hash };
+            });
+            const after = await cdp.send("Page.getNavigationHistory");
+            assert.equal(after.currentIndex, currentIndex + 2, "expected two child-frame history steps");
+            return route;
+          };
+
+          const { parent, hash } = await addChildSteps();
+          await close.click();
+          await reader.waitFor({ state: "hidden" });
+          await page.waitForFunction((index) => history.state?.duomuIdx === index, parent);
+          assert.deepEqual(await page.evaluate(() => ({
+            hash: location.hash, run: history.state?.run, reader: history.state?.reader,
+          })), { hash, run: undefined, reader: undefined });
+          await page.locator("#reply-history-fixture").evaluate((frame) => frame.remove());
+          await page.goForward();
+          await reader.waitFor();
+          await page.evaluate(() => {
+            Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+          });
+          await close.click();
+          await reader.waitFor({ state: "hidden" });
+          await page.waitForFunction((index) => history.state?.duomuIdx === index, parent);
+          await page.goBack();
+          await page.waitForURL("**/#/settings/general");
+          await page.goForward();
+          await page.goForward();
+          await reader.waitFor();
+
+          await addChildSteps();
+          await close.click();
+          await reader.waitFor({ state: "hidden" });
+          await page.waitForFunction(() => !history.state?.run && !history.state?.reader);
+          assert.equal(await page.evaluate(() => history.state?.duomuIdx), parent + 1);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+          assert.deepEqual(errors, []);
+          t.diagnostic(`modern traversal skipped two iframe steps, legacy Back and Forward restored the right route, stalled legacy Back cleared the reader, 0 errors and 0 overflow`);
+        } finally {
+          await browser.close();
+        }
+      });
+  }
 }

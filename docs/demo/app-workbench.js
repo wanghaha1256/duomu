@@ -141,4 +141,138 @@ duomuApp.register(function* (shared) {
     },
   });
 
+  // Workbench messages: IME-safe debounced search, keyed incremental patching,
+  // focus-preserving server search updates, and scroll/click progressive window expansion.
+  const wbMessagesOverview = (0, shared.$)("#wb-messages-overview");
+  const wbMessagesPage = (0, shared.$)("#wb-messages");
+  const origDrawInboxSearchRows = shared.drawInboxSearchRows;
+  const origRefreshInboxSearch = shared.refreshInboxSearch;
+  function drawWorkbenchSearchRows(r = shared.inboxList.present(shared.autoData.inbox)) {
+    const ul = (0, shared.$)("#inbox-rows");
+    if (!ul || !r || !shared.wbMessages?.renderPatchedRows) return;
+    const channel = (0, shared.selectedInboxChannel)();
+    const sub = (0, shared.selectedInboxFilter)(channel);
+    const shown = shared.wbMessages.renderPatchedRows(ul, r, shared.inboxCur, channel, sub, shared.inboxQuery, shared.inboxSearchMatches);
+    const root = wbMessagesOverview || (0, shared.inboxControls)?.();
+    const cnt = root?.querySelector(".inbox-search-cnt");
+    if (cnt) cnt.textContent = String(shown.length);
+    const meta = root?.querySelector(".inbox-search-meta");
+    if (meta) meta.hidden = !shared.inboxQuery.trim();
+    const readAllBtn = root?.querySelector("[data-inbox-read-all]");
+    if (readAllBtn) readAllBtn.disabled = !shown.some((c) => c.unread > 0);
+  }
+  async function refreshWorkbenchInboxSearch() {
+    const query = shared.inboxQuery.trim();
+    if (!query) return;
+    const request = shared.inboxSearchRequest = new AbortController();
+    try {
+      const r = await (0, shared.api)("/api/inbox/search?q=" + encodeURIComponent(query), { hub: false, signal: request.signal });
+      if (request.signal.aborted || (0, shared.showGitHubInbox)?.()) return;
+      const list = Array.isArray(r?.matches) ? r.matches : [];
+      const matches = new Set(list);
+      if (matches.size === shared.inboxSearchMatches.size && list.every((id) => shared.inboxSearchMatches.has(id))) return;
+      shared.inboxSearchMatches = matches;
+      if ((0, shared.inboxOpen)?.()) drawWorkbenchSearchRows();
+    } catch (err) {
+      if (!request.signal.aborted && (0, shared.inboxOpen)?.() && !(0, shared.showGitHubInbox)?.()) (0, shared.toast)(err.message, "attn");
+    } finally {
+      if (shared.inboxSearchRequest === request) shared.inboxSearchRequest = null;
+    }
+  }
+  if (typeof origDrawInboxSearchRows === "function") {
+    Object.defineProperty(shared, "drawInboxSearchRows", {
+      configurable: true, enumerable: true,
+      get() {
+        return (r, syncFilters) => ((0, shared.workbenchInbox)() ? drawWorkbenchSearchRows(r) : origDrawInboxSearchRows(r, syncFilters));
+      },
+    });
+  }
+  if (typeof origRefreshInboxSearch === "function") {
+    Object.defineProperty(shared, "refreshInboxSearch", {
+      configurable: true, enumerable: true,
+      get() {
+        return () => ((0, shared.workbenchInbox)() ? refreshWorkbenchInboxSearch() : origRefreshInboxSearch());
+      },
+    });
+  }
+  if (wbMessagesOverview && shared.wbMessages?.createSearchController) {
+    const wbSearchCtrl = shared.wbMessages.createSearchController({
+      delayMs: 120,
+      onCommit(query) {
+        if (!(0, shared.workbenchInbox)()) return;
+        shared.inboxQuery = query;
+        shared.inboxSearchRequest?.abort();
+        clearTimeout(shared.inboxSearchTimer);
+        shared.inboxSearchTimer = null;
+        shared.inboxSearchMatches = new Set();
+        shared.wbMessages.resetWindow?.();
+        drawWorkbenchSearchRows();
+        if (query.trim()) {
+          shared.inboxSearchTimer = setTimeout(() => {
+            shared.inboxSearchTimer = null;
+            refreshWorkbenchInboxSearch();
+          }, 200);
+        }
+      },
+    });
+    wbMessagesOverview.addEventListener("compositionstart", (e) => {
+      if (e.target.matches?.("[data-inbox-search]")) wbSearchCtrl.onCompositionStart();
+    }, true);
+    wbMessagesOverview.addEventListener("compositionend", (e) => {
+      if (e.target.matches?.("[data-inbox-search]")) wbSearchCtrl.onCompositionEnd(e.target.value);
+    }, true);
+    wbMessagesOverview.addEventListener("input", (e) => {
+      if (!e.target.matches?.("[data-inbox-search]")) return;
+      e.stopImmediatePropagation();
+      wbSearchCtrl.onInput(e.target.value, { isComposing: !!e.isComposing });
+    }, true);
+    wbMessagesOverview.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && e.target.matches?.("[data-inbox-search]")) wbSearchCtrl.cancel();
+    }, true);
+    wbMessagesOverview.addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-inbox-search-clear], [data-wb-inbox-search-toggle]")) {
+        wbSearchCtrl.cancel();
+        return;
+      }
+      if (e.target.closest?.("[data-wb-inbox-filter], [data-inbox-channel]")) {
+        const wasComposing = wbSearchCtrl.isComposing();
+        const searchInput = wbMessagesOverview.querySelector("[data-inbox-search]");
+        wbSearchCtrl.cancel();
+        shared.wbMessages.resetWindow?.();
+        if (searchInput && !wasComposing && searchInput.value !== shared.inboxQuery) {
+          shared.inboxQuery = searchInput.value;
+          shared.inboxSearchRequest?.abort();
+          clearTimeout(shared.inboxSearchTimer);
+          shared.inboxSearchTimer = null;
+          shared.inboxSearchMatches = new Set();
+          if (shared.inboxQuery.trim()) {
+            shared.inboxSearchTimer = setTimeout(() => {
+              shared.inboxSearchTimer = null;
+              refreshWorkbenchInboxSearch();
+            }, 200);
+          }
+        }
+      }
+    }, true);
+  }
+  if (wbMessagesPage && shared.wbMessages?.appendMoreRows) {
+    const expandMore = () => {
+      if (!(0, shared.workbenchInbox)()) return;
+      const ul = (0, shared.$)("#inbox-rows");
+      const r = shared.inboxList.present(shared.autoData.inbox);
+      if (!ul || !r) return;
+      const channel = (0, shared.selectedInboxChannel)();
+      const sub = (0, shared.selectedInboxFilter)(channel);
+      shared.wbMessages.appendMoreRows(ul, r, shared.inboxCur, channel, sub, shared.inboxQuery, shared.inboxSearchMatches);
+    };
+    wbMessagesPage.addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-wb-messages-load-more]")) expandMore();
+    });
+    wbMessagesPage.addEventListener("scroll", (e) => {
+      const list = e.target;
+      if (!list?.classList?.contains("inbox-list")) return;
+      if (list.scrollHeight - list.scrollTop - list.clientHeight <= 240) expandMore();
+    }, { capture: true, passive: true });
+  }
+
 });

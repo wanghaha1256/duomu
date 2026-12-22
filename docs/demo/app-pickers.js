@@ -42,13 +42,49 @@ duomuApp.register(function* (shared) {
     b.disabled = sel.disabled;
     b.hidden = sel.hidden;
     if (sel.title) b.title = sel.title;
-    if (sel.dataset.icon) {
-      const prefix = sel.dataset.title || sel.title;
+    const prefix = sel.getAttribute?.("aria-label") || sel.dataset.title || (sel.dataset.icon ? sel.title : "");
+    if (prefix) {
       const sep = globalThis.DuomuI18n?.isEn?.() ? ": " : "：";
-      if (prefix && label) b.setAttribute("aria-label", `${prefix}${sep}${label}`);
-      else if (prefix) b.setAttribute("aria-label", prefix);
-      else b.removeAttribute("aria-label");
+      b.setAttribute("aria-label", label ? `${prefix}${sep}${label}` : prefix);
+    } else {
+      b.removeAttribute("aria-label");
     }
+  }
+  let typeBuf = "", typeTimer = null, typeTarget = null;
+  function matchTypeahead(target, key, items, startIndex, labelOf) {
+    const ch = key.toLowerCase();
+    const repeat = typeTarget === target && typeBuf.length === 1 && typeBuf === ch;
+    typeBuf = typeTarget === target && !repeat ? typeBuf + ch : ch;
+    typeTarget = target;
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(() => { typeBuf = ""; typeTarget = null; }, 600);
+    typeTimer?.unref?.();
+    const n = items.length;
+    if (!n) return -1;
+    const search = (prefix, offset) => {
+      for (let k = 0; k < n; k++) {
+        const idx = (offset + k) % n;
+        if (labelOf(items[idx]).startsWith(prefix)) return idx;
+      }
+      return -1;
+    };
+    const from = startIndex >= 0 ? (repeat ? (startIndex + 1) % n : startIndex) : 0;
+    let found = search(typeBuf, from);
+    if (found < 0 && typeBuf.length > 1) {
+      typeBuf = ch;
+      found = search(ch, startIndex >= 0 ? (startIndex + 1) % n : 0);
+    }
+    return found;
+  }
+  const isOptionDisabled = (o) => !o || !!o.disabled || Boolean(o.parentElement?.tagName === "OPTGROUP" && o.parentElement.disabled) || Boolean(o.closest?.("optgroup[disabled]"));
+  function commitPickIndex(sel, index) {
+    if (sel.disabled || index < 0 || index >= sel.options.length || isOptionDisabled(sel.options[index])) return false;
+    if (sel.selectedIndex === index && !sel._allowReselect) return false;
+    sel.selectedIndex = index;
+    syncPick(sel);
+    sel.dispatchEvent(new Event("input", { bubbles: true }));
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
   }
   function enhance(sel) {
     if (sel._pick || "native" in sel.dataset) return;
@@ -67,7 +103,18 @@ duomuApp.register(function* (shared) {
     sel.addEventListener("focus", () => b.focus({ preventScroll: true }));
     b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); pickOpen === sel ? closePick() : openPick(sel); });
     b.addEventListener("keydown", (e) => {
-      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pickOpen !== sel) { e.preventDefault(); openPick(sel); }
+      if (pickOpen === sel || sel.disabled) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openPick(sel); return; }
+      const enabled = [...sel.options].filter((o) => !isOptionDisabled(o));
+      if (!enabled.length) return;
+      if (e.key === "Home") { e.preventDefault(); commitPickIndex(sel, enabled[0].index); }
+      else if (e.key === "End") { e.preventDefault(); commitPickIndex(sel, enabled[enabled.length - 1].index); }
+      else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== " ") {
+        e.preventDefault();
+        const cur = enabled.findIndex((o) => o.index === sel.selectedIndex);
+        const found = matchTypeahead(b, e.key, enabled, cur, (o) => (o.textContent || "").trim().toLowerCase());
+        if (found >= 0) commitPickIndex(sel, enabled[found].index);
+      }
     });
     syncPick(sel);
   }
@@ -96,13 +143,14 @@ duomuApp.register(function* (shared) {
       const badge = badges?.get(o.value);
       const cls = `po${isCur ? " on" : ""}${badge?.cls ? " " + badge.cls : ""}`;
       const badgeHTML = badge ? `<span class="opt-badge">${(0, shared.esc)(badge.text)}</span>` : "";
-      return `<button type="button" class="${cls}" role="option" aria-selected="${isCur}" data-i="${o.index}" ${o.disabled ? "disabled" : ""}${o.title ? ` title="${(0, shared.esc)(o.title)}"` : ""}>
+      return `<button type="button" class="${cls}" role="option" aria-selected="${isCur}" data-i="${o.index}" ${isOptionDisabled(o) ? "disabled" : ""}${o.title ? ` title="${(0, shared.esc)(o.title)}"` : ""}>
       ${optIcon(o) || iconGap}<span class="pl"><span>${(0, shared.esc)(o.textContent)}</span>${o.dataset.sub ? `<small>${(0, shared.esc)(o.dataset.sub)}</small>` : ""}</span>
       ${badgeHTML}<svg class="ck" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>`;
     };
     const headerTitle = sel._pickHeader || sel.dataset.title;
     let html = headerTitle && sel._group === null ? `<div class="ph">${(0, shared.esc)(headerTitle)}</div>` : "";
     const groups = [...sel.children].filter((c) => c.tagName === "OPTGROUP");
+    if (drill && sel._group !== null && groups[sel._group]?.disabled) sel._group = null;
     if (drill && sel._group === null) {
       html += groups.map((g, gi) => `<button type="button" class="po${g.contains(sel.selectedOptions[0]) ? " on" : ""}" data-g="${gi}" aria-haspopup="listbox" ${g.disabled ? "disabled" : ""}>
         ${optIcon(g) || iconGap}<span class="pl"><span>${(0, shared.esc)(g.label)}</span>${g.dataset.sub ? `<small>${(0, shared.esc)(g.dataset.sub)}</small>` : ""}</span>${CHEVRON_NEXT}</button>`).join("");
@@ -159,7 +207,7 @@ duomuApp.register(function* (shared) {
   }
   pickPop.addEventListener("click", async (e) => {
     const o = e.target.closest(".po");
-    if (!o || !pickOpen) return;
+    if (!o || o.disabled || !pickOpen) return;
     const sel = pickOpen;
     if (o.dataset.g !== undefined || o.hasAttribute("data-back")) {
       openPick(sel, o.hasAttribute("data-back") ? null : +o.dataset.g);
@@ -178,11 +226,7 @@ duomuApp.register(function* (shared) {
     }
     closePick(true);
     // By position: a placeholder may share its value with a real option.
-    if (sel.selectedIndex === +o.dataset.i && !sel._allowReselect) return;
-    sel.selectedIndex = +o.dataset.i;
-    syncPick(sel);
-    sel.dispatchEvent(new Event("input", { bubbles: true }));
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    commitPickIndex(sel, +o.dataset.i);
   });
   pickPop.addEventListener("keydown", (e) => {
     const items = (0, shared.$$)(".po:not([disabled])", pickPop);
@@ -190,9 +234,26 @@ duomuApp.register(function* (shared) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0]?.focus();
+      items[0]?.scrollIntoView?.({ block: "nearest" });
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+      items[items.length - 1]?.scrollIntoView?.({ block: "nearest" });
     } else if (e.key === "ArrowLeft" && pickOpen?._group != null) { e.preventDefault(); openPick(pickOpen, null); }
     else if (e.key === "ArrowRight" && document.activeElement?.dataset.g !== undefined) { e.preventDefault(); document.activeElement.click(); }
-    else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closePick(true); }
+    else if (e.key === "Escape") { e.preventDefault(); closePick(true); }
+    else if (e.key === "Tab") { closePick(true); }
+    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== " ") {
+      e.preventDefault();
+      const found = matchTypeahead(pickPop, e.key, items, i, (it) => (it.querySelector(".pl > span")?.textContent || it.textContent || "").trim().toLowerCase());
+      if (found >= 0) {
+        items[found].focus();
+        items[found].scrollIntoView?.({ block: "nearest" });
+      }
+    }
   });
   pickBack.addEventListener("click", () => closePick());
   document.addEventListener("mousedown", (e) => {

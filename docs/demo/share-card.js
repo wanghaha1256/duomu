@@ -1,6 +1,6 @@
 /* Duomu — Pure-Local Reply Share Card Studio (zero external dependencies)
    Renders Duomu replies into 2x Retina PNGs entirely in the browser via Canvas 2D,
-   with auto-sanitization, click-to-redact pixel masking, 4-skin x light/dark sync,
+   with auto-sanitization, click-to-redact pixel masking, two export layouts with independent light/dark appearance,
    Duomu rich-block rendering (kpi, timeline, callout, tables, code, math, details,
    mermaid/svg/image capture with clean fallback), and Safari-safe clipboard copy. */
 (() => {
@@ -18,6 +18,8 @@
   const MIN_CARD_WIDTH = 380;
   const MAX_CARD_WIDTH = 960;
   const MAX_CANVAS_AREA = 16000000;
+  const MAX_INLINE_NESTING = 32;
+  const syntaxClasses = ["c", "k", "fn", "ty", "s", "n", "pr", "m", "add", "del"];
   const LEAF_BLOCK_KEYS = ["items", "rows", "lines"];
 
   const $ = (sel, root = document) => (root && typeof root.querySelector === "function" ? root.querySelector(sel) : null);
@@ -144,16 +146,6 @@
     return { skin, theme, isDark: theme === "dark" };
   }
 
-  function formatAppearanceBadge(app) {
-    const skinLabel = app.skin === "default"
-      ? tx("prefs.skinDefault", "默认")
-      : app.skin === "codex" ? "Codex"
-      : app.skin === "linear" ? "Linear"
-      : "Kami";
-    const themeLabel = app.isDark ? tx("prefs.themeDark", "深色") : tx("prefs.themeLight", "浅色");
-    return `${skinLabel} · ${themeLabel}`;
-  }
-
   let colorProbeEl = null;
   function resolveCssColor(expr, fallback) {
     if (typeof document === "undefined" || !document.body || typeof getComputedStyle !== "function") {
@@ -176,18 +168,31 @@
     }
   }
 
-  function resolvePalette(appOpt = null) {
-    const app = appOpt || getActiveAppearance();
+  const PAGE_SURFACES = {
+    white: ["#f8f7f3", "#1e1e1d"],
+    cream: ["#f8efdf", "#241f1b"],
+    charcoal: ["#ecedec", "#151617"],
+  };
+  const FRAME_SURFACES = {
+    mist: [["#e9edf1", "#dbe4ea"], ["#262b33", "#1a2027"]],
+    paper: [["#f3ede1", "#ece1d0"], ["#302820", "#241e1a"]],
+    aurora: [["#e9e8f5", "#dcebea"], ["#262539", "#1a2b2d"]],
+  };
+
+  function resolvePalette(active = getActiveAppearance(), options = {}) {
+    const theme = options.tone === "light" || options.tone === "dark" ? options.tone : active.theme;
+    const app = { ...active, theme, isDark: theme === "dark" };
+    const followsTheme = theme === getActiveAppearance().theme;
     const preset = SKIN_PRESETS[app.skin] || SKIN_PRESETS.default;
     const base = { ...preset[app.theme] };
 
-    if (typeof document !== "undefined" && document.documentElement && typeof getComputedStyle === "function") {
+    if (followsTheme && typeof getComputedStyle === "function") {
       try {
         const rootStyle = getComputedStyle(document.documentElement);
         const map = [
           ["--bg", "bg"], ["--bg-2", "bg2"], ["--bg-3", "bg3"],
           ["--line", "line"], ["--line-2", "line2"],
-          ["--fg", "fg"], ["--fg-2", "fg2"], ["--fg-3", "fg3"],
+          ["--fg", "fg"], ["--fg-2", "fg2"], ["--fg-3", "fg3"], ["--marker", "marker"],
           ["--accent", "accent"], ["--on-accent", "onAccent"],
           ["--user-bg", "userBg"], ["--user-fg", "userFg"],
           ["--ok", "ok"], ["--attn", "attn"], ["--attn-soft", "attnSoft"],
@@ -216,10 +221,44 @@
       base.round = preset.round;
     }
 
-    base.stageBg = base.bg2;
+    const codeColors = {
+      c: base.fg3, k: base.danger, fn: base.hlFn, ty: base.info, s: base.ok,
+      n: base.attn, pr: base.info, m: base.attn, add: base.ok, del: base.danger,
+    };
+    base.syntax = Object.fromEntries(syntaxClasses.map((cls) => [
+      cls, followsTheme ? resolveCssColor("var(--hl-" + cls + ")", codeColors[cls]) : codeColors[cls],
+    ]));
+    const page = options.layout === "page";
+    const index = app.isDark ? 1 : 0;
+    const paper = PAGE_SURFACES[options.pageSurface] || PAGE_SURFACES.white;
+    const frame = options.frameSurface === "plain" ? null : FRAME_SURFACES[options.frameSurface] || FRAME_SURFACES.mist;
+    const mix = (ink, ratio, fallback) => resolveCssColor(
+      `color-mix(in oklab, ${ink} ${ratio}%, ${base.bg})`, fallback,
+    );
+
+    base.page = page;
+    base.stagePad = page || !frame ? 0 : STAGE_PAD;
+    base.stageStops = base.stagePad ? frame[index] : null;
+    if (page) {
+      base.bg = paper[index];
+      base.bg2 = mix(base.fg, 5, app.isDark ? "#292826" : "#eeebe5");
+      base.bg3 = mix(base.fg, 10, app.isDark ? "#32312f" : "#e7e3dc");
+      base.line = mix(base.fg, 16, app.isDark ? "#494742" : "#d0cbc2");
+      base.line2 = mix(base.fg, 24, app.isDark ? "#5e5b55" : "#bbb5ab");
+      base.codeBg = base.bg2;
+      base.stamp = app.isDark ? "#ed9b86" : "#9b4031";
+      base.round = 0.35;
+      base.sans = options.pageFont === "serif"
+        ? '"Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", SimSun, Georgia, serif'
+        : SKIN_PRESETS.default.sans;
+    }
+    base.marker ||= base.fg3;
+    base.stageBg = base.stageStops?.[0] || base.bg;
     base.cardBg = base.bg;
-    base.redactBg = resolveCssColor("color-mix(in srgb, var(--fg) 10%, var(--bg))", app.isDark ? "#242429" : "#e5e5e1");
-    base.redactStripe = resolveCssColor("color-mix(in srgb, var(--fg) 16%, var(--bg))", app.isDark ? "#2e2e35" : "#d8d8d3");
+    base.userBg = page ? base.bg : mix(base.fg, 8, app.isDark ? "#232327" : "#eeeff1");
+    base.userFg = page ? base.fg2 : base.fg;
+    base.redactBg = mix(base.fg, 10, app.isDark ? "#242429" : "#e5e5e1");
+    base.redactStripe = mix(base.fg, 16, app.isDark ? "#2e2e35" : "#d8d8d3");
     base.redactFg = base.fg2;
     base.skin = app.skin;
     base.theme = app.theme;
@@ -342,86 +381,150 @@
     return window.duomuMarkdownMath.isInlineDollarMath(inner);
   }
 
-  function tokenizeInline(raw, sanitize = false) {
-    const s = String(raw ?? "");
-    if (!s) return [];
-    const tokens = [];
-    const re = /`([^`\n]+)`|\[image:([^\]]+)\]|<kbd>([^<\n]+)<\/kbd>|\[\[([^|\]\n]+)\|([^\]\n]+)\]\]|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(?<![\w*])\*([^*\n]+)\*(?![\w*])|~~([^~\n]+)~~|==([^=\n]+)==|\$([^$\n]+)\$/g;
-    let last = 0;
-    let m;
-    const pushPlain = (str, styleKind = "text") => {
-      if (!str) return;
-      if (!sanitize) {
-        tokens.push({ kind: styleKind, text: str });
-        return;
-      }
-      for (const seg of splitSensitiveSegments(str, true)) {
-        if (seg.kind === "masked") tokens.push({ kind: "masked", text: "•••" });
-        else if (seg.text) tokens.push({ kind: styleKind, text: seg.text });
+  const inlineTags = { bold: "strong", italic: "em", strike: "del", mark: "mark", link: "span" };
+  const delimiterStyle = { "*": "italic", "_": "italic", "**": "bold", "__": "bold", "~~": "strike", "==": "mark" };
+
+  function parseShareInline(source, sanitize) {
+    // Code, link destinations and escapes are atomic. Asterisks and underscores
+    // inside them never take part in emphasis delimiter matching.
+    const syntax = /(?<!\x60)(?<ticks>\x60+)(?!\x60)(?<code>[^\n]+?)(?<!\x60)\k<ticks>(?!\x60)|\[image:(?<image>[^\]\n]+)\]|<kbd>(?<kbd>[^<\n]+)<\/kbd>|!?\[(?<label>[^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))+\)|\[\[(?<wiki>[^|\]\n]+)\|[^\]\n]+\]\]|(?<br><br[ \t]*\/?>|\n)|\\(?<escaped>[!-/:-@[-\x60{-~])|\$(?<math>[^$\n]+)\$|(?<delimiter>\*+|_+|~~|==)/gi;
+    const root = [];
+    const frames = [{ parts: root }];
+    const current = () => frames.at(-1).parts;
+    const appendText = (parts, text) => {
+      if (!text) return;
+      if (parts.at(-1)?.kind === "text") parts.at(-1).text += text;
+      else parts.push({ kind: "text", text });
+    };
+    const appendValue = (parts, value) => {
+      const prev = parts.at(-1);
+      const tail = sanitize && prev?.kind === "text" &&
+        (prev.text.match(TRAILING_SECRET_KEY_RE) || prev.text.match(TRAILING_ENV_ASSIGN_RE));
+      if (tail) {
+        prev.text = prev.text.slice(0, tail.index);
+        parts.push({ kind: "masked", text: "•••" });
+      } else {
+        parts.push(value);
       }
     };
-    while ((m = re.exec(s)) !== null) {
-      if (m[13] !== undefined && !isValidInlineDollar(s, m.index, re.lastIndex, m[13])) {
-        re.lastIndex = m.index + 1;
+    const codeToken = (kind, text) => sanitize && isSensitiveInlineCode(text)
+      ? { kind: "masked", text: "•••" }
+      : { kind, text };
+    const unwind = () => {
+      const frame = frames.pop();
+      appendText(current(), frame.marker);
+      const parts = current();
+      for (const part of frame.parts) {
+        if (part.kind === "text") appendText(parts, part.text);
+        else parts.push(part);
+      }
+    };
+    let pos = 0;
+    for (let match; (match = syntax.exec(source)); ) {
+      const { ticks, code, image, kbd, label, wiki, br, escaped, math, delimiter } = match.groups;
+      if (math !== undefined && !isValidInlineDollar(source, match.index, syntax.lastIndex, math)) {
+        syntax.lastIndex = match.index + 1;
         continue;
       }
-      const pre = m.index > last ? s.slice(last, m.index) : "";
-      const isValueSlot = m[1] !== undefined || m[3] !== undefined || m[4] !== undefined || m[6] !== undefined
-        || m[8] !== undefined || m[9] !== undefined || m[10] !== undefined || m[11] !== undefined
-        || m[12] !== undefined || m[13] !== undefined;
-      const trailingM = sanitize && isValueSlot && pre
-        ? (pre.match(TRAILING_SECRET_KEY_RE) || pre.match(TRAILING_ENV_ASSIGN_RE))
-        : null;
-      if (trailingM) {
-        if (trailingM.index > 0) pushPlain(pre.slice(0, trailingM.index), "text");
-        tokens.push({ kind: "masked", text: "•••" });
-        last = re.lastIndex;
-        continue;
+      appendText(current(), source.slice(pos, match.index));
+      pos = syntax.lastIndex;
+
+      if (delimiter) {
+        const before = source[match.index - 1] ?? "";
+        const after = source[pos] ?? "";
+        const intraword = delimiter[0] === "_" && /[\p{L}\p{N}]/u.test(before) && /[\p{L}\p{N}]/u.test(after);
+        const canClose = !intraword && /\S/.test(before);
+        const canOpen = !intraword && /\S/.test(after);
+        let remaining = delimiter;
+        while (remaining && canClose) {
+          const exact = frames.findLastIndex((frame) => frame.marker === remaining);
+          const open = exact >= 0 ? exact : frames.findLastIndex((frame) => frame.marker && remaining.startsWith(frame.marker));
+          if (open < 0) break;
+          while (frames.length - 1 > open) unwind();
+          const frame = frames.pop();
+          remaining = remaining.slice(frame.marker.length);
+          appendValue(current(), { style: delimiterStyle[frame.marker], parts: frame.parts });
+        }
+        if (canOpen && remaining.length <= 3 && frames.length < MAX_INLINE_NESTING) {
+          for (const marker of remaining.length === 3 ? [remaining.slice(0, 2), remaining[0]] : [remaining]) {
+            if (Object.hasOwn(delimiterStyle, marker)) frames.push({ marker, parts: [] });
+          }
+        } else {
+          appendText(current(), remaining);
+        }
+      } else if (br) {
+        while (frames.length > 1) unwind();
+        root.push({ kind: "break", text: "\n" });
+      } else if (escaped !== undefined) {
+        appendText(current(), escaped);
+      } else if (code !== undefined) {
+        const text = ticks.length > 1 && code.trim() && code.startsWith(" ") && code.endsWith(" ") ? code.slice(1, -1) : code;
+        appendValue(current(), codeToken("code", text));
+      } else if (image !== undefined) {
+        const name = sanitize ? "•••" : image.split("/").pop() || tx("shareCard.imageLabel", "图片");
+        current().push({ kind: "code", text: tx("shareCard.imageChip", "图片 · {name}", { name }) });
+      } else if (label !== undefined || wiki !== undefined) {
+        const text = label || wiki || tx("shareCard.imageLabel", "图片");
+        // Link labels have their own inline scope. The destination never reaches
+        // the PNG or becomes an active link in the editable preview.
+        appendValue(current(), { style: "link", parts: parseShareInline(text, sanitize) });
+      } else if (kbd !== undefined) {
+        appendValue(current(), codeToken("kbd", kbd));
+      } else if (math !== undefined) {
+        appendValue(current(), codeToken("code", math.trim()));
       }
-      if (pre) pushPlain(pre, "text");
-      if (m[1] !== undefined) {
-        const code = m[1];
-        if (sanitize && isSensitiveInlineCode(code)) tokens.push({ kind: "masked", text: "•••" });
-        else tokens.push({ kind: "code", text: code });
-      } else if (m[2] !== undefined) {
-        const base = String(m[2]).split("/").pop() || tx("shareCard.imageLabel", "图片");
-        tokens.push({ kind: "code", text: tx("shareCard.imageChip", "图片 · {name}", { name: sanitize ? "•••" : base }) });
-      } else if (m[3] !== undefined) {
-        if (sanitize && isSensitiveInlineCode(m[3])) tokens.push({ kind: "masked", text: "•••" });
-        else pushPlain(m[3], "kbd");
-      } else if (m[4] !== undefined) {
-        pushPlain(m[4], "bold");
-      } else if (m[6] !== undefined) {
-        pushPlain(m[6], "text");
-      } else if (m[8] !== undefined || m[9] !== undefined) {
-        pushPlain(m[8] ?? m[9], "bold");
-      } else if (m[10] !== undefined) {
-        pushPlain(m[10], "italic");
-      } else if (m[11] !== undefined) {
-        pushPlain(m[11], "strike");
-      } else if (m[12] !== undefined) {
-        pushPlain(m[12], "mark");
-      } else if (m[13] !== undefined) {
-        const expr = m[13].trim();
-        if (sanitize && isSensitiveInlineCode(expr)) tokens.push({ kind: "masked", text: "•••" });
-        else pushPlain(expr, "code");
-      }
-      last = re.lastIndex;
     }
-    if (last < s.length) pushPlain(s.slice(last), "text");
+    appendText(current(), source.slice(pos));
+    while (frames.length > 1) unwind();
+
+    return root;
+  }
+
+  function tokenizeInline(raw, sanitize = false) {
+    const tokens = [];
+    const frames = [{ parts: parseShareInline(String(raw ?? ""), sanitize).values(), styles: [] }];
+    while (frames.length) {
+      const { parts, styles } = frames.at(-1);
+      const next = parts.next();
+      if (next.done) { frames.pop(); continue; }
+      const part = next.value;
+      if (part.parts) {
+        frames.push({ parts: part.parts.values(), styles: styles.includes(part.style) ? styles : [...styles, part.style] });
+        continue;
+      }
+      if (part.kind === "masked" || part.kind === "break") {
+        tokens.push(part);
+        continue;
+      }
+      const segments = part.kind === "text" ? splitSensitiveSegments(part.text, sanitize) : [part];
+      for (const seg of segments) {
+        if (!seg.text) continue;
+        if (seg.kind === "masked" || !styles.length) tokens.push(seg);
+        else if (seg.kind === "text" && styles.length === 1) tokens.push({ kind: styles[0], text: seg.text });
+        else tokens.push({ ...seg, styles });
+      }
+    }
     return tokens;
+  }
+
+  function hasInlineStyle(token, style) {
+    return token.kind === style || token.styles?.includes(style);
   }
 
   function renderInlineHtml(raw, sanitize = false) {
     return tokenizeInline(raw, sanitize).map((tok) => {
-      if (tok.kind === "masked") return `<span class="sc-sens-mask" aria-label="masked">•••</span>`;
-      if (tok.kind === "code") return `<code class="sc-inline-code">${esc(tok.text)}</code>`;
-      if (tok.kind === "kbd") return `<kbd class="sc-kbd">${esc(tok.text)}</kbd>`;
-      if (tok.kind === "bold") return `<strong>${esc(tok.text)}</strong>`;
-      if (tok.kind === "italic") return `<em>${esc(tok.text)}</em>`;
-      if (tok.kind === "strike") return `<del>${esc(tok.text)}</del>`;
-      if (tok.kind === "mark") return `<mark class="sc-mark">${esc(tok.text)}</mark>`;
-      return esc(tok.text);
+      if (tok.kind === "masked") return '<span class="sc-sens-mask" aria-label="masked">•••</span>';
+      if (tok.kind === "break") return "<br>";
+      let html = esc(tok.text);
+      if (tok.kind === "code") html = '<code class="sc-inline-code">' + html + '</code>';
+      if (tok.kind === "kbd") html = '<kbd class="sc-kbd">' + html + '</kbd>';
+      const styles = tok.styles || (Object.hasOwn(inlineTags, tok.kind) ? [tok.kind] : []);
+      for (const style of styles.slice().reverse()) {
+        const tag = inlineTags[style];
+        const attr = style === "link" ? ' class="sc-inline-link"' : style === "mark" ? ' class="sc-mark"' : "";
+        html = '<' + tag + attr + '>' + html + '</' + tag + '>';
+      }
+      return html;
     }).join("");
   }
 
@@ -525,12 +628,21 @@
     return { body: (m[2] || "").trim(), attachCount: paths.length };
   }
 
-  function parseTableRowCells(line) {
-    return line.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
-  }
+  const tableSeparator = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+  const horizontalRule = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 
   function isTableSepLine(line) {
-    return /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{2,}:?\s*\|\s*$/.test(line);
+    return line.includes("|") && tableSeparator.test(line);
+  }
+
+  function tableDirections(separators, rows, count) {
+    return Array.from({ length: count }, (_, index) => {
+      const sep = separators[index] || "";
+      if (sep.endsWith(":")) return sep.startsWith(":") ? "center" : "right";
+      if (sep.startsWith(":")) return "left";
+      const values = rows.map((row) => row.cells[index]).filter(Boolean);
+      return values.length && values.every((value) => window.duomuMarkdown.isTableNumber(value)) ? "right" : "left";
+    });
   }
 
   function matchFenceOpen(line) {
@@ -556,32 +668,83 @@
     return result + text.slice(cursor);
   }
 
+  function parseUserMessage(entry, prefix, files, hideUser) {
+    const { body, attachCount } = stripUserAttachHeader(entry?.text || "");
+    const { quotes, text } = window.duomuFileQuotes?.parseSent(body.trimStart()) ?? { quotes: [], text: body };
+    const blocks = quotes.map((q, index) => ({
+      type: "quote", rid: prefix + "-q" + index,
+      title: hideUser && q.kind === "chat" ? "" : q.label + " · " + q.location,
+      text: q.snippet, note: q.note,
+    }));
+    const chunks = text.trim().match(/(?:^[ \t]*>[^\n]*(?:\n|$))+|(?:(?!^[ \t]*>)[^\n]+(?:\n|$))+/gm) || [];
+    for (const [index, chunk] of chunks.entries()) {
+      const quoted = /^[ \t]*>/.test(chunk);
+      blocks.push({
+        type: quoted ? "quote" : "paragraph",
+        rid: prefix + "-p" + index,
+        text: (quoted ? chunk.replace(/^[ \t]*>[ \t]?/gm, "") : chunk).trimEnd(),
+      });
+    }
+    if (attachCount || files.length) {
+      blocks.push({ type: "attach", rid: prefix + "-att", count: Math.max(attachCount, files.length),
+        names: files.map((f) => f?.name).filter(Boolean) });
+    }
+    return blocks.length ? blocks : [{ type: "paragraph", rid: prefix + "-p0", text: "…" }];
+  }
+
+  const listMarker = /^([ \t]*)([-*+•]|\d{1,9}[.)])[ \t]+(.+)$/;
+  const listTask = /^\[([ xX])\](?:\s+|$)(.*)$/;
+  const listIndentStep = 16;
+
+  function parseList(lines, start, rid) {
+    const items = [];
+    const indents = [];
+    const numbers = [];
+    let end = start;
+    for (; end < lines.length; end++) {
+      const marker = listMarker.exec(lines[end]);
+      if (horizontalRule.test(lines[end])) break;
+      if (!marker) {
+        const previous = items.at(-1);
+        const line = lines[end].replace(/\t/g, "    ");
+        const continuation = /^ +/.exec(line)?.[0].length ?? 0;
+        if (line.trim() && continuation > indents.at(-1) && !matchFenceOpen(line) && !/^ +(?:#{1,4} |>|[~\x60]{3,})/.test(line)) {
+          previous.text += "\n" + line.trim();
+          continue;
+        }
+        let next = end;
+        while (next < lines.length && !lines[next].trim()) next++;
+        if (next > end && listMarker.test(lines[next] || "") && !horizontalRule.test(lines[next])) {
+          end = next - 1;
+          continue;
+        }
+        break;
+      }
+      const [, whitespace, label, raw] = marker;
+      const indent = whitespace.replace(/\t/g, "    ").length;
+      while (indents.at(-1) > indent) indents.pop();
+      if (indents.at(-1) !== indent) indents.push(indent);
+      const depth = indents.length - 1;
+      numbers.length = depth + 1;
+      const firstNumber = /^\d/.test(label) ? parseInt(label, 10) : null;
+      const number = firstNumber === null ? null : numbers[depth] === undefined ? firstNumber : numbers[depth] + 1;
+      numbers[depth] = number ?? undefined;
+      const task = listTask.exec(raw);
+      items.push({
+        rid: rid + "-i" + items.length,
+        text: (task ? task[2] : raw).trimEnd(),
+        depth,
+        marker: number === null ? "" : number + label.at(-1),
+        task: task ? task[1] === " " ? "todo" : "done" : "",
+      });
+    }
+    return { items, end };
+  }
+
   function parseMessageBlocks(entry, msgPrefix, opts = {}) {
     const maxCodeLines = opts.maxCodeLines || MAX_CODE_LINES;
-    const role = entry?.role === "user" ? "user" : "collie";
     const fileList = Array.isArray(entry?.files) ? entry.files : [];
-
-    if (role === "user") {
-      const split = stripUserAttachHeader(entry?.text || "");
-      const body = split.body.trim();
-      const totalAttach = Math.max(split.attachCount, fileList.length);
-      const blocks = [];
-      if (body) {
-        body.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean).forEach((p, idx) => {
-          blocks.push({ type: "paragraph", rid: `${msgPrefix}-p${idx}`, text: p });
-        });
-      }
-      if (totalAttach > 0) {
-        blocks.push({
-          type: "attach",
-          rid: `${msgPrefix}-att`,
-          count: totalAttach,
-          names: fileList.map((f) => f?.name).filter(Boolean),
-        });
-      }
-      if (!blocks.length) blocks.push({ type: "paragraph", rid: `${msgPrefix}-p0`, text: "…" });
-      return blocks;
-    }
+    if (entry?.role === "user") return parseUserMessage(entry, msgPrefix, fileList, opts.hideUser);
 
     const src = String(entry?.text || "").replace(/\r\n?/g, "\n");
     const lines = src.split("\n");
@@ -729,14 +892,14 @@
       }
 
       // Horizontal rule
-      if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      if (horizontalRule.test(line)) {
         blocks.push({ type: "hr" });
         i++;
         continue;
       }
 
       // Heading
-      const hm = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*$/);
+      const hm = line.match(/^\s*(#{1,4})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
       if (hm) {
         blocks.push({ type: "heading", rid: `${msgPrefix}-b${bi++}`, level: hm[1].length, text: hm[2].trim() });
         i++;
@@ -766,16 +929,19 @@
       // GFM Pipe Table
       if (line.includes("|") && i + 1 < lines.length && isTableSepLine(lines[i + 1])) {
         const rid = `${msgPrefix}-b${bi++}`;
-        const headers = parseTableRowCells(line);
+        const headers = window.duomuMarkdown.tableCells(line);
+        const separators = window.duomuMarkdown.tableCells(lines[i + 1]);
         i += 2;
         const rows = [];
         let ri = 0;
         while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-          const cells = parseTableRowCells(lines[i]);
+          const cells = window.duomuMarkdown.tableCells(lines[i]);
           if (cells.length) rows.push({ rid: `${rid}-r${ri++}`, cells });
           i++;
         }
-        blocks.push({ type: "table", rid, headers, rows });
+        const columns = Math.max(headers.length, ...rows.map((row) => row.cells.length), 1);
+        const align = tableDirections(separators, rows, columns);
+        blocks.push({ type: "table", rid, headers, rows, align });
         continue;
       }
 
@@ -808,46 +974,31 @@
         continue;
       }
 
-      // List (unordered / ordered / task list)
-      const ulm = line.match(/^\s*([-*+])\s+(.+)$/);
-      const olm = !ulm ? line.match(/^\s*(\d+)[.)]\s+(.+)$/) : null;
-      if (ulm || olm) {
-        const ordered = !!olm;
-        const rid = `${msgPrefix}-b${bi++}`;
-        const items = [];
-        let li = 0;
-        while (i < lines.length) {
-          const m = ordered
-            ? lines[i].match(/^\s*\d+[.)]\s+(.+)$/)
-            : lines[i].match(/^\s*[-*+]\s+(.+)$/);
-          if (!m) break;
-          const rawItem = m[1].trim();
-          const tm = !ordered ? rawItem.match(/^\[([ xX])\](?:\s+|$)(.*)$/) : null;
-          items.push({
-            rid: `${rid}-i${li++}`,
-            text: tm ? tm[2] : rawItem,
-            task: tm ? (tm[1] !== " " ? "done" : "todo") : "",
-          });
-          i++;
-        }
-        blocks.push({ type: "list", rid, ordered, items });
+      if (listMarker.test(line)) {
+        const rid = msgPrefix + "-b" + bi++;
+        const { items, end } = parseList(lines, i, rid);
+        blocks.push({ type: "list", rid, items });
+        i = end;
         continue;
       }
 
       // Paragraph
-      const pLines = [line.trim()];
+      const pLines = [line.trimStart()];
       i++;
       while (i < lines.length) {
         const nxt = lines[i];
         if (!nxt.trim()) break;
         if (matchFenceOpen(nxt)) break;
-        if (/^\s*(?:#{1,4}\s+|>|[-*+]\s+|\d+[.)]\s+|(?:[-*_]\s*){3,}$|\$\$|\\\[|<details\b)/i.test(nxt)) break;
+        if (listMarker.test(nxt) || horizontalRule.test(nxt) || /^\s*(?:#{1,4}\s+|>|\$\$|\\\[|<details\b)/i.test(nxt)) break;
         if (nxt.includes("|") && i + 1 < lines.length && isTableSepLine(lines[i + 1])) break;
         if (/^\s*(?:\[image:[^\]]+\]\s*)+$/.test(nxt)) break;
-        pLines.push(nxt.trim());
+        pLines.push(nxt.trimStart());
         i++;
       }
-      blocks.push({ type: "paragraph", rid: `${msgPrefix}-b${bi++}`, text: pLines.join(" ") });
+      blocks.push({ type: "paragraph", rid: `${msgPrefix}-b${bi++}`, text: pLines.map((line, index) => {
+        if (index === pLines.length - 1) return line.trimEnd();
+        return /(?: {2,}|(?<!\\)\\)$/.test(line) ? line.replace(/(?: {2,}|\\)$/, "") + "\n" : line.trimEnd() + " ";
+      }).join("") });
     }
 
     if (fileList.length > 0) {
@@ -869,9 +1020,16 @@
      ────────────────────────────────────────────────────────────────────────── */
   const entryIdOf = (e) => String(e?.id || e?.client_id || "").trim();
 
-  function snippetOf(entry) {
-    const raw = String(entry?.text || "").replace(/\r\n?/g, "\n");
-    const clean = stripFencedCodeBlocks(raw, " [code] ")
+  function snippetOf(entry, sanitize = false) {
+    let raw = String(entry?.text || "").replace(/\r\n?/g, "\n");
+    if (entry?.role === "user") {
+      const { body } = stripUserAttachHeader(raw);
+      const sent = window.duomuFileQuotes?.parseSent(body.trimStart());
+      if (sent?.quotes.length) raw = sent.text.trim() || sent.quotes[0].snippet;
+    }
+    raw = stripFencedCodeBlocks(raw, " [code] ");
+    if (sanitize) raw = plainSummary(raw);
+    const clean = raw
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
       .replace(/[#>*`*_~]/g, "")
       .replace(/\s+/g, " ")
@@ -951,7 +1109,8 @@
     const defaultMultiIds = candidates.map(entryIdOf).filter((id) => defaultMultiSet.has(id));
 
     const topicRaw = String(ctx?.topic || ctx?.thread?.title || target.topic || "").trim();
-    const fallbackTopic = snippetOf(byId.get(withQIds[0]) || target);
+    const topicEntry = byId.get(withQIds[0]) || target;
+    const fallbackTopic = snippetOf(topicEntry);
     const topic = topicRaw || (fallbackTopic && fallbackTopic !== "…" ? fallbackTopic : tx("shareCard.defaultTopic", "对话摘录"));
 
     return {
@@ -963,6 +1122,7 @@
       replyOnlyIds: [targetId],
       defaultMultiIds,
       topic,
+      topicEntry: topicRaw ? null : topicEntry,
       assistantName: String(ctx?.assistantName || "Duomu").trim() || "Duomu",
       userLabel: String(ctx?.userLabel || tx("shareCard.userSelf", "我")).trim() || tx("shareCard.userSelf", "我"),
       msgEl: ctx?.msgEl || null,
@@ -1066,6 +1226,7 @@
       const role = e.role === "user" ? "user" : "collie";
       const parsed = parseMessageBlocks(e, entryIdOf(e) || `m${idx}`, {
         maxCodeLines: scopeMode === "block" ? MAX_BLOCK_CODE_LINES : MAX_CODE_LINES,
+        hideUser: opts.hideUser,
       });
       let blocks = parsed;
       if (scopeMode === "block") {
@@ -1088,7 +1249,7 @@
     }
     const latest = bundle.byId.get(ids[ids.length - 1]) || bundle.target;
     return {
-      topic: bundle.topic,
+      topic: opts.sanitize && bundle.topicEntry ? snippetOf(bundle.topicEntry, true) : bundle.topic,
       dateText: opts.hideUser ? "" : formatTimestamp(latest?.at),
       showEyebrow: opts.showEyebrow !== false && (opts.includeDeleted || !deletedIds.has("eyebrow")),
       hideUser: !!opts.hideUser,
@@ -1322,8 +1483,13 @@
     return mediaTypeTitle(blk.mediaKind || blk.type, "");
   }
 
+  function plainSummary(raw) {
+    const plain = sanitizePlainText(raw, true);
+    return sanitizePlainText(tokenizeInline(plain, true).map((token) => token.text ?? " ").join(""), true);
+  }
+
   function removedStubHtml(rid, summary, san) {
-    const plain = sanitizePlainText(String(summary || ""), san).replace(/\s+/g, " ").trim();
+    const plain = (san ? plainSummary(summary) : String(summary || "")).replace(/\s+/g, " ").trim();
     const chars = Array.from(plain);
     const short = chars.length > 18 ? chars.slice(0, 18).join("") + "…" : plain;
     return `<div class="sc-removed-stub" data-restore-id="${esc(rid)}" tabindex="0" role="button">
@@ -1337,7 +1503,10 @@
     const red = model.redactedIds;
     const del = model.deletedIds || new Set();
     const trim = model.editMode === "trim";
-    if (blk.rid && del.has(blk.rid)) return trim ? removedStubHtml(blk.rid, blockSummary(blk), san) : "";
+    if (blk.rid && del.has(blk.rid)) {
+      const summary = san && blk.type === "image" ? tx("shareCard.imageLabel", "图片") : blockSummary(blk);
+      return trim ? removedStubHtml(blk.rid, summary, san) : "";
+    }
     const rAttr = (rid) => {
       const isR = red.has(rid);
       return `data-rid="${esc(rid)}" tabindex="0" role="button" aria-pressed="${isR}" data-trim-tip="${esc(tx("shareCard.trimHoverTip", "点击移除"))}"${isR ? ` data-redact-label="${esc(redactLabel())}"` : ""}`;
@@ -1385,29 +1554,42 @@
       </aside>`;
     }
     if (blk.type === "quote") {
-      return `<blockquote class="${rCls(blk.rid, "sc-quote")}" ${rAttr(blk.rid)}>${renderInlineHtml(blk.text, san)}</blockquote>`;
+      const title = blk.title ? '<div class="sc-quote-source">' + esc(sanitizePlainText(blk.title, san)) + '</div>' : "";
+      const note = blk.note ? '<div class="sc-quote-note">' + renderInlineHtml(quoteNote(blk), san) + '</div>' : "";
+      return '<blockquote class="' + rCls(blk.rid, "sc-quote") + '" ' + rAttr(blk.rid) + '>' + title
+        + '<div>' + renderInlineHtml(blk.text, san) + '</div>' + note + '</blockquote>';
     }
     if (blk.type === "list") {
-      const hasTask = blk.items.some((it) => it.task);
-      const tag = blk.ordered ? "ol" : "ul";
-      return `<${tag} class="sc-list${hasTask ? " is-task" : ""}">${blk.items.map((it) => {
-        if (del.has(it.rid)) return trim ? `<li class="sc-removed-cell">${removedStubHtml(it.rid, blockSummary(it), san)}</li>` : "";
-        return it.task
-          ? `<li class="${rCls(it.rid, "sc-task-row")}" ${rAttr(it.rid)}><span class="sc-task-box${it.task === "done" ? " is-done" : ""}" aria-hidden="true">${it.task === "done" ? "✓" : ""}</span><span>${renderInlineHtml(it.text, san)}</span></li>`
-          : `<li class="${rCls(it.rid)}" ${rAttr(it.rid)}>${renderInlineHtml(it.text, san)}</li>`;
-      }).join("")}</${tag}>`;
+      return '<ul class="sc-list">' + blk.items.map((it) => {
+        if (del.has(it.rid)) return trim ? '<li class="sc-removed-cell">' + removedStubHtml(it.rid, blockSummary(it), san) + '</li>' : "";
+        const marker = it.task
+          ? '<span class="sc-task-box' + (it.task === "done" ? " is-done" : "") + '" aria-hidden="true">' + (it.task === "done" ? "✓" : "") + '</span>'
+          : '<span class="sc-list-marker' + (it.marker ? "" : " is-bullet") + '" aria-hidden="true">' + esc(it.marker) + '</span>';
+        return '<li class="' + rCls(it.rid, "sc-list-row") + '" ' + rAttr(it.rid)
+          + ' style="--sc-list-indent:' + Math.min(8, it.depth) * listIndentStep + 'px">'
+          + marker + '<span>' + renderInlineHtml(it.text, san) + '</span></li>';
+      }).join("") + '</ul>';
     }
     if (blk.type === "table") {
-      return `<div class="sc-table-wrap"><table class="sc-table">
-        <thead><tr>${blk.headers.map((h) => `<th>${renderInlineHtml(h, san)}</th>`).join("")}</tr></thead>
-        <tbody>${blk.rows.map((r) => {
-          if (del.has(r.rid)) return trim ? `<tr class="sc-removed-cell"><td colspan="${Math.max(1, blk.headers.length)}">${removedStubHtml(r.rid, blockSummary(r), san)}</td></tr>` : "";
-          return `<tr class="${rCls(r.rid)}" ${rAttr(r.rid)}>${r.cells.map((c, ci) => `<td>${shouldMaskTableCell(blk, r, ci, san) ? `<span class="sc-sens-mask" aria-label="masked">•••</span>` : renderInlineHtml(c, san)}</td>`).join("")}</tr>`;
-        }).join("")}
-        </tbody>
-      </table></div>`;
+      const cell = (tag, text, ci) => '<' + tag + (tag === "th" ? ' scope="col"' : "")
+        + ' style="text-align:' + blk.align[ci] + '">' + text + '</' + tag + '>';
+      const head = blk.align.map((_, ci) => cell("th", renderInlineHtml(blk.headers[ci], san), ci)).join("");
+      const rows = blk.rows.map((r) => {
+        if (del.has(r.rid)) {
+          if (!trim) return "";
+          const summary = r.cells.map((value, ci) => shouldMaskTableCell(blk, r, ci, san) ? "•••" : value).join(" · ");
+          return '<tr class="sc-removed-cell"><td colspan="' + blk.align.length
+            + '">' + removedStubHtml(r.rid, summary, san) + '</td></tr>';
+        }
+        const cells = blk.align.map((_, ci) => cell("td", shouldMaskTableCell(blk, r, ci, san)
+          ? '<span class="sc-sens-mask" aria-label="masked">•••</span>' : renderInlineHtml(r.cells[ci], san), ci)).join("");
+        return '<tr class="' + rCls(r.rid) + '" ' + rAttr(r.rid) + '>' + cells + '</tr>';
+      }).join("");
+      return '<div class="sc-table-wrap"><table class="sc-table"><thead><tr>' + head
+        + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
     }
     if (blk.type === "code") {
+      const highlighted = highlightedFenceLines(blk, san);
       const diffHtml = blk.diff
         ? `<span class="sc-diff-stat"><span class="sc-diff-add">+${blk.diff.added}</span><span class="sc-diff-del">−${blk.diff.removed}</span></span>`
         : "";
@@ -1417,7 +1599,7 @@
           if (del.has(ln.rid)) return trim ? `<div class="sc-code-removed">${removedStubHtml(ln.rid, `L${idx + 1}: ${blockSummary(ln)}`, san)}</div>` : "";
           return `<div class="${rCls(ln.rid, "sc-code-line")}" ${rAttr(ln.rid)}>
             <span class="sc-code-ln">${idx + 1}</span>
-            <span>${renderCodeLineHtml(ln.text, san) || " "}</span>
+            <span>${highlighted[idx] || " "}</span>
           </div>`;
         }).join("")}</div>
         ${blk.omittedLines > 0 ? `<div class="sc-code-more">${esc(tx("shareCard.codeOmitted", "其余 {n} 行已省略", { n: blk.omittedLines }))}</div>` : ""}
@@ -1437,6 +1619,11 @@
       const title = mediaTypeTitle(blk.mediaKind, safeTitle);
       const badge = blk.mediaKind.toUpperCase();
       const captured = !red.has(blk.rid) ? lookupCapturedMedia(mediaMap, blk.mediaKey, san) : null;
+      if (blk.mediaKind === "svg" && captured?.src) {
+        return `<div class="${rCls(blk.rid)}" ${rAttr(blk.rid)}>
+          <img class="sc-media-preview sc-svg-preview" src="${esc(captured.src)}" alt="${esc(title)}">
+        </div>`;
+      }
       return `<div class="${rCls(blk.rid, "sc-media-card")}" ${rAttr(blk.rid)}>
         <div class="sc-media-head"><span>${esc(title)}</span><span class="sc-media-badge">${esc(badge)}</span></div>
         ${captured?.src
@@ -1470,7 +1657,7 @@
       ${model.showEyebrow
         ? (del.has("eyebrow") && trim
           ? removedStubHtml("eyebrow", model.topic, model.sanitize)
-          : `<div class="sc-blk sc-eyebrow${red.has("eyebrow") ? " is-redacted" : ""}" data-rid="eyebrow" tabindex="0" role="button" aria-pressed="${red.has("eyebrow")}" data-trim-tip="${esc(tx("shareCard.trimHoverTip", "点击移除"))}"${red.has("eyebrow") ? ` data-redact-label="${esc(redactLabel())}"` : ""}><span class="sc-eyebrow-dot" aria-hidden="true"></span><span>${renderInlineHtml(model.topic, model.sanitize)}</span></div>`)
+          : `<div class="sc-blk sc-eyebrow${red.has("eyebrow") ? " is-redacted" : ""}" data-rid="eyebrow" tabindex="0" role="button" aria-pressed="${red.has("eyebrow")}" data-trim-tip="${esc(tx("shareCard.trimHoverTip", "点击移除"))}"${red.has("eyebrow") ? ` data-redact-label="${esc(redactLabel())}"` : ""}><span>${renderInlineHtml(model.topic, model.sanitize)}</span></div>`)
         : "<span></span>"}
       ${model.dateText ? `<span class="sc-card-date">${esc(model.dateText)}</span>` : ""}
     </header>` : "";
@@ -1479,7 +1666,8 @@
       if (!msg.blocks.length && !trim) return "";
       if (msg.role === "user") {
         const meta = !model.hideUser ? `<div class="sc-msg-meta"><span class="sc-msg-meta-who">${esc(msg.author)}</span>${msg.time ? `<span>${esc(msg.time)}</span>` : ""}</div>` : "";
-        return `<section class="sc-msg-user">${meta}<div class="sc-user-bubble">${msg.blocks.map((b) => buildDomBlockHtml(b, model, mediaMap)).join("")}</div></section>`;
+        const stamp = pal.page ? `<span class="sc-question-stamp">${esc(tx("shareCard.questionStamp", "问"))}</span>` : "";
+        return `<section class="sc-msg-user">${meta}${stamp}<div class="sc-user-bubble">${msg.blocks.map((b) => buildDomBlockHtml(b, model, mediaMap)).join("")}</div></section>`;
       }
       return `<section class="sc-msg-duomu">
         ${model.scopeMode === "block" ? "" : `<div class="sc-duomu-head">
@@ -1492,14 +1680,7 @@
     }).join("");
 
     const footHtml = model.showStamp ? `<footer class="sc-brand-foot">
-      <div class="sc-brand-left">
-        <span class="sc-brand-mark">${duomuMarkSvg(pal.fg)}</span>
-        <div>
-          <div class="sc-brand-name">Duomu</div>
-          <div class="sc-brand-sub">${esc(tx("shareCard.brandTagline", "本地优先 · 离线绘制"))}</div>
-        </div>
-      </div>
-      <span class="sc-brand-sub">${esc(tx("shareCard.localBadge", "纯本地生成"))}</span>
+      <span class="sc-brand-mark">${duomuMarkSvg(pal.fg2)}</span><span>Duomu</span>
     </footer>` : "";
 
     return `${headHtml}<div class="sc-msg-list">${bodyHtml}</div>${footHtml}`;
@@ -1567,12 +1748,17 @@
     return ctx.measureText(String(str ?? "")).width;
   }
 
+  function inlineWidth(line) {
+    return line.reduce((width, seg) => width + seg.w + (["code", "kbd", "masked"].includes(seg.kind) ? 2 : 0), 0);
+  }
+
   function tokenFont(tok, baseSize, baseWeight, pal) {
-    if (tok.kind === "code" || tok.kind === "kbd") return `400 ${Math.max(11, baseSize - 1.5)}px ${pal.mono}`;
-    if (tok.kind === "masked") return `500 11px ${pal.mono}`;
-    if (tok.kind === "bold") return `600 ${baseSize}px ${pal.sans}`;
-    if (tok.kind === "italic") return `italic ${baseWeight} ${baseSize}px ${pal.sans}`;
-    return `${baseWeight} ${baseSize}px ${pal.sans}`;
+    if (tok.kind === "masked") return "500 11px " + pal.mono;
+    const weight = hasInlineStyle(tok, "bold") ? Math.max(600, baseWeight) : baseWeight;
+    const slant = hasInlineStyle(tok, "italic") ? "italic " : "";
+    const mono = tok.kind === "code" || tok.kind === "kbd";
+    const size = mono ? Math.max(11, baseSize - 1.5) : baseSize;
+    return slant + weight + " " + size + "px " + (mono ? pal.mono : pal.sans);
   }
 
   function layoutInlineTokens(ctx, tokens, maxW, baseSize, baseWeight, pal) {
@@ -1580,17 +1766,21 @@
     let cur = [];
     let curW = 0;
 
-    const pushLine = () => {
+    const pushLine = (nextWidth = Infinity) => {
+      const last = cur.at(-1);
+      const carry = cur.length > 1 && /^[（［｛《〈「『【〔]$/.test(last.text) && last.w + nextWidth <= maxW;
+      if (carry) cur.pop();
       lines.push(cur);
-      cur = [];
-      curW = 0;
+      cur = carry ? [last] : [];
+      curW = carry ? last.w : 0;
     };
 
     for (const tok of tokens) {
+      if (tok.kind === "break") { pushLine(); continue; }
       if (tok.kind === "masked") {
         ctx.font = tokenFont(tok, baseSize, baseWeight, pal);
         const w = measureTextW(ctx, "•••") + 12;
-        if (cur.length && curW + w > maxW) pushLine();
+        if (cur.length && curW + w + 2 > maxW) pushLine();
         cur.push({ ...tok, w });
         curW += w + 2;
         continue;
@@ -1598,17 +1788,18 @@
       if (tok.kind === "code" || tok.kind === "kbd") {
         ctx.font = tokenFont(tok, baseSize, baseWeight, pal);
         const rawW = measureTextW(ctx, tok.text) + 10;
-        if (rawW <= maxW) {
-          if (cur.length && curW + rawW > maxW) pushLine();
+        if (rawW + 2 <= maxW) {
+          if (cur.length && curW + rawW + 2 > maxW) pushLine(rawW + 2);
           cur.push({ ...tok, w: rawW });
           curW += rawW + 2;
           continue;
         }
         // Long inline code: split cleanly by character so it never overflows
+        if (cur.length && curW + measureTextW(ctx, Array.from(tok.text)[0]) + 12 > maxW) pushLine();
         let seg = "";
         for (const ch of tok.text) {
           const next = seg + ch;
-          if (seg && curW + measureTextW(ctx, next) + 10 > maxW) {
+          if (seg && curW + measureTextW(ctx, next) + 12 > maxW) {
             cur.push({ ...tok, text: seg, w: measureTextW(ctx, seg) + 10 });
             pushLine();
             seg = ch;
@@ -1628,11 +1819,18 @@
       ctx.font = tokenFont(tok, baseSize, baseWeight, pal);
       const pieces = String(tok.text || "").match(/[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]|\s+|[^\s\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]+/g) || [];
       for (const piece of pieces) {
-        if (piece === "\n") { pushLine(); continue; }
         const pw = measureTextW(ctx, piece);
         if (cur.length && curW + pw > maxW) {
           if (/^\s+$/.test(piece)) continue;
-          pushLine();
+          const prev = cur.at(-1);
+          const carry = /^[、。，；：！？％）］｝》〉」』】〕]/.test(piece) &&
+            cur.length > 1 && prev.text.trim() && inlineWidth([prev]) + pw <= maxW;
+          if (carry) cur.pop();
+          pushLine(carry ? Infinity : pw);
+          if (carry) {
+            cur.push(prev);
+            curW = inlineWidth(cur);
+          }
         }
         if (pw <= maxW) {
           cur.push({ ...tok, text: piece, w: pw });
@@ -1695,21 +1893,29 @@
           ctx.fillText(seg.text, cx + 5, baseY);
           cx += seg.w + 2;
         } else {
-          if (seg.kind === "mark") {
+          if (hasInlineStyle(seg, "mark")) {
             ctx.fillStyle = pal.attnSoft;
             ctx.fillRect(cx, baseY - baseSize * 0.88, seg.w, baseSize * 1.15);
           }
           ctx.fillStyle = fgColor;
           ctx.fillText(seg.text, cx, baseY);
-          if (seg.kind === "strike") {
-            ctx.strokeStyle = fgColor;
-            ctx.lineWidth = 1;
+          cx += seg.w;
+        }
+        const strike = hasInlineStyle(seg, "strike");
+        const link = hasInlineStyle(seg, "link");
+        if (strike || link) {
+          const pill = seg.kind === "code" || seg.kind === "kbd";
+          const end = cx - (pill ? 7 : 0);
+          const start = end - seg.w + (pill ? 10 : 0);
+          ctx.strokeStyle = fgColor;
+          ctx.lineWidth = 1;
+          for (const lineY of [strike ? baseY - baseSize * 0.3 : null, link ? baseY + 2 : null]) {
+            if (lineY === null) continue;
             ctx.beginPath();
-            ctx.moveTo(cx, baseY - baseSize * 0.3);
-            ctx.lineTo(cx + seg.w, baseY - baseSize * 0.3);
+            ctx.moveTo(start, lineY);
+            ctx.lineTo(end, lineY);
             ctx.stroke();
           }
-          cx += seg.w;
         }
       }
     }
@@ -1734,6 +1940,48 @@
     return out;
   }
 
+  const highlighter = window.duomuHighlight?.createHighlighter(esc);
+
+  function highlightedFenceLines(block, sanitize) {
+    if (!block.lines.length) return [];
+    const safe = block.lines.map((line) => sanitizePlainText(line.text, sanitize));
+    const lang = highlighter?.detectCodeLang(block.lang);
+    if (!lang) return block.lines.map((line) => renderCodeLineHtml(line.text, sanitize));
+    const markup = highlighter.highlightCode(safe.join("\n"), lang.id);
+    return highlighter.splitHighlightedLines(markup).map((line, index) => (
+      safe[index] === block.lines[index].text ? line : renderCodeLineHtml(block.lines[index].text, sanitize)
+    ));
+  }
+
+  function wrapCodeRuns(ctx, markup, maxW) {
+    // The local highlighter only emits balanced spans and escaped source text.
+    const lines = [[]];
+    const styles = [];
+    let width = 0, column = 0;
+    for (const token of markup.match(/<[^>]*>|[^<]+/g) || []) {
+      if (token.startsWith("</")) {
+        styles.pop();
+      } else if (token.startsWith("<")) {
+        styles.push(/^<span class="hl-([a-z-]+)">/.exec(token)?.[1]);
+      } else {
+        for (const char of window.duomuMarkdown.unesc(token)) {
+          const text = char === "\t" ? " ".repeat(4 - column % 4) : char;
+          const w = measureTextW(ctx, text);
+          if (width && width + w > maxW) {
+            lines.push([]);
+            width = 0;
+          }
+          const runs = lines.at(-1), style = styles.at(-1);
+          if (runs.length && runs.at(-1).style === style) runs.at(-1).text += text;
+          else runs.push({ text, style });
+          column += text.length;
+          width += w;
+        }
+      }
+    }
+    return lines;
+  }
+
   function calloutToneColor(tone, pal) {
     if (tone === "tip") return pal.ok;
     if (tone === "important") return pal.hlFn;
@@ -1742,9 +1990,48 @@
     return pal.pin;
   }
 
+  const quoteInset = 12;
+  const quotePad = 6;
+  const quoteSourceLineH = 17;
+  const quoteLineH = 21;
+
+  function quoteNote(block) {
+    return tx("cite.note", "意见：{note}", { note: block.note });
+  }
+
+  function layoutQuote(ctx, block, maxW, pal, san) {
+    const width = maxW - quoteInset - quotePad;
+    const title = block.title
+      ? layoutInlineTokens(ctx, splitSensitiveSegments(block.title, san), width, 12, 600, pal)
+      : [];
+    const body = layoutInlineTokens(ctx, tokenizeInline(block.text, san), width, 13.5, 400, pal);
+    const note = block.note ? layoutInlineTokens(ctx, tokenizeInline(quoteNote(block), san), width, 12, 400, pal) : [];
+    const h = quotePad * 2 + title.length * quoteSourceLineH + body.length * quoteLineH + note.length * quoteSourceLineH;
+    return { title, body, note, h };
+  }
+
+  function paintQuote(ctx, block, x, y, w, pal, isUser = false) {
+    const fg = isUser ? pal.userFg : pal.fg2;
+    if (block.title.length && !isUser) {
+      roundRectPath(ctx, x, y, w, block.h, 5 * pal.round);
+      ctx.fillStyle = pal.bg2;
+      ctx.fill();
+    }
+    ctx.fillStyle = pal.line2;
+    ctx.fillRect(x, y + quotePad, 2, block.h - quotePad * 2);
+    const textX = x + quoteInset;
+    let textY = y + quotePad;
+    paintInlineLines(ctx, block.title, textX, textY, quoteSourceLineH, 12, 600, fg, pal, { isUser });
+    textY += block.title.length * quoteSourceLineH;
+    paintInlineLines(ctx, block.body, textX, textY, quoteLineH, 13.5, 400, fg, pal, { isUser });
+    textY += block.body.length * quoteLineH;
+    paintInlineLines(ctx, block.note, textX, textY, quoteSourceLineH, 12, 400, fg, pal, { isUser });
+  }
+
   function layoutCardCanvas(ctx, model, pal, mediaMap = null) {
     const cardW = normalizeCardWidth(model.cardWidth);
-    const innerW = cardW - CARD_PAD_X * 2;
+    const padX = pal.page ? Math.round(cardW * 0.05 + 10) : CARD_PAD_X;
+    const innerW = cardW - padX * 2;
     const ops = [];
     let y = CARD_PAD_TOP;
     const san = model.sanitize;
@@ -1759,7 +2046,7 @@
         ctx.font = `400 11.5px ${pal.sans}`;
         dateW = measureTextW(ctx, model.dateText) + 12;
       }
-      const topicMaxW = Math.max(120, innerW - dateW - 14);
+      const topicMaxW = Math.max(120, innerW - dateW);
       if (model.showEyebrow) {
         topicLines = layoutInlineTokens(ctx, tokenizeInline(model.topic, san), topicMaxW, 13, 600, pal).slice(0, 2);
       }
@@ -1775,7 +2062,7 @@
         topicMaxW,
       });
       y += headH + 14;
-      ops.push({ kind: "divider", y: y - 6 });
+      ops.push({ kind: "divider", y: y - 6, double: pal.page });
       y += 6;
     }
 
@@ -1789,9 +2076,11 @@
           ops.push({ kind: "user-meta", y, author: msg.author, time: msg.time });
           y += 18;
         }
-        const bubbleMaxW = Math.round(innerW * 0.88);
-        const padX = 15, padY = 10;
-        const textMaxW = bubbleMaxW - padX * 2;
+        const stampSpace = 32;
+        const bubbleMaxW = pal.page ? innerW - stampSpace : Math.round(innerW * 0.88);
+        const bubblePadX = pal.page ? 0 : 15;
+        const padY = pal.page ? 0 : 10;
+        const textMaxW = bubbleMaxW - bubblePadX * 2;
         const innerOps = [];
         let by = 0;
         let maxLineW = 0;
@@ -1804,10 +2093,15 @@
             maxLineW = Math.max(maxLineW, w);
             innerOps.push({ kind: "user-attach", y: by, h: 24, w, label, redacted: red.has(blk.rid) });
             by += 24;
+          } else if (blk.type === "quote") {
+            const quote = layoutQuote(ctx, blk, textMaxW, pal, san);
+            maxLineW = textMaxW;
+            innerOps.push({ ...quote, kind: "user-quote", y: by, redacted: red.has(blk.rid) });
+            by += quote.h;
           } else {
             const lines = layoutInlineTokens(ctx, tokenizeInline(blk.text, san), textMaxW, 14, 400, pal);
             for (const ln of lines) {
-              const lw = ln.reduce((acc, s) => acc + s.w, 0);
+              const lw = inlineWidth(ln);
               maxLineW = Math.max(maxLineW, lw);
             }
             const h = Math.max(22, lines.length * 22);
@@ -1815,10 +2109,14 @@
             by += h;
           }
         }
-        const bw = Math.min(bubbleMaxW, Math.max(120, Math.ceil(maxLineW) + padX * 2));
+        const bw = pal.page ? bubbleMaxW : Math.min(bubbleMaxW, Math.max(120, Math.ceil(maxLineW) + bubblePadX * 2));
         const bh = by + padY * 2;
-        ops.push({ kind: "user-bubble", y, x: CARD_PAD_X + innerW - bw, w: bw, h: bh, padX, padY, innerOps });
+        ops.push({ kind: "user-bubble", y, x: pal.page ? padX + stampSpace : padX + innerW - bw, w: bw, h: bh, padX: bubblePadX, padY, innerOps });
         y += bh;
+        if (pal.page) {
+          y += 12;
+          ops.push({ kind: "divider", y });
+        }
         continue;
       }
 
@@ -1869,7 +2167,7 @@
               const noteLines = it.note ? layoutInlineTokens(ctx, tokenizeInline(it.note, san), tileW - 20, 11, 400, pal).slice(0, 2) : [];
               const th = 16 + nameLines.length * 16 + valLines.length * 22 + (noteLines.length ? noteLines.length * 15 + 3 : 0);
               if (th > rowH) rowH = th;
-              return { x: CARD_PAD_X + ci * (tileW + gap), w: tileW, nameLines, valLines, noteLines, tone: it.tone, redacted: red.has(it.rid) };
+              return { x: padX + ci * (tileW + gap), w: tileW, nameLines, valLines, noteLines, tone: it.tone, redacted: red.has(it.rid) };
             });
             rows.push({ y, h: rowH, tiles });
             y += rowH + (k + cols < blk.items.length ? gap : 0);
@@ -1885,8 +2183,8 @@
             const label = tx(k, zh);
             ctx.font = `600 12.5px ${pal.sans}`;
             const lblW = measureTextW(ctx, label) + 10;
-            const textX = CARD_PAD_X + 26 + lblW;
-            const textMaxW = Math.max(120, CARD_PAD_X + innerW - textX);
+            const textX = padX + 26 + lblW;
+            const textMaxW = Math.max(120, padX + innerW - textX);
             const lines = layoutInlineTokens(ctx, tokenizeInline(st.text, san), textMaxW, 13.5, 400, pal);
             const sh = Math.max(24, lines.length * 21);
             stepOps.push({ y, h: sh, state: st.state, label, lblW, textX, lines, redacted: red.has(st.rid) });
@@ -1907,39 +2205,32 @@
           continue;
         }
         if (blk.type === "quote") {
-          const lines = layoutInlineTokens(ctx, tokenizeInline(blk.text, san), innerW - 16, 14, 400, pal);
-          const h = Math.max(24, lines.length * 22 + 4);
-          ops.push({ kind: "quote", y, h, lines, redacted: red.has(blk.rid) });
-          y += h;
+          const quote = layoutQuote(ctx, blk, innerW, pal, san);
+          ops.push({ ...quote, kind: "quote", y, redacted: red.has(blk.rid) });
+          y += quote.h;
           continue;
         }
         if (blk.type === "list") {
           const listOps = [];
-          for (let li = 0; li < blk.items.length; li++) {
-            const it = blk.items[li];
-            const indent = it.task ? 22 : 18;
+          for (const [li, it] of blk.items.entries()) {
+            const offset = Math.min(8, it.depth) * listIndentStep;
+            ctx.font = "500 13.5px " + pal.sans;
+            const markerW = it.marker ? measureTextW(ctx, it.marker) : 0;
+            const indent = offset + (it.task ? 22 : Math.max(18, markerW + 8));
             const lines = layoutInlineTokens(ctx, tokenizeInline(it.text, san), innerW - indent, 14, 400, pal);
             const h = Math.max(22, lines.length * 22);
-            listOps.push({
-              y,
-              h,
-              indent,
-              marker: blk.ordered ? `${li + 1}.` : "•",
-              task: it.task,
-              lines,
-              redacted: red.has(it.rid),
-            });
-            y += h + (li < blk.items.length - 1 ? 5 : 0);
+            listOps.push({ y, h, offset, indent, marker: it.marker, task: it.task, lines, redacted: red.has(it.rid) });
+            y += h + (li < blk.items.length - 1 ? 4 : 0);
           }
           ops.push({ kind: "list", items: listOps });
           continue;
         }
         if (blk.type === "table") {
-          const colCount = Math.max(1, blk.headers.length, ...blk.rows.map((r) => r.cells.length));
+          const colCount = blk.align.length;
           const colW = innerW / colCount;
-          const cellPadX = 9, cellPadY = 7;
+          const cellPadX = Math.min(9, colW / 6), cellPadY = 7;
           const headCells = Array.from({ length: colCount }, (_, ci) => (
-            layoutInlineTokens(ctx, tokenizeInline(blk.headers[ci] || "", san), Math.max(36, colW - cellPadX * 2), 12.5, 600, pal)
+            layoutInlineTokens(ctx, tokenizeInline(blk.headers[ci] || "", san), colW - cellPadX * 2, 12.5, 600, pal)
           ));
           const headH = Math.max(28, Math.max(...headCells.map((ls) => ls.length)) * 18 + cellPadY * 2);
           const startY = y;
@@ -1950,13 +2241,13 @@
               const tokens = shouldMaskTableCell(blk, r, ci, san)
                 ? [{ kind: "masked", text: "•••" }]
                 : tokenizeInline(r.cells[ci] || "", san);
-              return layoutInlineTokens(ctx, tokens, Math.max(36, colW - cellPadX * 2), 12.5, 400, pal);
+              return layoutInlineTokens(ctx, tokens, colW - cellPadX * 2, 12.5, 400, pal);
             });
             const rh = Math.max(28, Math.max(...rCells.map((ls) => ls.length)) * 18 + cellPadY * 2);
             rowOps.push({ y, h: rh, cells: rCells, redacted: red.has(r.rid) });
             y += rh;
           }
-          ops.push({ kind: "table", y: startY, h: y - startY, colCount, colW, cellPadX, cellPadY, headH, headCells, rows: rowOps });
+          ops.push({ kind: "table", y: startY, h: y - startY, colCount, colW, cellPadX, cellPadY, headH, headCells, align: blk.align, rows: rowOps });
           continue;
         }
         if (blk.type === "code") {
@@ -1964,13 +2255,13 @@
           const headH = 28;
           y += headH + 8;
           const codeFont = `400 12px ${pal.mono}`;
-          const codeX = CARD_PAD_X + 42;
+          const codeX = padX + 42;
           const codeMaxW = innerW - 52;
           const lineOps = [];
-          for (let li = 0; li < blk.lines.length; li++) {
-            const ln = blk.lines[li];
-            const display = san ? splitSensitiveSegments(ln.text, true).map((s) => s.text).join("") : ln.text;
-            const wrapped = wrapMonoLine(ctx, display, codeMaxW, codeFont);
+          const highlighted = highlightedFenceLines(blk, san);
+          for (const [li, ln] of blk.lines.entries()) {
+            ctx.font = codeFont;
+            const wrapped = wrapCodeRuns(ctx, highlighted[li], codeMaxW);
             const lh = wrapped.length * 18;
             lineOps.push({ y, h: lh, num: li + 1, wrapped, redacted: red.has(ln.rid) });
             y += lh;
@@ -2021,11 +2312,17 @@
             : null;
           let drawW = 0, drawH = 0;
           if (captured?.img && captured.width > 0 && captured.height > 0) {
-            const maxImgW = innerW - 24;
+            const vector = blk.mediaKind === "svg";
+            const maxImgW = vector ? innerW : innerW - 24;
             const maxImgH = model.scopeMode === "block" && blk.mediaKind === "mermaid" ? 720 : 260;
             const ratio = Math.min(maxImgW / captured.width, maxImgH / captured.height, 1);
-            drawW = Math.max(40, Math.round(captured.width * ratio));
-            drawH = Math.max(32, Math.round(captured.height * ratio));
+            drawW = Math.max(vector ? 1 : 40, Math.round(captured.width * ratio));
+            drawH = Math.max(vector ? 1 : 32, Math.round(captured.height * ratio));
+          }
+          if (blk.mediaKind === "svg" && drawH > 0) {
+            ops.push({ kind: "svg", y, w: drawW, h: drawH, captured, fallback: mediaFallbackText("svg") });
+            y += drawH;
+            continue;
           }
           const h = drawH > 0 ? 44 + drawH : 68;
           ops.push({
@@ -2054,16 +2351,16 @@
     // 3. Brand footer
     if (model.showStamp) {
       y += 18;
-      ops.push({ kind: "divider", y });
+      ops.push({ kind: "divider", y, double: pal.page });
       y += 12;
-      ops.push({ kind: "footer", y, h: 28 });
-      y += 28;
+      ops.push({ kind: "footer", y });
+      y += 16;
     }
 
     const cardH = Math.ceil(y + CARD_PAD_BOT);
-    const totalW = cardW + STAGE_PAD * 2;
-    const totalH = cardH + STAGE_PAD * 2;
-    return { ops, cardW, cardH, totalW, totalH };
+    const totalW = cardW + pal.stagePad * 2;
+    const totalH = cardH + pal.stagePad * 2;
+    return { ops, cardW, cardH, totalW, totalH, padX };
   }
 
   function pickSafeScale(totalW, totalH, desired = 2) {
@@ -2094,39 +2391,38 @@
 
     // Stage background
     ctx.fillStyle = pal.stageBg;
+    if (pal.stageStops && ctx.createLinearGradient) {
+      const wash = ctx.createLinearGradient(0, 0, layout.totalW, layout.totalH);
+      pal.stageStops.forEach((color, i) => wash.addColorStop(i, color));
+      ctx.fillStyle = wash;
+    }
     ctx.fillRect(0, 0, layout.totalW, layout.totalH);
 
     // Card surface
     ctx.save();
-    ctx.translate(STAGE_PAD, STAGE_PAD);
-    const cardRadius = Math.round(16 * pal.round);
+    ctx.translate(pal.stagePad, pal.stagePad);
+    const cardRadius = pal.stagePad ? 14 : 0;
     roundRectPath(ctx, 0, 0, layout.cardW, layout.cardH, cardRadius);
     ctx.fillStyle = pal.cardBg;
     ctx.fill();
     ctx.strokeStyle = pal.line;
     ctx.lineWidth = 1;
-    ctx.stroke();
+    if (pal.stagePad) ctx.stroke();
 
-    const innerW = layout.cardW - CARD_PAD_X * 2;
+    const { padX } = layout;
+    const innerW = layout.cardW - padX * 2;
 
     for (const op of layout.ops) {
       if (op.kind === "divider") {
-        ctx.strokeStyle = pal.line;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(CARD_PAD_X, op.y + 0.5);
-        ctx.lineTo(CARD_PAD_X + innerW, op.y + 0.5);
-        ctx.stroke();
+        ctx.fillStyle = op.double ? pal.fg2 : pal.line;
+        ctx.fillRect(padX, op.y, innerW, op.double ? 1.5 : 1);
+        if (op.double) ctx.fillRect(padX, op.y + 4, innerW, 0.5);
       } else if (op.kind === "header") {
         if (op.showEyebrow) {
           if (op.redacted) {
-            drawRedactedBox(ctx, CARD_PAD_X, op.y, Math.min(innerW, op.topicMaxW + 14), op.h, pal, 6 * pal.round);
+            drawRedactedBox(ctx, padX, op.y, Math.min(innerW, op.topicMaxW), op.h, pal, 6 * pal.round);
           } else {
-            ctx.fillStyle = pal.accent;
-            ctx.beginPath();
-            ctx.arc(CARD_PAD_X + 4, op.y + 10, 3.5, 0, Math.PI * 2);
-            ctx.fill();
-            paintInlineLines(ctx, op.topicLines, CARD_PAD_X + 14, op.y, 19, 13, 600, pal.fg2, pal);
+            paintInlineLines(ctx, op.topicLines, padX, op.y, 19, 13, 600, pal.fg, pal);
           }
         }
         if (op.dateText) {
@@ -2134,21 +2430,33 @@
           ctx.fillStyle = pal.fg3;
           ctx.textAlign = "right";
           ctx.textBaseline = "alphabetic";
-          ctx.fillText(op.dateText, CARD_PAD_X + innerW, op.y + 14);
+          ctx.fillText(op.dateText, padX + innerW, op.y + 14);
           ctx.textAlign = "left";
         }
       } else if (op.kind === "user-meta") {
         ctx.font = `500 11.5px ${pal.sans}`;
         ctx.fillStyle = pal.fg3;
-        ctx.textAlign = "right";
+        ctx.textAlign = pal.page ? "left" : "right";
         ctx.textBaseline = "alphabetic";
         const meta = op.time ? `${op.author} · ${op.time}` : op.author;
-        ctx.fillText(meta, CARD_PAD_X + innerW, op.y + 12);
+        ctx.fillText(meta, pal.page ? padX + 32 : padX + innerW, op.y + 12, innerW - 32);
         ctx.textAlign = "left";
       } else if (op.kind === "user-bubble") {
-        roundRectPath(ctx, op.x, op.y, op.w, op.h, Math.round(14 * pal.round));
-        ctx.fillStyle = pal.userBg;
-        ctx.fill();
+        if (pal.page) {
+          ctx.strokeStyle = pal.stamp;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(padX + 0.5, op.y + 1.5, 20, 20);
+          ctx.font = `600 12px ${pal.sans}`;
+          ctx.fillStyle = pal.stamp;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tx("shareCard.questionStamp", "问"), padX + 10.5, op.y + 12);
+          ctx.textAlign = "left";
+        } else {
+          roundRectPath(ctx, op.x, op.y, op.w, op.h, 12);
+          ctx.fillStyle = pal.userBg;
+          ctx.fill();
+        }
         for (const sub of op.innerOps) {
           const sx = op.x + op.padX;
           const sy = op.y + op.padY + sub.y;
@@ -2162,34 +2470,36 @@
             ctx.fillStyle = pal.userFg;
             ctx.textBaseline = "middle";
             ctx.fillText(sub.label, sx + 9, sy + sub.h / 2);
+          } else if (sub.kind === "user-quote") {
+            paintQuote(ctx, sub, sx, sy, op.w - op.padX * 2, pal, true);
           } else {
             paintInlineLines(ctx, sub.lines, sx, sy, 22, 14, 400, pal.userFg, pal, { isUser: true });
           }
         }
       } else if (op.kind === "collie-head") {
-        roundRectPath(ctx, CARD_PAD_X, op.y, 24, 24, 7 * pal.round);
+        roundRectPath(ctx, padX, op.y, 24, 24, 7 * pal.round);
         ctx.fillStyle = pal.bg;
         ctx.fill();
         ctx.strokeStyle = pal.line;
         ctx.lineWidth = 1;
         ctx.stroke();
-        drawDuomuMark(ctx, CARD_PAD_X + 3, op.y + 3, 18, pal.fg);
+        drawDuomuMark(ctx, padX + 3, op.y + 3, 18, pal.fg);
         ctx.font = `600 13.5px ${pal.sans}`;
         ctx.fillStyle = pal.fg;
         ctx.textBaseline = "middle";
-        ctx.fillText(op.author, CARD_PAD_X + 32, op.y + 12);
+        ctx.fillText(op.author, padX + 30, op.y + 12, innerW * 0.52);
         if (op.time) {
-          const aw = measureTextW(ctx, op.author);
+          const aw = Math.min(measureTextW(ctx, op.author), innerW * 0.52);
           ctx.font = `400 11.5px ${pal.sans}`;
           ctx.fillStyle = pal.fg3;
-          ctx.fillText(op.time, CARD_PAD_X + 40 + aw, op.y + 12);
+          ctx.fillText(op.time, padX + 38 + aw, op.y + 12, innerW - 38 - aw);
         }
       } else if (op.kind === "heading") {
-        if (op.redacted) drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 6 * pal.round);
-        else paintInlineLines(ctx, op.lines, CARD_PAD_X, op.y, op.lh, op.size, 600, pal.fg, pal);
+        if (op.redacted) drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 6 * pal.round);
+        else paintInlineLines(ctx, op.lines, padX, op.y, op.lh, op.size, 600, pal.fg, pal);
       } else if (op.kind === "paragraph") {
-        if (op.redacted) drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 6 * pal.round);
-        else paintInlineLines(ctx, op.lines, CARD_PAD_X, op.y, 24, 14.5, 400, pal.fg, pal);
+        if (op.redacted) drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 6 * pal.round);
+        else paintInlineLines(ctx, op.lines, padX, op.y, 24, 14.5, 400, pal.fg, pal);
       } else if (op.kind === "kpi") {
         for (const row of op.rows) {
           for (const tile of row.tiles) {
@@ -2221,19 +2531,19 @@
           ctx.strokeStyle = pal.line2;
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.moveTo(CARD_PAD_X + 8.5, first.y + 12);
-          ctx.lineTo(CARD_PAD_X + 8.5, last.y + 12);
+          ctx.moveTo(padX + 8.5, first.y + 12);
+          ctx.lineTo(padX + 8.5, last.y + 12);
           ctx.stroke();
         }
         for (const st of op.steps) {
           if (st.redacted) {
-            drawRedactedBox(ctx, CARD_PAD_X, st.y, innerW, st.h, pal, 6 * pal.round);
+            drawRedactedBox(ctx, padX, st.y, innerW, st.h, pal, 6 * pal.round);
             continue;
           }
           const col = st.state === "done" ? pal.ok : st.state === "failed" ? pal.danger : st.state === "running" ? pal.info : pal.fg3;
           ctx.fillStyle = pal.cardBg;
           ctx.beginPath();
-          ctx.arc(CARD_PAD_X + 8.5, st.y + 11, 7.5, 0, Math.PI * 2);
+          ctx.arc(padX + 8.5, st.y + 11, 7.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = col;
           ctx.lineWidth = 1.4;
@@ -2243,46 +2553,46 @@
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           const g = st.state === "done" ? "✓" : st.state === "failed" ? "!" : st.state === "running" ? "●" : "";
-          if (g) ctx.fillText(g, CARD_PAD_X + 8.5, st.y + 11.5);
+          if (g) ctx.fillText(g, padX + 8.5, st.y + 11.5);
           ctx.textAlign = "left";
           ctx.textBaseline = "alphabetic";
           ctx.font = `600 12.5px ${pal.sans}`;
           ctx.fillStyle = pal.fg;
-          ctx.fillText(st.label, CARD_PAD_X + 24, st.y + 15);
+          ctx.fillText(st.label, padX + 24, st.y + 15);
           paintInlineLines(ctx, st.lines, st.textX, st.y, 21, 13.5, 400, pal.fg2, pal);
         }
       } else if (op.kind === "callout") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 9 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 9 * pal.round);
         } else {
           const tone = calloutToneColor(op.tone, pal);
-          roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 9 * pal.round);
+          roundRectPath(ctx, padX, op.y, innerW, op.h, 9 * pal.round);
           ctx.fillStyle = pal.bg2;
           ctx.fill();
           ctx.fillStyle = tone;
-          roundRectPath(ctx, CARD_PAD_X, op.y, 3.5, op.h, 2);
+          roundRectPath(ctx, padX, op.y, 3.5, op.h, 2);
           ctx.fill();
-          paintInlineLines(ctx, op.tLines, CARD_PAD_X + op.pad + 4, op.y + op.pad, 20, 13.5, 600, tone, pal);
+          paintInlineLines(ctx, op.tLines, padX + op.pad + 4, op.y + op.pad, 20, 13.5, 600, tone, pal);
           if (op.bLines.length) {
-            paintInlineLines(ctx, op.bLines, CARD_PAD_X + op.pad + 4, op.y + op.pad + op.tLines.length * 20 + 4, 21, 13.5, 400, pal.fg, pal);
+            paintInlineLines(ctx, op.bLines, padX + op.pad + 4, op.y + op.pad + op.tLines.length * 20 + 4, 21, 13.5, 400, pal.fg, pal);
           }
         }
       } else if (op.kind === "quote") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 6 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 6 * pal.round);
         } else {
-          ctx.fillStyle = pal.line2;
-          ctx.fillRect(CARD_PAD_X, op.y + 2, 2.5, op.h - 4);
-          paintInlineLines(ctx, op.lines, CARD_PAD_X + 14, op.y + 2, 22, 14, 400, pal.fg2, pal);
+          paintQuote(ctx, op, padX, op.y, innerW, pal);
         }
       } else if (op.kind === "list") {
         for (const it of op.items) {
           if (it.redacted) {
-            drawRedactedBox(ctx, CARD_PAD_X, it.y, innerW, it.h, pal, 5 * pal.round);
+            drawRedactedBox(ctx, padX, it.y, innerW, it.h, pal, 5 * pal.round);
             continue;
           }
+          const markerX = padX + it.offset;
+          const baseline = it.y + 14 * 0.88;
           if (it.task) {
-            roundRectPath(ctx, CARD_PAD_X, it.y + 4, 14, 14, 3 * pal.round);
+            roundRectPath(ctx, markerX, it.y + 2, 14, 14, 3 * pal.round);
             if (it.task === "done") {
               ctx.fillStyle = pal.accent;
               ctx.fill();
@@ -2290,126 +2600,147 @@
               ctx.font = `700 10px ${pal.sans}`;
               ctx.textAlign = "center";
               ctx.textBaseline = "middle";
-              ctx.fillText("✓", CARD_PAD_X + 7, it.y + 11.5);
+              ctx.fillText("✓", markerX + 7, it.y + 9.5);
               ctx.textAlign = "left";
             } else {
               ctx.strokeStyle = pal.line2;
               ctx.lineWidth = 1.2;
               ctx.stroke();
             }
-          } else {
+          } else if (it.marker) {
             ctx.font = `500 13.5px ${pal.sans}`;
-            ctx.fillStyle = pal.fg3;
+            ctx.fillStyle = pal.marker;
             ctx.textBaseline = "alphabetic";
-            ctx.fillText(it.marker, CARD_PAD_X + 2, it.y + 16);
+            ctx.fillText(it.marker, markerX + 1, baseline);
+          } else {
+            ctx.fillStyle = pal.marker;
+            ctx.beginPath();
+            ctx.arc(markerX + 5.5, baseline - 4.5, 2.35, 0, Math.PI * 2);
+            ctx.fill();
           }
-          paintInlineLines(ctx, it.lines, CARD_PAD_X + it.indent, it.y, 22, 14, 400, pal.fg, pal);
+          paintInlineLines(ctx, it.lines, padX + it.indent, it.y, 22, 14, 400, pal.fg, pal);
         }
       } else if (op.kind === "table") {
-        roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 9 * pal.round);
+        roundRectPath(ctx, padX, op.y, innerW, op.h, pal.page ? 0 : 9 * pal.round);
         ctx.fillStyle = pal.cardBg;
         ctx.fill();
         ctx.save();
         ctx.clip();
         ctx.fillStyle = pal.bg2;
-        ctx.fillRect(CARD_PAD_X, op.y, innerW, op.headH);
-        for (let ci = 0; ci < op.colCount; ci++) {
-          paintInlineLines(ctx, op.headCells[ci], CARD_PAD_X + ci * op.colW + op.cellPadX, op.y + op.cellPadY, 18, 12.5, 600, pal.fg2, pal);
-        }
+        ctx.fillRect(padX, op.y, innerW, op.headH);
+        const paintCells = (cells, y, weight, color) => {
+          for (const [ci, lines] of cells.entries()) {
+            const x = padX + ci * op.colW + op.cellPadX;
+            for (const [lineIndex, line] of lines.entries()) {
+              const remaining = Math.max(0, op.colW - op.cellPadX * 2 - inlineWidth(line));
+              const offset = op.align[ci] === "right" ? remaining : op.align[ci] === "center" ? remaining / 2 : 0;
+              paintInlineLines(ctx, [line], x + offset, y + op.cellPadY + lineIndex * 18, 18, 12.5, weight, color, pal);
+            }
+          }
+        };
+        paintCells(op.headCells, op.y, 600, pal.fg2);
         ctx.strokeStyle = pal.line;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(CARD_PAD_X, op.y + op.headH + 0.5);
-        ctx.lineTo(CARD_PAD_X + innerW, op.y + op.headH + 0.5);
+        ctx.moveTo(padX, op.y + op.headH + 0.5);
+        ctx.lineTo(padX + innerW, op.y + op.headH + 0.5);
         ctx.stroke();
         for (let ri = 0; ri < op.rows.length; ri++) {
           const r = op.rows[ri];
           if (r.redacted) {
-            drawRedactedBox(ctx, CARD_PAD_X + 4, r.y + 2, innerW - 8, r.h - 4, pal, 4 * pal.round);
+            drawRedactedBox(ctx, padX + 4, r.y + 2, innerW - 8, r.h - 4, pal, 4 * pal.round);
           } else {
-            for (let ci = 0; ci < op.colCount; ci++) {
-              paintInlineLines(ctx, r.cells[ci], CARD_PAD_X + ci * op.colW + op.cellPadX, r.y + op.cellPadY, 18, 12.5, 400, pal.fg, pal);
-            }
+            paintCells(r.cells, r.y, 400, pal.fg);
           }
-          if (ri < op.rows.length - 1) {
+          if (!pal.page && ri < op.rows.length - 1) {
             ctx.strokeStyle = pal.line;
             ctx.beginPath();
-            ctx.moveTo(CARD_PAD_X, r.y + r.h + 0.5);
-            ctx.lineTo(CARD_PAD_X + innerW, r.y + r.h + 0.5);
+            ctx.moveTo(padX, r.y + r.h + 0.5);
+            ctx.lineTo(padX + innerW, r.y + r.h + 0.5);
             ctx.stroke();
           }
         }
         ctx.restore();
-        roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 9 * pal.round);
-        ctx.strokeStyle = pal.line;
-        ctx.lineWidth = 1;
-        ctx.stroke();
+        if (pal.page) {
+          ctx.fillStyle = pal.fg2;
+          ctx.fillRect(padX, op.y, innerW, 1.5);
+          ctx.fillRect(padX, op.y + op.h - 1.5, innerW, 1.5);
+        } else {
+          roundRectPath(ctx, padX, op.y, innerW, op.h, 9 * pal.round);
+          ctx.strokeStyle = pal.line;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
       } else if (op.kind === "code") {
-        roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 10 * pal.round);
+        roundRectPath(ctx, padX, op.y, innerW, op.h, 10 * pal.round);
         ctx.fillStyle = pal.codeBg;
         ctx.fill();
         ctx.save();
         ctx.clip();
         ctx.fillStyle = pal.bg2;
-        ctx.fillRect(CARD_PAD_X, op.y, innerW, op.headH);
+        ctx.fillRect(padX, op.y, innerW, op.headH);
         ctx.font = `500 11.5px ${pal.mono}`;
         ctx.fillStyle = pal.fg3;
         ctx.textBaseline = "middle";
-        ctx.fillText(op.lang, CARD_PAD_X + 12, op.y + op.headH / 2);
+        ctx.fillText(op.lang, padX + 12, op.y + op.headH / 2);
         if (op.diff) {
           const delTxt = `−${op.diff.removed}`;
           const addTxt = `+${op.diff.added}`;
           ctx.textAlign = "right";
           ctx.fillStyle = pal.danger;
-          ctx.fillText(delTxt, CARD_PAD_X + innerW - 12, op.y + op.headH / 2);
+          ctx.fillText(delTxt, padX + innerW - 12, op.y + op.headH / 2);
           const dw = measureTextW(ctx, delTxt) + 8;
           ctx.fillStyle = pal.ok;
-          ctx.fillText(addTxt, CARD_PAD_X + innerW - 12 - dw, op.y + op.headH / 2);
+          ctx.fillText(addTxt, padX + innerW - 12 - dw, op.y + op.headH / 2);
           ctx.textAlign = "left";
         }
         ctx.strokeStyle = pal.line;
         ctx.beginPath();
-        ctx.moveTo(CARD_PAD_X, op.y + op.headH + 0.5);
-        ctx.lineTo(CARD_PAD_X + innerW, op.y + op.headH + 0.5);
+        ctx.moveTo(padX, op.y + op.headH + 0.5);
+        ctx.lineTo(padX + innerW, op.y + op.headH + 0.5);
         ctx.stroke();
         ctx.font = `400 12px ${pal.mono}`;
         ctx.textBaseline = "alphabetic";
         for (const ln of op.lines) {
           if (ln.redacted) {
-            drawRedactedBox(ctx, CARD_PAD_X + 8, ln.y, innerW - 16, ln.h, pal, 4 * pal.round);
+            drawRedactedBox(ctx, padX + 8, ln.y, innerW - 16, ln.h, pal, 4 * pal.round);
             continue;
           }
           ctx.fillStyle = pal.codeLn;
           ctx.textAlign = "right";
-          ctx.fillText(String(ln.num), CARD_PAD_X + 34, ln.y + 13.5);
+          ctx.fillText(String(ln.num), padX + 34, ln.y + 13.5);
           ctx.textAlign = "left";
-          ctx.fillStyle = pal.codeFg;
-          for (let wi = 0; wi < ln.wrapped.length; wi++) {
-            ctx.fillText(ln.wrapped[wi], op.codeX, ln.y + wi * 18 + 13.5);
+          for (const [wi, chunks] of ln.wrapped.entries()) {
+            let x = op.codeX;
+            for (const chunk of chunks) {
+              ctx.fillStyle = pal.syntax[chunk.style] || pal.codeFg;
+              ctx.fillText(chunk.text, x, ln.y + wi * 18 + 13.5);
+              x += measureTextW(ctx, chunk.text);
+            }
           }
         }
         if (op.omittedLines > 0) {
           const my = op.y + op.h - op.moreH;
           ctx.strokeStyle = pal.line;
           ctx.beginPath();
-          ctx.moveTo(CARD_PAD_X, my + 0.5);
-          ctx.lineTo(CARD_PAD_X + innerW, my + 0.5);
+          ctx.moveTo(padX, my + 0.5);
+          ctx.lineTo(padX + innerW, my + 0.5);
           ctx.stroke();
           ctx.font = `400 11px ${pal.sans}`;
           ctx.fillStyle = pal.fg3;
           ctx.textBaseline = "middle";
-          ctx.fillText(tx("shareCard.codeOmitted", "其余 {n} 行已省略", { n: op.omittedLines }), CARD_PAD_X + 12, my + op.moreH / 2);
+          ctx.fillText(tx("shareCard.codeOmitted", "其余 {n} 行已省略", { n: op.omittedLines }), padX + 12, my + op.moreH / 2);
         }
         ctx.restore();
-        roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 10 * pal.round);
+        roundRectPath(ctx, padX, op.y, innerW, op.h, 10 * pal.round);
         ctx.strokeStyle = pal.line;
         ctx.lineWidth = 1;
         ctx.stroke();
       } else if (op.kind === "math") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 8 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 8 * pal.round);
         } else {
-          roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 8 * pal.round);
+          roundRectPath(ctx, padX, op.y, innerW, op.h, 8 * pal.round);
           ctx.fillStyle = pal.bg2;
           ctx.fill();
           ctx.strokeStyle = pal.line;
@@ -2419,29 +2750,39 @@
           ctx.textAlign = "center";
           ctx.textBaseline = "alphabetic";
           for (let wi = 0; wi < op.wrapped.length; wi++) {
-            ctx.fillText(op.wrapped[wi], CARD_PAD_X + innerW / 2, op.y + 8 + wi * 20 + 14);
+            ctx.fillText(op.wrapped[wi], padX + innerW / 2, op.y + 8 + wi * 20 + 14);
           }
           ctx.textAlign = "left";
         }
       } else if (op.kind === "details") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 9 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 9 * pal.round);
         } else {
-          roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 9 * pal.round);
+          roundRectPath(ctx, padX, op.y, innerW, op.h, 9 * pal.round);
           ctx.fillStyle = pal.bg2;
           ctx.fill();
           ctx.strokeStyle = pal.line;
           ctx.stroke();
-          paintInlineLines(ctx, op.tLines, CARD_PAD_X + 12, op.y + 9, 20, 13.5, 600, pal.fg, pal);
+          paintInlineLines(ctx, op.tLines, padX + 12, op.y + 9, 20, 13.5, 600, pal.fg, pal);
           if (op.bLines.length) {
-            paintInlineLines(ctx, op.bLines, CARD_PAD_X + 12, op.y + 9 + op.tLines.length * 20 + 4, 19, 12.5, 400, pal.fg2, pal);
+            paintInlineLines(ctx, op.bLines, padX + 12, op.y + 9 + op.tLines.length * 20 + 4, 19, 12.5, 400, pal.fg2, pal);
           }
+        }
+      } else if (op.kind === "svg") {
+        try {
+          ctx.drawImage(op.captured.img, padX + Math.round((innerW - op.w) / 2), op.y, op.w, op.h);
+        } catch (error) {
+          console.warn("share-card SVG drawing:", error);
+          ctx.font = `400 12px ${pal.sans}`;
+          ctx.fillStyle = pal.fg3;
+          ctx.textBaseline = "top";
+          ctx.fillText(op.fallback, padX, op.y, innerW);
         }
       } else if (op.kind === "media") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, innerW, op.h, pal, 10 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, innerW, op.h, pal, 10 * pal.round);
         } else {
-          roundRectPath(ctx, CARD_PAD_X, op.y, innerW, op.h, 10 * pal.round);
+          roundRectPath(ctx, padX, op.y, innerW, op.h, 10 * pal.round);
           ctx.fillStyle = pal.bg2;
           ctx.fill();
           ctx.strokeStyle = pal.line;
@@ -2450,18 +2791,18 @@
           ctx.font = `600 12.5px ${pal.sans}`;
           ctx.fillStyle = pal.fg2;
           ctx.textBaseline = "middle";
-          ctx.fillText(op.title, CARD_PAD_X + 12, op.y + 18, innerW - 96);
+          ctx.fillText(op.title, padX + 12, op.y + 18, innerW - 96);
           ctx.font = `500 10.5px ${pal.mono}`;
           const bw = measureTextW(ctx, op.badge) + 12;
-          roundRectPath(ctx, CARD_PAD_X + innerW - 12 - bw, op.y + 9, bw, 18, 9);
+          roundRectPath(ctx, padX + innerW - 12 - bw, op.y + 9, bw, 18, 9);
           ctx.fillStyle = pal.bg3;
           ctx.fill();
           ctx.fillStyle = pal.fg3;
           ctx.textAlign = "center";
-          ctx.fillText(op.badge, CARD_PAD_X + innerW - 12 - bw / 2, op.y + 18.5);
+          ctx.fillText(op.badge, padX + innerW - 12 - bw / 2, op.y + 18.5);
           ctx.textAlign = "left";
           if (op.captured?.img && op.drawW > 0 && op.drawH > 0) {
-            const ix = CARD_PAD_X + Math.round((innerW - op.drawW) / 2);
+            const ix = padX + Math.round((innerW - op.drawW) / 2);
             const iy = op.y + 34;
             roundRectPath(ctx, ix - 1, iy - 1, op.drawW + 2, op.drawH + 2, 6 * pal.round);
             ctx.fillStyle = pal.cardBg;
@@ -2471,46 +2812,36 @@
             } catch {
               ctx.font = `400 12px ${pal.sans}`;
               ctx.fillStyle = pal.fg3;
-              ctx.fillText(op.fallback, CARD_PAD_X + 12, op.y + 48);
+              ctx.fillText(op.fallback, padX + 12, op.y + 48);
             }
           } else {
             ctx.font = `400 12px ${pal.sans}`;
             ctx.fillStyle = pal.fg3;
-            ctx.fillText(op.fallback, CARD_PAD_X + 12, op.y + 48, innerW - 24);
+            ctx.fillText(op.fallback, padX + 12, op.y + 48, innerW - 24);
           }
         }
       } else if (op.kind === "attach") {
         if (op.redacted) {
-          drawRedactedBox(ctx, CARD_PAD_X, op.y, Math.min(260, innerW), op.h, pal, 8 * pal.round);
+          drawRedactedBox(ctx, padX, op.y, Math.min(260, innerW), op.h, pal, 8 * pal.round);
         } else {
           ctx.font = `500 12px ${pal.sans}`;
           const w = Math.min(innerW, measureTextW(ctx, op.label) + 22);
-          roundRectPath(ctx, CARD_PAD_X, op.y, w, op.h, 8 * pal.round);
+          roundRectPath(ctx, padX, op.y, w, op.h, 8 * pal.round);
           ctx.fillStyle = pal.bg2;
           ctx.fill();
           ctx.strokeStyle = pal.line;
           ctx.stroke();
           ctx.fillStyle = pal.fg2;
           ctx.textBaseline = "middle";
-          ctx.fillText(op.label, CARD_PAD_X + 11, op.y + op.h / 2);
+          ctx.fillText(op.label, padX + 11, op.y + op.h / 2);
         }
       } else if (op.kind === "footer") {
-        roundRectPath(ctx, CARD_PAD_X, op.y + 2, 22, 22, 6 * pal.round);
-        ctx.fillStyle = pal.bg;
-        ctx.fill();
-        ctx.strokeStyle = pal.line;
-        ctx.stroke();
-        drawDuomuMark(ctx, CARD_PAD_X + 3, op.y + 5, 16, pal.fg);
-        ctx.font = `600 12.5px ${pal.sans}`;
-        ctx.fillStyle = pal.fg;
-        ctx.textBaseline = "alphabetic";
-        ctx.fillText("Duomu", CARD_PAD_X + 30, op.y + 13);
-        ctx.font = `400 10.5px ${pal.sans}`;
-        ctx.fillStyle = pal.fg3;
-        ctx.fillText(tx("shareCard.brandTagline", "本地优先 · 离线绘制"), CARD_PAD_X + 30, op.y + 26);
-        ctx.textAlign = "right";
-        ctx.fillText(tx("shareCard.localBadge", "纯本地生成"), CARD_PAD_X + innerW, op.y + 18);
-        ctx.textAlign = "left";
+        ctx.font = `500 12px ${pal.sans}`;
+        const markX = pal.page ? padX : padX + innerW - measureTextW(ctx, "Duomu") - 21;
+        drawDuomuMark(ctx, markX, op.y, 16, pal.fg2);
+        ctx.fillStyle = pal.fg2;
+        ctx.textBaseline = "middle";
+        ctx.fillText("Duomu", markX + 21, op.y + 8);
       }
     }
 
@@ -2562,6 +2893,11 @@
   const state = {
     bundle: null,
     contextMode: "with-q",
+    layout: "frame",
+    tone: "follow",
+    pageSurface: "white",
+    frameSurface: "mist",
+    pageFont: "sans",
     multiSelectedIds: new Set(),
     showEyebrow: true,
     hideUser: false,
@@ -2657,7 +2993,7 @@
     state.copyTimer = setTimeout(() => clearCopyFeedback(modal), 2000);
   }
 
-  async function captureMediaForModel(model) {
+  async function captureMediaForModel(model, pal = resolvePalette(getActiveAppearance(), state)) {
     const seq = ++state.mediaCaptureSeq;
     const tasks = [];
     const seen = new Set();
@@ -2697,10 +3033,22 @@
           let src = "";
           if (blk.mediaKind === "svg") {
             const inline = svgCards[blk.mediaIndex]?.querySelector(".rich-canvas > svg");
-            const svg = inline || globalThis.duomuRichText.safeSVG(blk.source);
+            const svg = inline || globalThis.duomuRichText?.safeSVG(blk.source);
             if (svg) {
               const context = inline || msgEl || document.body;
-              src = svgSourceToDataUrl(globalThis.duomuRichViewer.staticSVG(svg, context), san);
+              try {
+                const vars = {
+                  "--bg": pal.bg, "--bg-2": pal.bg2, "--bg-3": pal.bg3,
+                  "--line": pal.line, "--line-2": pal.line2, "--fg": pal.fg,
+                  "--t-meta": pal.fg3, "--t-secondary": pal.fg2, "--accent": pal.accent,
+                  "--info": pal.info, "--ok": pal.ok, "--attn": pal.attn, "--danger": pal.danger,
+                  "--sans": pal.sans, "--mono": pal.mono,
+                };
+                const appearance = { palette: vars, color: pal.fg, font: pal.sans, dark: pal.isDark };
+                src = svgSourceToDataUrl(globalThis.duomuRichViewer.staticSVG(svg, context, appearance), san);
+              } catch (error) {
+                console.warn("share-card SVG capture:", error);
+              }
             }
           }
           if (src) {
@@ -2723,17 +3071,26 @@
       }
     }
 
+    const modal = getModal();
+    setMediaPending(modal, tasks.length > 0);
     if (!tasks.length) return;
     await Promise.all(tasks);
     if (seq !== state.mediaCaptureSeq) return;
-    const modal = getModal();
+    setMediaPending(modal, false);
     if (modal?.open) renderPreview({ skipMediaCapture: true });
+  }
+
+  function setMediaPending(modal, pending) {
+    for (const id of ["#sc-copy-btn", "#sc-download-btn"]) {
+      const button = $(id, modal);
+      if (button) button.disabled = pending;
+    }
   }
 
   function renderCurrentPng() {
     if (!state.bundle) return null;
     const model = buildRenderModel(state.bundle, state);
-    const pal = resolvePalette();
+    const pal = resolvePalette(getActiveAppearance(), state);
     const rendered = renderShareCanvas(model, pal, { mediaMap: state.mediaCache });
     const blobPromise = canvasToPngBlob(rendered.canvas);
     return { model, pal, rendered, blobPromise };
@@ -2757,7 +3114,7 @@
       return `<label class="sc-multi-item${checked ? " is-selected" : ""}${isUser ? " is-user" : ""}">
         <input type="checkbox" data-sc-pick="${esc(id)}"${checked ? " checked" : ""}>
         <span class="sc-multi-role">${esc(roleLbl)}</span>
-        <span class="sc-multi-snip">${esc(snippetOf(e))}</span>
+        <span class="sc-multi-snip">${esc(snippetOf(e, state.sanitize))}</span>
       </label>`;
     }).join("");
     restore?.();
@@ -2765,9 +3122,15 @@
 
   function syncModalTexts(modal) {
     if (!modal) return;
-    const app = getActiveAppearance();
-    const themePill = $("#sc-theme-pill", modal);
-    if (themePill) themePill.textContent = formatAppearanceBadge(app);
+    for (const button of $$("[data-sc-appearance]", modal)) {
+      const active = state[button.dataset.scAppearance] === button.value;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    const pageControls = $("#sc-page-options", modal);
+    const frameControls = $("#sc-frame-options", modal);
+    if (pageControls) pageControls.hidden = state.layout !== "page";
+    if (frameControls) frameControls.hidden = state.layout !== "frame";
 
     const isBlock = state.scopeMode === "block" && state.block;
     const titleKey = !isBlock ? "shareCard.modalTitle"
@@ -2808,26 +3171,18 @@
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", String(active));
     }
-    const pngView = $("#sc-png-view", modal);
-    if (pngView) pngView.style.maxWidth = `${state.cardWidth + STAGE_PAD * 2}px`;
 
     for (const btn of $$("[data-sc-mode]", modal)) {
       const active = btn.dataset.scMode === state.editMode;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
     }
-    const stageTip = $("#sc-stage-tip-text", modal);
-    if (stageTip) {
-      const key = state.editMode === "trim" ? "shareCard.trimStageHint"
-        : state.editMode === "redact" ? "shareCard.redactStageHint" : "shareCard.previewStageHint";
-      stageTip.textContent = tx(key, "纯本地绘制 2× 高清 PNG，已删减内容已紧致重排");
-    }
-
     const trimN = state.deletedIds.size;
     const trimCounter = $("#sc-trim-counter", modal);
-    if (trimCounter) trimCounter.textContent = trimN
-      ? tx("shareCard.trimCount", "已移除 {n} 处段落/区块", { n: trimN })
-      : tx("shareCard.trimIdle", "未删减段落，点「删减段落」可移除多余内容");
+    if (trimCounter) {
+      trimCounter.parentElement.hidden = trimN === 0;
+      trimCounter.textContent = tx("shareCard.trimCount", "已移除 {n} 处", { n: trimN });
+    }
     const trimReset = $("#sc-trim-reset", modal);
     if (trimReset) trimReset.disabled = trimN === 0;
     const stageTrimReset = $("#sc-stage-trim-reset", modal);
@@ -2839,9 +3194,8 @@
     const n = state.redactedIds.size;
     const counter = $("#sc-redact-counter", modal);
     if (counter) {
-      counter.textContent = n > 0
-        ? tx("shareCard.redactCount", "已局部打码 {n} 处", { n })
-        : tx("shareCard.redactIdle", "未局部打码，点「局部打码」可涂遮区块");
+      counter.parentElement.hidden = n === 0;
+      counter.textContent = tx("shareCard.redactCount", "已局部打码 {n} 处", { n });
     }
     const resetBtn = $("#sc-redact-reset", modal);
     if (resetBtn) resetBtn.disabled = n === 0;
@@ -2932,7 +3286,7 @@
     const modal = getModal();
     if (!modal || !state.bundle) return;
     const exportModel = buildRenderModel(state.bundle, state);
-    const pal = resolvePalette();
+    const pal = resolvePalette(getActiveAppearance(), state);
 
     renderMultiChecklist(modal);
     syncModalTexts(modal);
@@ -2940,6 +3294,9 @@
     const pngView = $("#sc-png-view", modal);
     const viewport = $("#sc-card-viewport", modal);
     const liveCard = $("#sc-live-card", modal);
+    const stage = $(".sc-stage", modal);
+    if (stage) stage.dataset.layout = state.layout;
+    if (pngView) pngView.style.maxWidth = `${state.cardWidth + pal.stagePad * 2}px`;
     const preview = state.editMode === "preview";
     if (pngView) pngView.hidden = !preview;
     if (viewport) viewport.hidden = preview;
@@ -2951,7 +3308,22 @@
           : exportModel;
         const restore = globalThis.duomuViewState?.captureViewState(liveCard, { focusAttrs: ["data-rid", "data-restore-id"] });
         liveCard.dataset.mode = state.editMode;
+        liveCard.dataset.layout = state.layout;
         liveCard.style.setProperty("--sc-card-w", `${state.cardWidth}px`);
+        const colors = {
+          "--bg": pal.bg, "--bg-2": pal.bg2, "--bg-3": pal.bg3, "--fg": pal.fg,
+          "--fg-2": pal.fg2, "--fg-3": pal.fg3, "--line": pal.line, "--line-2": pal.line2,
+          "--t-secondary": pal.fg2, "--t-meta": pal.fg3, "--t-desc": pal.fg3,
+          "--accent": pal.accent, "--on-accent": pal.onAccent,
+          "--user-bg": pal.userBg, "--user-fg": pal.userFg,
+          "--ok": pal.ok, "--info": pal.info, "--attn": pal.attn, "--danger": pal.danger,
+          "--marker": pal.marker, "--pin": pal.pin,
+          "--code-bg": pal.codeBg, "--code-fg": pal.codeFg, "--code-ln": pal.codeLn,
+          "--sc-redact-bg": pal.redactBg, "--sc-redact-fg": pal.redactFg, "--sc-redact-stripe": pal.redactStripe,
+          "--sans": pal.sans, "--round": pal.round, "--sc-stamp": pal.stamp || pal.accent,
+        };
+        for (const [cls, color] of Object.entries(pal.syntax)) colors["--hl-" + cls] = color;
+        for (const [name, value] of Object.entries(colors)) liveCard.style.setProperty(name, value);
         liveCard.innerHTML = buildDomCardHtml(domModel, pal, state.mediaCache);
         restore?.();
       }
@@ -2972,7 +3344,7 @@
     }
 
     if (!opts.skipMediaCapture) {
-      void captureMediaForModel(exportModel);
+      void captureMediaForModel(exportModel, pal);
     }
   }
 
@@ -3048,7 +3420,7 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = buildFilename();
+      a.download = buildFilename(out.pal);
       a.rel = "noopener";
       document.body.appendChild(a);
       a.click();
@@ -3070,6 +3442,7 @@
       state.widthFrame = 0;
     }
     state.pngRenderSeq++;
+    state.mediaCaptureSeq++;
     if (state.lastUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
       URL.revokeObjectURL(state.lastUrl);
       state.lastUrl = "";
@@ -3132,6 +3505,15 @@
     });
 
     modal.addEventListener("click", (ev) => {
+      const appearance = ev.target?.closest?.("[data-sc-appearance]");
+      if (appearance) {
+        const key = appearance.dataset.scAppearance;
+        if (state[key] === appearance.value) return;
+        state[key] = appearance.value;
+        state.mediaCache.clear();
+        renderPreview();
+        return;
+      }
       const modeBtn = ev.target?.closest?.("[data-sc-mode]");
       if (modeBtn) {
         setEditMode(modeBtn.dataset.scMode);
@@ -3295,10 +3677,8 @@
     setChk("#sc-opt-sanitize", state.sanitize);
     setChk("#sc-opt-stamp", state.showStamp);
 
+    if (!modal.open && typeof modal.showModal === "function") modal.showModal();
     renderPreview();
-    if (!modal.open && typeof modal.showModal === "function") {
-      modal.showModal();
-    }
     return true;
   }
 
@@ -3328,7 +3708,6 @@
       SKIN_PRESETS,
       SENSITIVE_PATTERNS,
       getActiveAppearance,
-      formatAppearanceBadge,
       resolvePalette,
       splitSensitiveSegments,
       sanitizePlainText,

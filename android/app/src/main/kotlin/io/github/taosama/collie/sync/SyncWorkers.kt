@@ -6,6 +6,8 @@ import androidx.work.WorkerParameters
 import io.github.taosama.duomu.DuomuApplication
 import io.github.taosama.duomu.sync.KEEPALIVE_RETRY_READY_TIMEOUT_MILLIS
 import io.github.taosama.duomu.sync.SYNC_WORK_SCOPE
+import io.github.taosama.duomu.sync.ensureKeepAliveStarted
+import io.github.taosama.duomu.sync.retryKeepAliveAndAwait
 import io.github.taosama.duomu.sync.runKeepAliveRetry
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -19,6 +21,9 @@ open class HubSyncWorker(context: Context, parameters: WorkerParameters) : Corou
         val scope = inputData.getString(SYNC_WORK_SCOPE) ?: return Result.failure()
         val runtime = (applicationContext as DuomuApplication).runtime
         val synced = runtime.refresh(scope)
+        if (runtime.shouldKeepAliveRunning() && !runtime.keepAliveRunning.value) {
+            runtime.ensureKeepAliveStarted()
+        }
         runtime.renderSurfaces()
         return if (synced) Result.success() else Result.retry()
     }
@@ -40,7 +45,7 @@ open class KeepAliveRetryWorker(context: Context, parameters: WorkerParameters) 
                 } ?: false
             },
             shouldKeepAliveRunning = runtime::shouldKeepAliveRunning,
-            retryKeepAlive = runtime::retryKeepAlive,
+            retryKeepAlive = runtime::retryKeepAliveAndAwait,
             fallbackRefresh = {
                 runtime.state.value.scopeKey?.let { runtime.refresh(it) }
                 runtime.renderSurfaces()

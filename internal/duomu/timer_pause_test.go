@@ -104,6 +104,7 @@ func TestTimerPauseSkipsTickAndResumeSkipsMissedRuns(t *testing.T) {
 	// Advance clock to 10:15 (past multiple 30m intervals, 09:00 daily, and 08:20 in).
 	cur = time.Date(2026, 12, 20, 10, 15, 0, 0, loc)
 	sp.tick(t.Context())
+	waitRouterLaunch(t, sp)
 
 	// Only tmActive should have fired; none of the paused timers may fire.
 	sp.mu.Lock()
@@ -159,6 +160,7 @@ func TestTimerPauseSkipsTickAndResumeSkipsMissedRuns(t *testing.T) {
 
 	// Running tick right after resume must NOT trigger any catch-up runs.
 	sp.tick(t.Context())
+	waitRouterLaunch(t, sp)
 	sp.mu.Lock()
 	for _, tr := range sp.st.Triggers {
 		if tr.Source == "timer" && (tr.Ref == tmEvery.ID || tr.Ref == tmDaily.ID || tr.Ref == tmIn.ID) {

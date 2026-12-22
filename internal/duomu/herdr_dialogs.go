@@ -11,6 +11,7 @@ type askCheck struct {
 	at            time.Time
 	from, status  string
 	sawDialog     bool
+	cleanRead     bool
 	clearedSince  time.Time
 	clearedCount  int
 	vanishedSince time.Time
@@ -32,6 +33,74 @@ const (
 // or "↑/↓ Navigate · enter Confirm"), distinct from Antigravity's bare
 // working footer "esc to cancel   auto · ...".
 var dialogActionHintRe = regexp.MustCompile(`(?i)\b(?:enter|tab)\b.*(?:confirm|cancel|select|navigate|continue|back|skip|close|review|amend|dismiss|submit)|(?:↑|↓|←|→).*(?:confirm|cancel|select|navigate|adjust|continue|back|skip|close|review|amend|dismiss|submit)|(?:confirm|submit|amend|navigate|select).*\besc\b`)
+
+type compactCheck struct {
+	at     time.Time
+	gen    uint64
+	status string
+}
+
+// hasFreshCleanDialogCheck reports whether pane already had a recent detection
+// read at rawStatus confirming it was neither asking, compacting, nor working.
+func (h *Herdr) hasFreshCleanDialogCheck(pane, rawStatus string) bool {
+	if h == nil || pane == "" {
+		return false
+	}
+	now := h.now()
+	h.mu.RLock()
+	c, ok := h.asks[pane]
+	h.mu.RUnlock()
+	return ok && c.cleanRead && c.from == rawStatus && c.status == rawStatus && !c.sawDialog && now.Sub(c.at) < dialogCheckTTL
+}
+
+// hasFreshCleanCompactCheck reports whether pane recently had a clean
+// (non-compacting, non-working-override) detection read at status under the
+// current write generation.
+func (h *Herdr) hasFreshCleanCompactCheck(pane, status string) bool {
+	if h == nil || pane == "" {
+		return false
+	}
+	now := h.now()
+	h.mu.RLock()
+	c, ok := h.compactChk[pane]
+	gen := h.askGen[pane]
+	h.mu.RUnlock()
+	return ok && c.gen == gen && c.status == status && now.Sub(c.at) < dialogCheckTTL
+}
+
+func (h *Herdr) recordCleanCompactCheck(pane, status string, gen uint64) {
+	if h == nil || pane == "" {
+		return
+	}
+	now := h.now()
+	h.mu.Lock()
+	if h.askGen[pane] == gen {
+		if h.compactChk == nil {
+			h.compactChk = make(map[string]compactCheck)
+		}
+		h.compactChk[pane] = compactCheck{at: now, gen: gen, status: status}
+	}
+	h.mu.Unlock()
+}
+
+func (h *Herdr) clearCompactCheck(pane string) {
+	if h == nil || pane == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.compactChk, pane)
+	h.mu.Unlock()
+}
+
+func (h *Herdr) askGeneration(pane string) uint64 {
+	if h == nil || pane == "" {
+		return 0
+	}
+	h.mu.RLock()
+	gen := h.askGen[pane]
+	h.mu.RUnlock()
+	return gen
+}
 
 func (h *Herdr) storeAskCheck(pane string, gen uint64, c askCheck) bool {
 	h.mu.Lock()
@@ -138,9 +207,15 @@ func (h *Herdr) evalDialogStatus(ctx context.Context, pane, kind, raw string, no
 						next.clearedSince = now
 					}
 				}
+				if next.status == raw && !next.sawDialog {
+					next.cleanRead = true
+				}
 			}
-		} else if prevActive && c.status == "blocked" {
-			return c.status
+		} else {
+			if prevActive && c.status == "blocked" {
+				return c.status
+			}
+			return raw
 		}
 	} else {
 		var plain string

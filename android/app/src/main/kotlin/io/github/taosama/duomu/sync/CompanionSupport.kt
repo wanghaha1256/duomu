@@ -1,16 +1,33 @@
 package io.github.taosama.duomu.sync
 
+import androidx.work.ExistingWorkPolicy
+import io.github.taosama.duomu.data.HubCredentials
 import io.github.taosama.duomu.data.observeStateDialogs
 import io.github.taosama.duomu.data.observeSuperWorkers
 import io.github.taosama.duomu.notification.decisionHeadline
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.time.Instant
+import java.util.HexFormat
+
+internal class PairedSession(val credentials: HubCredentials) {
+    val scope: String = MessageDigest.getInstance("SHA-256")
+        .digest((credentials.origin + "\n" + credentials.deviceId + "\n" + credentials.token).encodeToByteArray())
+        .let { HexFormat.of().formatHex(it) }
+    val versions = FeedVersions()
+    var snapshot = CachedSnapshot(emptyMap(), null)
+    var activeSchedule: Boolean? = null
+    val checks = CheckInFlight()
+    val settled = mutableSetOf<String>()
+}
 
 internal class CheckInFlight {
     private val ids = mutableSetOf<String>()
@@ -106,3 +123,56 @@ private fun CompanionRuntime.startAuthRecheck(session: PairedSession): Deferred<
             markOffline(session)
         },
     )
+
+internal fun CompanionRuntime.ensureKeepAliveStarted(): Boolean {
+    val session = paired.value
+    return keepAlive.sync(
+        keepAliveEnabled = notifications.settings.value.keepAliveEnabled,
+        paired = session != null,
+        scheduleOnFailure = true,
+        scope = session?.scope,
+    )
+}
+
+internal suspend fun CompanionRuntime.retryKeepAliveAndAwait(
+    timeoutMillis: Long = KEEPALIVE_PROMOTION_TIMEOUT_MILLIS,
+): Boolean {
+    val session = paired.value
+    return keepAlive.startAndAwaitForeground(
+        keepAliveEnabled = notifications.settings.value.keepAliveEnabled,
+        paired = session != null,
+        scope = session?.scope,
+        timeoutMillis = timeoutMillis,
+        ownedByRetryWorker = true,
+    )
+}
+
+internal fun CompanionRuntime.onKeepAliveStartRejected() {
+    SyncWork.scheduleKeepAliveRetry(context, ExistingWorkPolicy.KEEP)
+    paired.value?.let { work.queue(it.scope) }
+}
+
+internal fun CompanionRuntime.wakeReconnect() {
+    reconnectWakeGeneration.incrementAndGet()
+    backoffWakeup.getAndSet(null)?.complete(Unit)
+}
+
+internal suspend fun CompanionRuntime.awaitReconnectBackoff(
+    delayMillis: Long,
+    sinceGeneration: Long = reconnectWakeGeneration.get(),
+): Boolean {
+    if (reconnectWakeGeneration.get() != sinceGeneration) return true
+    val wake = CompletableDeferred<Unit>()
+    backoffWakeup.set(wake)
+    return try {
+        // Re-check after publishing the waiter so a foreground event arriving between failure
+        // handling and waiter registration can never be lost.
+        if (reconnectWakeGeneration.get() != sinceGeneration) return true
+        withTimeoutOrNull(delayMillis) {
+            wake.await()
+            true
+        } ?: false
+    } finally {
+        backoffWakeup.compareAndSet(wake, null)
+    }
+}

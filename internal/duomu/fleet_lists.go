@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -147,6 +148,11 @@ func decodeListItems(raw json.RawMessage, key, method string) ([]json.RawMessage
 }
 
 func (h *Herdr) fanOutSnapshot(ctx context.Context, method string, only ...string) (json.RawMessage, map[string]bool, map[string]bool, map[string]time.Time, map[string]listVersion, uint64, error) {
+	raw, answered, _, timedOut, sampledAt, sampleVer, passEpoch, err := h.fanOutSnapshotWithCached(ctx, method, only...)
+	return raw, answered, timedOut, sampledAt, sampleVer, passEpoch, err
+}
+
+func (h *Herdr) fanOutSnapshotWithCached(ctx context.Context, method string, only ...string) (json.RawMessage, map[string]bool, map[string]bool, map[string]bool, map[string]time.Time, map[string]listVersion, uint64, error) {
 	key := map[string]string{"workspace.list": "workspaces", "pane.list": "panes", "agent.list": "agents"}[method]
 	passEpoch := machineEpoch.Load()
 	var startNameSeq uint64
@@ -336,12 +342,40 @@ func (h *Herdr) fanOutSnapshot(ctx context.Context, method string, only ...strin
 					return
 				}
 			}
-			if !fresh && !nodeFixed && (method == "agent.list" || method == "pane.list") {
-				for i, it := range items {
+			if !fresh && !nodeFixed && (method == "agent.list" || method == "pane.list") && len(items) > 0 {
+				if len(items) == 1 {
 					var a map[string]any
-					if json.Unmarshal(it, &a) == nil && h.fixListStatus(ctx, a) {
-						items[i], _ = json.Marshal(a)
+					if json.Unmarshal(items[0], &a) == nil && h.fixListStatus(ctx, a) {
+						items[0], _ = json.Marshal(a)
 					}
+				} else {
+					const maxFixConcurrency = 4
+					sem := make(chan struct{}, maxFixConcurrency)
+					var wg sync.WaitGroup
+					for i := range items {
+						var a map[string]any
+						if json.Unmarshal(items[i], &a) != nil {
+							continue
+						}
+						idx := i
+						item := a
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							select {
+							case sem <- struct{}{}:
+								defer func() { <-sem }()
+							case <-ctx.Done():
+								return
+							}
+							if h.fixListStatus(ctx, item) {
+								if b, err := json.Marshal(item); err == nil {
+									items[idx] = b
+								}
+							}
+						}()
+					}
+					wg.Wait()
 				}
 			}
 			var ver listVersion
@@ -387,7 +421,7 @@ func (h *Herdr) fanOutSnapshot(ctx context.Context, method string, only ...strin
 		h.mu.Unlock()
 	}
 	if ok == 0 && localErr != nil {
-		return nil, nil, timedOut, sampledAt, nil, passEpoch, localErr
+		return nil, nil, nil, timedOut, sampledAt, nil, passEpoch, localErr
 	}
 	for _, m := range ms { // stable order: hub machine first
 		merged = append(merged, byMachine[m.ID]...)
@@ -442,5 +476,5 @@ func (h *Herdr) fanOutSnapshot(ctx context.Context, method string, only ...strin
 		answered[id] = true
 	}
 	raw, err := json.Marshal(map[string]any{key: merged})
-	return raw, answered, timedOut, sampledAt, sampleVer, passEpoch, err
+	return raw, answered, cachedMachines, timedOut, sampledAt, sampleVer, passEpoch, err
 }

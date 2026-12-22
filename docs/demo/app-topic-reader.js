@@ -246,6 +246,7 @@ duomuApp.register(function* (shared) {
     runBox._deferredThreadDraw = false;
     runBox._redraw = null;
     reading = null; readerEntries = []; readerBase = []; readerLoaded = ""; readerSig = "";
+    shared.syncPromptButtons?.();
     pane.classList.remove("is-topic");
     const runComposer = $("#run-composer");
     if (runComposer) runComposer.hidden = false;
@@ -293,6 +294,7 @@ duomuApp.register(function* (shared) {
       record(e);
     }
     readerEntries = merged;
+    typeof shared.syncPromptButtons === "function" && shared.syncPromptButtons();
     const t = r.topics.get(name) || { name, color: r.savedColors?.get(name) || T.colorOf(name), state: "done", count: merged.length };
     const title = `${T.dot(t)}<span>${esc(t.name)}</span>`;
     if ($("#run-title").innerHTML !== title) $("#run-title").innerHTML = title;

@@ -5,7 +5,60 @@ import DuomuCore
 extension Notification.Name {
     static let duomuDidReceiveAPNsDeviceToken = Notification.Name("duomu.apns.deviceToken")
     static let duomuDidReceiveRemoteRoute = Notification.Name("duomu.apns.route")
-    static let duomuDidReceiveRemoteRefresh = Notification.Name("duomu.apns.refresh")
+}
+
+/// Coordinates UIApplicationDelegate callbacks with `AppState` so early device tokens are
+/// never lost before observers attach and silent-push background wakeups measure their budget
+/// from notification receipt and wait only for core snapshot + Live Activity publication.
+@MainActor
+final class AppDelegateBridge {
+    typealias RemoteRefreshHandler = (SilentPushRefreshBudget) async -> UIBackgroundFetchResult
+
+    static let shared = AppDelegateBridge()
+
+    private(set) var latestDeviceTokenHex: String?
+    private(set) var remoteRefreshHandler: RemoteRefreshHandler?
+    private var handlerWaiters: [UInt64: CheckedContinuation<RemoteRefreshHandler?, Never>] = [:]
+    private var nextWaiterID: UInt64 = 0
+
+    private init() {}
+
+    func recordDeviceToken(_ hex: String) {
+        let normalized = hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        latestDeviceTokenHex = normalized
+    }
+
+    func installRemoteRefreshHandler(_ handler: @escaping RemoteRefreshHandler) {
+        remoteRefreshHandler = handler
+        let waiters = handlerWaiters
+        handlerWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume(returning: handler)
+        }
+    }
+
+    func waitForRemoteRefreshHandler(budget: SilentPushRefreshBudget) async -> RemoteRefreshHandler? {
+        if let handler = remoteRefreshHandler {
+            return handler
+        }
+        let maxWait = min(budget.remainingSeconds(), 3.0)
+        guard maxWait > 0.05 else { return nil }
+        return await withCheckedContinuation { continuation in
+            nextWaiterID &+= 1
+            let id = nextWaiterID
+            handlerWaiters[id] = continuation
+            Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(maxWait))
+                } catch {
+                    return
+                }
+                guard let self, let pending = self.handlerWaiters.removeValue(forKey: id) else { return }
+                pending.resume(returning: self.remoteRefreshHandler)
+            }
+        }
+    }
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -22,6 +75,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         let hex = deviceToken.hexTokenString
+        Task { @MainActor in
+            AppDelegateBridge.shared.recordDeviceToken(hex)
+        }
         NotificationCenter.default.post(
             name: .duomuDidReceiveAPNsDeviceToken,
             object: nil,
@@ -42,8 +98,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        NotificationCenter.default.post(name: .duomuDidReceiveRemoteRefresh, object: nil, userInfo: userInfo)
-        completionHandler(.newData)
+        let budget = SilentPushRefreshBudget()
+        Task { @MainActor in
+            guard let handler = await AppDelegateBridge.shared.waitForRemoteRefreshHandler(budget: budget) else {
+                completionHandler(budget.remainingSeconds() > 0 ? .noData : .failed)
+                return
+            }
+            completionHandler(await handler(budget))
+        }
     }
 
     func userNotificationCenter(

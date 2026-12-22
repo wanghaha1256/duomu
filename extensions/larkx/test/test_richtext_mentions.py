@@ -29,12 +29,30 @@ class OutgoingMentions(unittest.TestCase):
         for tag, uid, display in [
             ("<at id = ' 42 ' > @Bob </at>", "42", "@Bob"),
             ('<at id="42"></at>', "42", "@"),
-            ("<at user_id='ALL'> </at>", "all", "@所有人"),
-            ('<at user_id="all">Everyone</at>', "all", "@Everyone"),
+            ('<at id="9223372036854775807">Max</at>', "9223372036854775807", "@Max"),
         ]:
             with self.subTest(tag=tag):
                 rt = richtext.build(U.L, tag)
                 self.assert_mentions(rt, [(uid, display)])
+                self.assertEqual(rt.innerText, display)
+
+    def test_post_rejects_broadcast_and_overflow_beside_valid_id(self):
+        for key in ("id", "user_id"):
+            for uid in ("all", "ALL", "9223372036854775808", "9" * 32):
+                with self.subTest(key=key, uid=uid):
+                    tag = f'<at {key}="{uid}">Everyone</at>'
+                    rt = richtext.build(U.L, tag + ' **<at id="42">Bob</at>**')
+                    self.assert_mentions(rt, [("42", "@Bob")])
+                    self.assertEqual(rt.innerText, tag + " @Bob")
+
+    def test_plain_preserves_legacy_broadcast(self):
+        for tag, display in [
+            ("<at user_id='ALL'> </at>", "@所有人"),
+            ('<at user_id="all">Everyone</at>', "@Everyone"),
+        ]:
+            with self.subTest(tag=tag):
+                rt = richtext.build_plain(U.L, tag)
+                self.assert_mentions(rt, [("all", display)])
                 self.assertEqual(rt.innerText, display)
 
     def test_repeated_mentions_with_styles_and_links(self):

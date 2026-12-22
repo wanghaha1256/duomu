@@ -186,7 +186,7 @@ duomuApp.register(function* (shared) {
           : `<button type="button" class="reply-opt reply-opt-delegate" data-opt="${(0, shared.esc)(DELEGATE_LABEL)}" data-delegate="1">${PAW_SVG}<span>${(0, shared.esc)(DELEGATE_LABEL)}</span></button>`;
         const dismissBtn = requireChoice ? "" : dismissButtonHTML(e.id);
         const optsHTML = `<div class="reply-opts" data-entry="${(0, shared.esc)(e.id)}">${opts.map((o) =>
-          `<button type="button" class="reply-opt" data-opt="${(0, shared.esc)(o)}">${(0, shared.esc)(o)}</button>`).join("")}${writeBtn}${delegateBtn}${deferBtn}${dismissBtn}</div>`;
+          `<button type="button" class="reply-opt" data-opt="${(0, shared.esc)(o)}">${(0, shared.esc)(o)}</button>`).join("")}${writeBtn}${delegateBtn}${dismissBtn}${deferBtn}</div>`;
         const autoPickLine = autoPick && (autoPick.state === "scheduled" || autoPick.state === "waiting") && typeof shared.autoPickCountdownHTML === "function"
           ? (0, shared.autoPickCountdownHTML)(autoPick)
           : "";
@@ -194,7 +194,7 @@ duomuApp.register(function* (shared) {
       }
       if (e.check && e.id) {
         if (entryPending(idx, e.id, opts)) {
-          return `<div class="reply-opts reply-check" data-entry="${(0, shared.esc)(e.id)}"><button type="button" class="reply-ack" data-ack="${(0, shared.esc)(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>${(0, shared.esc)(globalThis.DuomuI18n?.t("chat.ack") ?? "已看")}</button>${deferBtn}${dismissButtonHTML(e.id)}</div>`;
+          return `<div class="reply-opts reply-check" data-entry="${(0, shared.esc)(e.id)}"><button type="button" class="reply-ack" data-ack="${(0, shared.esc)(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>${(0, shared.esc)(globalThis.DuomuI18n?.t("chat.ack") ?? "已看")}</button>${dismissButtonHTML(e.id)}${deferBtn}</div>`;
         }
         return renderSettledCheck(e, findSettledReply(idx, e.id, opts));
       }
@@ -209,11 +209,13 @@ duomuApp.register(function* (shared) {
     if (shared.view === "collie") renderSuper(opts);
   }
   function renderSuper(opts) {
+    typeof shared.syncPromptButtons === "function" && shared.syncPromptButtons();
     (0, shared.discardCoveredDraw)(drawLiveChat);
     shared.renderRouterFailover?.();
     renderSuperMain(opts);
     (0, shared.renderRun)();
-    (0, shared.syncTopicDecor)?.();
+    (0, shared.syncTopicDecor)?.({ skipTaskPanel: true });
+    if (typeof shared.renderTaskPanel === "function") (0, shared.renderTaskPanel)();
     (0, shared.renderResourceAlerts)();
   }
   function routerRecoveryActions(problem = false) {
@@ -315,10 +317,7 @@ duomuApp.register(function* (shared) {
     return out;
   }
   function renderSuperMain(opts) {
-    if (shared.holdChatQuoteRender(opts)) {
-      if (shared.taskPanel && !shared.taskPanel.hidden) (0, shared.renderTaskPanel)();
-      return;
-    }
+    if (shared.holdChatQuoteRender(opts)) return;
     const force = opts === true || !!opts?.force;
     const forceBottom = !!opts?.scrollBottom;
     const wasReadingHistory = shared.readingHistory;
@@ -407,7 +406,6 @@ duomuApp.register(function* (shared) {
       crew.scrollLeft = wasAtRightEdge ? nextMax : prevScrollLeft;
       syncCrewOverflow();
     }
-    (0, shared.renderTaskPanel)();
     const banner = (0, shared.$)("#receipt-banner");
     const bannerHTML = duomuDeliveryReceipts.banner(shared.sup.offline_receipts || [], shared.esc);
     if (banner._html !== bannerHTML) banner.innerHTML = banner._html = bannerHTML;

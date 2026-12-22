@@ -246,24 +246,60 @@ internal data class SuperXCardLifecycle(
 )
 
 /**
- * Issues the lifecycle tokens for a single mirrored card within one process.
+ * Issues monotonic lifecycle tokens for the single mirrored SuperX card.
  *
  * `changedRecord` is an ordering token: the SuperX service discards an update whose record is
  * not greater than the last accepted one, so every create/update/end post gets the next
- * sequence value. The clock starts at zero on process start; after process death the first
- * post is a CREATE over the card the system keeps hosting (the default `dismissWhenKill=false`).
+ * sequence value. Production instances back the counter with [SuperXCardStore] so process death
+ * and restarts never regress `changedRecord` back to 1 over a card OriginOS still hosts.
  */
-internal class SuperXCardClock {
-    private var sequence = 0
+internal class SuperXCardClock(
+    initialSequence: Int = 0,
+    private val persistSequence: (Int) -> Boolean = { true },
+) {
+    constructor(context: Context) : this(SuperXCardStore(context))
 
-    fun create(): SuperXCardLifecycle =
-        SuperXCardLifecycle(VivoSuperX.OPERATION_CREATE, ++sequence)
+    internal constructor(store: SuperXCardStore) : this(
+        initialSequence = store.readSequence(),
+        persistSequence = store::commitSequence,
+    )
 
-    fun update(): SuperXCardLifecycle =
-        SuperXCardLifecycle(VivoSuperX.OPERATION_UPDATE, ++sequence)
+    private var sequence = initialSequence.coerceAtLeast(0)
 
-    fun end(): SuperXCardLifecycle =
-        SuperXCardLifecycle(VivoSuperX.OPERATION_END, ++sequence)
+    /**
+     * Raises the sequence floor to at least [minSequence] (for example from an active legacy 4101
+     * carrier on in-place upgrade) before allocating the next lifecycle token.
+     */
+    @Synchronized
+    fun raiseFloor(minSequence: Int): Boolean {
+        if (minSequence <= sequence) return true
+        if (!persistSequence(minSequence)) return false
+        sequence = minSequence
+        return true
+    }
+
+    @Synchronized
+    private fun next(persist: (Int) -> Boolean): Int? {
+        // Never wrap Int.MAX_VALUE back to 1: OriginOS requires strictly increasing records, so
+        // exhaustion must degrade instead of emitting a smaller token over a live card.
+        if (sequence >= Int.MAX_VALUE) return null
+        val candidate = sequence + 1
+        if (!persist(candidate)) return null
+        sequence = candidate
+        return candidate
+    }
+
+    @Synchronized
+    fun currentSequence(): Int = sequence
+
+    fun create(persist: (Int) -> Boolean = persistSequence): SuperXCardLifecycle? =
+        next(persist)?.let { SuperXCardLifecycle(VivoSuperX.OPERATION_CREATE, it) }
+
+    fun update(persist: (Int) -> Boolean = persistSequence): SuperXCardLifecycle? =
+        next(persist)?.let { SuperXCardLifecycle(VivoSuperX.OPERATION_UPDATE, it) }
+
+    fun end(persist: (Int) -> Boolean = persistSequence): SuperXCardLifecycle? =
+        next(persist)?.let { SuperXCardLifecycle(VivoSuperX.OPERATION_END, it) }
 
     /**
      * Token for one render of a logical tag: the first mirror of a tag is CREATE, every later
@@ -271,8 +307,12 @@ internal class SuperXCardClock {
      * fixed, but the caller's tag is the stable vendor-neutral live-notification tag for the
      * scope, so a count change such as 待确认 2 -> 待确认 1 stays on the UPDATE path.
      */
-    fun forTag(activeTag: String?, tag: String): SuperXCardLifecycle =
-        if (activeTag == tag) update() else create()
+    fun forTag(
+        activeTag: String?,
+        tag: String,
+        persist: (Int) -> Boolean = persistSequence,
+    ): SuperXCardLifecycle? =
+        if (activeTag == tag) update(persist) else create(persist)
 }
 
 /**

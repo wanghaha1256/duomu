@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,7 +20,22 @@ const switchPause = 1500 * time.Millisecond
 var (
 	pendingSwitchPollInterval = 500 * time.Millisecond
 	pendingSwitchMaxRetries   = 8
+	codexModelConfirmWait     = 3 * time.Second
+	codexModelPollInterval    = 100 * time.Millisecond
 )
+
+var (
+	codexModelUnavailRe  = regexp.MustCompile(`(?i)\bModel\s+['"` + "`" + `][^'"` + "`" + `]+['"` + "`" + `]\s+is unavailable\b`)
+	codexModelUnknownRe  = regexp.MustCompile(`(?i)\bUnknown model\b`)
+	codexEffortUnsupRe   = regexp.MustCompile(`(?i)\bReasoning effort\s+['"` + "`" + `][^'"` + "`" + `]+['"` + "`" + `]\s+is not supported for model\b`)
+	codexUnexpectedArgRe = regexp.MustCompile(`(?i)\bUnexpected argument\s+['"` + "`" + `][^'"` + "`" + `]+['"` + "`" + `]`)
+	codexNotAvailTUIRe   = regexp.MustCompile(`(?i)\bNot available in TUI yet\b`)
+	codexSlugSepRe       = regexp.MustCompile(`[\s_]+`)
+)
+
+func isCodexEffortToken(tok string) bool {
+	return tok == "none" || tok == "default" || slices.Contains(effortOrder, tok)
+}
 
 type pendingModelSwitch struct {
 	Kind      string      `json:"kind"`
@@ -256,6 +273,268 @@ func (s *Server) paneSwitchReadiness(ctx context.Context, id, kind string) (stri
 	return "busy", nil
 }
 
+func codexModelError(code, message string) error {
+	return &HerdrError{Code: code, Message: message}
+}
+
+func isTerminalModelSwitchError(err error) bool {
+	var he *HerdrError
+	if !errors.As(err, &he) {
+		return false
+	}
+	switch he.Code {
+	case "codex_model_rejected", "codex_model_unconfirmed", "claude_effort":
+		return true
+	}
+	return false
+}
+
+func codexScreenAbove(plain string) []string {
+	_, above := screenInputBox(plain, "codex")
+	out := make([]string, 0, len(above))
+	for _, line := range above {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// newScreenTail returns lines appended to nowLines after the longest suffix of
+// beforeLines matching a prefix of nowLines (handles both normal appends and
+// rolling 120-line scrollback buffers).
+func newScreenTail(beforeLines, nowLines []string) []string {
+	if len(nowLines) == 0 || slices.Equal(beforeLines, nowLines) {
+		return nil
+	}
+	if len(beforeLines) == 0 {
+		return nowLines
+	}
+	maxOverlap := min(len(beforeLines), len(nowLines))
+	for m := maxOverlap; m >= 1; m-- {
+		if slices.Equal(beforeLines[len(beforeLines)-m:], nowLines[:m]) {
+			return nowLines[m:]
+		}
+	}
+	return nowLines
+}
+
+func codexParagraphs(lines []string) []string {
+	var paras []string
+	var cur string
+	flush := func() {
+		if cur != "" {
+			paras = append(paras, cur)
+			cur = ""
+		}
+	}
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			flush()
+			continue
+		}
+		isBullet := false
+		for _, pfx := range []string{"•", "◦", "⎿", "ℹ", "›", "❯"} {
+			if rest, ok := strings.CutPrefix(t, pfx); ok {
+				isBullet = true
+				t = strings.TrimSpace(rest)
+				break
+			}
+		}
+		if isBullet {
+			flush()
+			cur = t
+		} else if cur == "" {
+			cur = t
+		} else {
+			cur += " " + t
+		}
+	}
+	flush()
+	return paras
+}
+
+func codexModelPickerOpen(plain string) bool {
+	return strings.Contains(plain, "Select Model and Effort") ||
+		strings.Contains(plain, "Press enter to select reasoning effort") ||
+		(strings.Contains(plain, "Select Model") && strings.Contains(plain, "Pick a quick auto mode"))
+}
+
+func codexModelRejection(added []string) string {
+	for _, p := range codexParagraphs(added) {
+		if codexModelUnavailRe.MatchString(p) ||
+			codexModelUnknownRe.MatchString(p) ||
+			codexEffortUnsupRe.MatchString(p) ||
+			codexUnexpectedArgRe.MatchString(p) ||
+			codexNotAvailTUIRe.MatchString(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func normalizeCodexModelToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return codexSlugSepRe.ReplaceAllString(s, "-")
+}
+
+func codexModelMatches(got, want string) bool {
+	return got != "" && want != "" && normalizeCodexModelToken(got) == normalizeCodexModelToken(want)
+}
+
+func parseCodexModelReceiptLine(p string) (model, effort string, ok bool) {
+	low := strings.ToLower(p)
+	idx := strings.Index(low, "model changed to ")
+	if idx < 0 {
+		return "", "", false
+	}
+	rest := strings.TrimSpace(p[idx+len("model changed to "):])
+	if end := strings.Index(strings.ToLower(rest), " for this conversation"); end >= 0 {
+		rest = strings.TrimSpace(rest[:end])
+	}
+	rest = strings.TrimRight(rest, ".!。 ")
+	if rest == "" {
+		return "", "", false
+	}
+	// Handle trailing parenthesized effort: "gpt-5.4 (high)"
+	if open := strings.LastIndex(rest, "("); open > 0 && strings.HasSuffix(rest, ")") {
+		inside := strings.ToLower(strings.TrimSpace(rest[open+1 : len(rest)-1]))
+		if isCodexEffortToken(inside) {
+			return strings.TrimSpace(rest[:open]), inside, true
+		}
+	}
+	// Handle trailing token effort: "gpt-5.4 high" or "gpt-5.4 · high"
+	fields := strings.Fields(rest)
+	if len(fields) >= 2 {
+		last := strings.ToLower(strings.Trim(fields[len(fields)-1], ".,·"))
+		if isCodexEffortToken(last) {
+			m := strings.TrimRight(strings.Join(fields[:len(fields)-1], " "), " ·,")
+			if m != "" {
+				return m, last, true
+			}
+		}
+	}
+	return rest, "", true
+}
+
+func codexModelConfirmed(added []string) (model, effort string, ok bool) {
+	paras := codexParagraphs(added)
+	for i := len(paras) - 1; i >= 0; i-- {
+		if m, e, found := parseCodexModelReceiptLine(paras[i]); found {
+			return m, e, true
+		}
+	}
+	return "", "", false
+}
+
+func (h *Herdr) closeCodexModelPicker(ctx context.Context, pane string) {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeEffortCloseWait)
+	defer cancel()
+	_ = h.SendKeys(closeCtx, pane, "esc")
+}
+
+// switchCodexModel submits /model to Codex and waits for an explicit terminal
+// receipt ("Model changed to ...") so submission is never mistaken for
+// application when Codex drops or rejects the switch.
+func (h *Herdr) switchCodexModel(ctx context.Context, pane, model, effort string) (string, string, error) {
+	cmd := "/model " + model
+	if effort != "" {
+		cmd += " --reasoning=" + effort
+	}
+	before, err := h.Read(ctx, pane, "recent", "text", promptReadLines)
+	if err != nil {
+		return "", "", err
+	}
+	beforePlain := plainClaudeEffort(before.Text)
+	if screenAsks(beforePlain) {
+		return "", "", &HerdrError{Code: "agent_blocked", Message: "agent is showing a question"}
+	}
+	beforeAbove := codexScreenAbove(beforePlain)
+	beforePicker := codexModelPickerOpen(beforePlain)
+
+	if err := h.submit(ctx, pane, pane, cmd); err != nil {
+		return "", "", fmt.Errorf("%s: %w", cmd, err)
+	}
+
+	confirmCtx, cancelConfirm := context.WithTimeout(ctx, codexModelConfirmWait)
+	defer cancelConfirm()
+
+	start := time.Now()
+	enterRetried := false
+	modelOnlyConfirmed := false
+	unconfirmedErr := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if modelOnlyConfirmed && effort != "" {
+			return codexModelError("codex_model_unconfirmed", "Codex 回执仅确认模型为 "+model+"，未确认思考强度 "+effort)
+		}
+		return codexModelError("codex_model_unconfirmed", "未读到 Codex 的模型切换生效回执，请查看会话终端")
+	}
+	for {
+		now, err := h.Read(confirmCtx, pane, "recent", "text", promptReadLines)
+		if err != nil {
+			if isPaneChanged(err) || notFound(err) {
+				return "", "", err
+			}
+			if confirmCtx.Err() != nil {
+				return "", "", unconfirmedErr()
+			}
+		} else {
+			nowPlain := plainClaudeEffort(now.Text)
+			if !beforePicker && codexModelPickerOpen(nowPlain) {
+				h.closeCodexModelPicker(ctx, pane)
+				return "", "", codexModelError("codex_model_rejected", "Codex 打开了模型选择器，未能直接应用切换")
+			}
+			added := newScreenTail(beforeAbove, codexScreenAbove(nowPlain))
+			if reason := codexModelRejection(added); reason != "" {
+				return "", "", codexModelError("codex_model_rejected", "Codex 拒绝了模型切换："+reason)
+			}
+			if gotModel, gotEffort, ok := codexModelConfirmed(added); ok {
+				if !codexModelMatches(gotModel, model) {
+					return "", "", codexModelError("codex_model_rejected", "Codex 回执显示模型为 "+gotModel+"，请求的是 "+model)
+				}
+				if effort != "" {
+					if gotEffort == "" {
+						// Explicit effort was requested, but receipt only confirmed the
+						// model; wait for an effort receipt instead of claiming success.
+						modelOnlyConfirmed = true
+					} else if !strings.EqualFold(gotEffort, effort) {
+						return "", "", codexModelError("codex_model_rejected", "Codex 回执显示思考强度为 "+gotEffort+"，请求的是 "+effort)
+					} else {
+						return model, effort, nil
+					}
+				} else {
+					actualEffort := ""
+					if gotEffort != "" && gotEffort != "default" {
+						actualEffort = gotEffort
+					}
+					return model, actualEffort, nil
+				}
+			}
+			if !enterRetried && time.Since(start) >= codexModelConfirmWait/2 &&
+				screenHasUnsentPrompt(nowPlain, cmd, "codex") && !screenAsks(nowPlain) {
+				enterRetried = true
+				if err := h.SendKeys(confirmCtx, pane, "enter"); err != nil {
+					if isPaneChanged(err) || notFound(err) {
+						return "", "", err
+					}
+					if confirmCtx.Err() != nil {
+						return "", "", unconfirmedErr()
+					}
+				}
+			}
+		}
+		if confirmCtx.Err() != nil {
+			return "", "", unconfirmedErr()
+		}
+		if err := sleepCtx(confirmCtx, codexModelPollInterval); err != nil {
+			return "", "", unconfirmedErr()
+		}
+	}
+}
+
 func (s *Server) executeModelSwitch(ctx context.Context, id, kind string, from, to [2]string) (map[string]any, error) {
 	if kind == "claude" {
 		if to[0] != from[0] || !slices.Contains(allEfforts, to[1]) {
@@ -269,17 +548,22 @@ func (s *Server) executeModelSwitch(ctx context.Context, id, kind string, from, 
 		if err != nil {
 			return nil, err
 		}
-		model := ""
-		if run, ok := s.herdr.Run(id); ok {
-			model = run[0]
-		}
-		s.herdr.RememberRun(id, model, actual)
+		s.herdr.RememberEffortSwitch(id, actual)
 		forgetLocalTitles()
 		return map[string]any{"ok": true, "effort": actual}, nil
 	}
 	cmds := switchCommands(kind, from, to)
 	if len(cmds) == 0 {
 		return nil, errors.New("nothing to change")
+	}
+	if kind == "codex" {
+		actualModel, actualEffort, err := s.herdr.switchCodexModel(ctx, id, to[0], to[1])
+		if err != nil {
+			return nil, err
+		}
+		s.herdr.RememberRunSwitch(id, actualModel, actualEffort)
+		forgetLocalTitles()
+		return map[string]any{"ok": true, "sent": cmds, "model": actualModel, "effort": actualEffort}, nil
 	}
 	for i, c := range cmds {
 		if i > 0 {
@@ -291,7 +575,7 @@ func (s *Server) executeModelSwitch(ctx context.Context, id, kind string, from, 
 			return nil, fmt.Errorf("%s: %w", c, err)
 		}
 	}
-	s.herdr.RememberRun(id, to[0], to[1])
+	s.herdr.RememberRunSwitch(id, to[0], to[1])
 	forgetLocalTitles()
 	return map[string]any{"ok": true, "sent": cmds}, nil
 }
@@ -418,6 +702,10 @@ func (s *Server) watchPendingSwitch(id string, stopCh chan struct{}) {
 			if isPaneChanged(err) || notFound(err) {
 				return s.clearPendingSwitchIfGen(id, gen)
 			}
+			if isTerminalModelSwitchError(err) {
+				log.Printf("pending model switch for %s failed: %v", id, err)
+				return s.clearPendingSwitchIfGen(id, gen)
+			}
 			var he *HerdrError
 			if errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_busy") {
 				return false
@@ -491,6 +779,9 @@ func (s *Server) flushPendingSwitchBeforeSubmit(ctx context.Context, id string, 
 			if _, err := s.executeModelSwitch(applyCtx, id, sw.Kind, sw.From, [2]string{sw.Model, sw.Effort}); err == nil {
 				s.clearPendingSwitchIfGen(id, gen)
 			} else if isPaneChanged(err) || notFound(err) {
+				s.clearPendingSwitchIfGen(id, gen)
+			} else if isTerminalModelSwitchError(err) {
+				log.Printf("flush pending model switch for %s: %v", id, err)
 				s.clearPendingSwitchIfGen(id, gen)
 			} else {
 				log.Printf("flush pending model switch for %s: %v", id, err)

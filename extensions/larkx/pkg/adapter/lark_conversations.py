@@ -1,7 +1,7 @@
 """Feishu conversations, read state and message actions."""
 import base64
-import json
 import logging
+import threading
 import time
 
 import actions
@@ -9,6 +9,7 @@ import forward_view
 import lark_inbox
 import message_view
 import richtext
+from user_profile import locale_key, translated_text
 
 log = logging.getLogger("larkx")
 
@@ -23,6 +24,7 @@ DOC_CHAT = "doc:"  # a document's comments are a chat of their own
 MEDIA_MOST = 20 << 20
 CHAT_TOPICS = 3  # Chat.ChatMode THREAD_V2: a topic group, whose unread count is new topics
 CHAT_STATE_TTL = 120  # seconds: refresh mute/fold/chat-mode state faster than display names
+AT_CHATS_TTL = 10.0  # seconds: share account-level unread @ snapshot across batches in one read sync
 READ_BATCH = 100
 CHATTER_BATCH = 50
 AT_ALL = "all"  # the user id of an @所有人
@@ -60,6 +62,16 @@ def picture_url(image):
     return ""
 
 
+def chatter_translations(person):
+    display = person.get("displayName") or {}
+    english = {"en_us": person["enUsName"]} if person.get("enUsName") else {}
+    return {
+        **english,
+        **{locale_key(key): value for key, value in (person.get("internationalName") or {}).items() if value},
+        **{locale_key(key): value for key, value in (display.get("i18nVals") or {}).items() if value},
+    }
+
+
 def unread_of(info):
     """A chat's unread count as Feishu's own list shows it: messages, or new topics in a topic group."""
     if info.get("chatMode") == CHAT_TOPICS:
@@ -86,33 +98,147 @@ class FeishuConversations:
         other = next((v for k, v in people.items() if k != self.me), None) or people.get(self.me)
         return other[1] if other else ""
 
-    def chatters(self, chat):
-        """A direct chat's people, {user id: (name, picture, bot flag or None)}, cached for an hour."""
-        if self.client is None:
+    def _chatters(self, chat):
+        with self._mu:
+            client, names = self.client, self.names
+        if client is None:
             return {}
 
         def look():
-            r = self.client.api("chats.PullChatChattersRequest", {"chatId": chat, "needChatters": True, "limit": 10}) or {}
-            people = {k: [v.get("localizedName") or v.get("name") or "", picture_url(v.get("avatar") or {}), v["type"] == CHATTER_BOT if v.get("type") in (CHATTER_USER, CHATTER_BOT) else None]
-                      for k, v in (r.get("chatters") or {}).items()}
-            return json.dumps(people, ensure_ascii=False) if people else ""
+            reply = client.api("chats.PullChatChattersRequest", {"chatId": chat, "needChatters": True, "limit": 10}) or {}
+            people = {}
+            for uid, person in (reply.get("chatters") or {}).items():
+                kind = person.get("type")
+                bot = kind == CHATTER_BOT if kind in (CHATTER_USER, CHATTER_BOT) else None
+                people[uid] = (
+                    person.get("localizedName") or person.get("name") or "",
+                    picture_url(person.get("avatar") or {}), bot, chatter_translations(person),
+                )
+                names.put("user-i18n:" + uid, people[uid][3])
+            return people
 
-        got = self.names.get("chatters:" + chat, look)
-        return {k: tuple(v) for k, v in json.loads(got).items()} if got else {}
+        return names.get("chatters:" + chat, look) or {}
+
+    def chatters(self, chat):
+        """A direct chat's people, {user id: (name, picture, bot flag or None)}, cached for an hour."""
+        return {uid: person[:3] for uid, person in self._chatters(chat).items()}
+
+    def inbox_chat_name(self, chat, info, locale):
+        key = locale_key(locale)
+        if info.get("type") == CHAT_P2P:
+            return next((person[3].get(key, "") for uid, person in self._chatters(chat).items()
+                         if uid != self.me and person[2]), "")
+        i18n = info.get("i18nInf") or {}
+        return (translated_text(i18n.get("i18nNames"), key)
+                or translated_text(info.get("i18nNames"), key)
+                or translated_text(i18n.get("i18nTranslatedNames"), key))
+
+    def inbox_bot_names(self, chat, uids, locale):
+        names = self.names
+        self.cache_chat_profiles(chat, (uid for uid in uids if names.peek("user-i18n:" + uid) is None))
+        key = locale_key(locale)
+        return {uid: (names.peek("user-i18n:" + uid) or {}).get(key, "") for uid in uids}
+
+    def _invalidate_at_chats_locked(self):
+        self._at_chats_gen = getattr(self, "_at_chats_gen", 0) + 1
+        self._at_chats_cache = None
+        old = getattr(self, "_at_chats_inflight", None)
+        self._at_chats_inflight = None
+        if old is not None:
+            old[3].set()
+
+    def _at_chats_token_current(self, token):
+        if token is None:
+            return False
+        gen, client, me = token
+        with self._mu:
+            return (getattr(self, "_at_chats_gen", 0) == gen
+                    and self.client is client
+                    and getattr(self, "me", "") == me)
+
+    def _at_chats_snapshot(self):
+        """Returns (at_chat_ids, token) where token identifies the (gen, client, me)
+        snapshot generation so callers like unread() can verify freshness before returning."""
+        while True:
+            with self._mu:
+                client, me = self.client, getattr(self, "me", "")
+                gen = getattr(self, "_at_chats_gen", 0)
+                token = (gen, client, me)
+                cached = getattr(self, "_at_chats_cache", None)
+                if (cached is not None and time.monotonic() < cached[0]
+                        and cached[1] == gen and cached[2] is client and cached[3] == me):
+                    return set(cached[4]), token
+                if client is None:
+                    return set(), token
+                inflight = getattr(self, "_at_chats_inflight", None)
+                if inflight is not None and inflight[0] == gen and inflight[1] is client and inflight[2] == me:
+                    ev = inflight[3]
+                    is_leader = False
+                else:
+                    ev = threading.Event()
+                    inflight = [gen, client, me, ev, None, None]
+                    self._at_chats_inflight = inflight
+                    is_leader = True
+
+            if not is_leader:
+                ev.wait()
+                with self._mu:
+                    cur_gen = getattr(self, "_at_chats_gen", 0)
+                    if cur_gen != gen or self.client is not client or getattr(self, "me", "") != me:
+                        continue
+                    exc = inflight[5]
+                    res = inflight[4]
+                if exc is not None:
+                    raise exc
+                if res is None:
+                    continue
+                return set(res), token
+
+            try:
+                ids = [str(i) for i in (client.api("messages.PullUnreadAtMessageIdsRequest", {}) or {}).get("messageIds") or []]
+                with self._mu:
+                    unknown = [i for i in ids if i not in self.msg_chat]
+                for i in range(0, len(unknown), READ_BATCH):
+                    got = (client.api("messages.PullMessagesByIdsRequest", {"messageIds": unknown[i:i + READ_BATCH]}) or {}).get("messages") or {}
+                    with self._mu:
+                        for mid, m in got.items():
+                            self.msg_chat[str(mid)] = str(m.get("chatId") or "")
+                        while len(self.msg_chat) > RECENT_MOST:
+                            self.msg_chat.popitem(last=False)
+                with self._mu:
+                    result = {self.msg_chat.get(i) for i in ids} - {"", None}
+                    cur_gen = getattr(self, "_at_chats_gen", 0)
+                    same_gen = (cur_gen == gen and self.client is client and getattr(self, "me", "") == me)
+                    if same_gen:
+                        self._at_chats_cache = (time.monotonic() + AT_CHATS_TTL, gen, client, me, frozenset(result))
+                        inflight[4] = frozenset(result)
+                    if getattr(self, "_at_chats_inflight", None) is inflight:
+                        self._at_chats_inflight = None
+                    ev.set()
+                    if same_gen:
+                        return result, token
+                # Generation advanced while this request was in flight: discard the
+                # stale @ snapshot and re-read for the current generation so callers
+                # (including unread()) never observe pre-read at_me=true.
+                continue
+            except BaseException as exc:
+                with self._mu:
+                    cur_gen = getattr(self, "_at_chats_gen", 0)
+                    if cur_gen == gen and self.client is client and getattr(self, "me", "") == me:
+                        inflight[5] = exc
+                    if getattr(self, "_at_chats_inflight", None) is inflight:
+                        self._at_chats_inflight = None
+                    ev.set()
+                raise
 
     def at_chats(self):
         """The chats of the unread messages that @-mention you or everyone, as Feishu keeps them
-        (cards too), the newest hundred: their chats looked up once a message."""
-        ids = [str(i) for i in (self.client.api("messages.PullUnreadAtMessageIdsRequest", {}) or {}).get("messageIds") or []]
-        unknown = [i for i in ids if i not in self.msg_chat]
-        for i in range(0, len(unknown), READ_BATCH):
-            got = (self.client.api("messages.PullMessagesByIdsRequest", {"messageIds": unknown[i:i + READ_BATCH]}) or {}).get("messages") or {}
-            with self._mu:
-                for mid, m in got.items():
-                    self.msg_chat[str(mid)] = str(m.get("chatId") or "")
-                while len(self.msg_chat) > RECENT_MOST:
-                    self.msg_chat.popitem(last=False)
-        return {self.msg_chat.get(i) for i in ids} - {"", None}
+        (cards too), the newest hundred: their chats looked up once a message.
+
+        Cached briefly per (gen, client, me) so multi-batch read-state syncs reuse one account-level lookup,
+        with generation fencing against concurrent read-position writes and same-generation coalescing.
+        """
+        return self._at_chats_snapshot()[0]
 
     def mark_read(self, chats, max_unread=None):
         """Marks chats read up to their last message, as opening them in Feishu does. Topic groups keep
@@ -157,6 +283,8 @@ class FeishuConversations:
             confirmed = result.get("chats", {}).get(chat, {}).get("readPosition")
         if confirmed is None or int(confirmed) < position:
             raise ValueError("飞书没有确认已读位置 %d" % position)
+        with self._mu:
+            self._invalidate_at_chats_locked()
         self.history.invalidate(chat)
         self.native_inbox.invalidate(chat)
 
@@ -243,6 +371,7 @@ class FeishuConversations:
                 person = people.get(uid)
                 if not person:
                     continue
+                names.put("user-i18n:" + uid, chatter_translations(person))
                 if "type" in person:
                     names.put("sender_type:" + uid, person["type"])
                 picture = picture_url(person.get("avatar") or {})
@@ -293,8 +422,8 @@ class FeishuConversations:
             while len(self.own_cids) > RECENT_MOST:
                 self.own_cids.popitem(last=False)
 
-    def inbox_recent(self, chat, before=""):
-        return self.native_inbox.recent(chat, before)
+    def inbox_recent(self, chat, before="", lang=""):
+        return self.native_inbox.recent(chat, before, lang)
 
     def inbox_lark_action(self, params):
         return self.native_inbox.action(params)
@@ -377,12 +506,12 @@ class FeishuConversations:
                 self._emojis = (time.monotonic() + EMOJI_TTL, out)
         return out
 
-    def describe_message(self, msg, forwards=None):
-        locale = "zh_CN"
-        if msg.get("msg_type") == forward_view.MERGE_FORWARD:
+    def describe_message(self, msg, forwards=None, *, locale=""):
+        if not locale and msg.get("msg_type") == forward_view.MERGE_FORWARD:
             auth = getattr(self.client, "auth", None)
             region = getattr(auth, "region", None) or self.U.region.get_region(self.region)
             locale = region.locale
+        locale = locale or "zh_CN"
         view, preview = message_view.describe(self.U, msg, emojis=self.emojis, me=self.me, locale=locale)
         if view and view["kind"] == "forward":
             chat, entries = forward_view.snapshot_authors(msg, view, picture_url, locale)

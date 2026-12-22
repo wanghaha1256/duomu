@@ -34,10 +34,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
-import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
-import java.util.HexFormat
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class SyncStatus { UNPAIRED, CONNECTING, SYNCED, OFFLINE }
 
@@ -51,17 +51,6 @@ data class CompanionState(
     val busy: Boolean = true,
     val decisionPhases: Map<String, DecisionPhase> = emptyMap(),
 )
-
-internal class PairedSession(val credentials: HubCredentials) {
-    val scope: String = MessageDigest.getInstance("SHA-256")
-        .digest((credentials.origin + "\n" + credentials.deviceId + "\n" + credentials.token).encodeToByteArray())
-        .let { HexFormat.of().formatHex(it) }
-    val versions = FeedVersions()
-    var snapshot = CachedSnapshot(emptyMap(), null)
-    var activeSchedule: Boolean? = null
-    val checks = CheckInFlight()
-    val settled = mutableSetOf<String>()
-}
 
 class CompanionRuntime(internal val context: Context, internal val api: HubApi = HubApi()) : KeepAliveRuntimeBinding {
     internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -78,21 +67,24 @@ class CompanionRuntime(internal val context: Context, internal val api: HubApi =
     internal val visible = MutableStateFlow(false)
     private val surfaceChanges = MutableStateFlow(0L)
     private var surfaceTimer: Job? = null
-    private val work = SyncWork(context)
+    internal val work = SyncWork(context)
     private val refreshLock = Mutex()
     private val readSync = ReadSyncQueue(appScope) { runQueuedReadSync() }
     internal val foregroundRefresh = ForegroundDecisionRefresh(appScope)
     internal val superRead = SharedSuperRead(appScope) { session -> paired.value === session }
     internal val authRecheck = SessionAuthRecheck(appScope) { session -> paired.value === session }
     internal var unauthorizedRecheckDelayMillis: Long = SyncPolicy.UNAUTHORIZED_RECHECK_DELAY_MILLIS
+    internal var overviewRecoveryFeedTimeoutMillis: Long = OVERVIEW_RECOVERY_FEED_TIMEOUT_MILLIS
     private val autoPickCursorStore = AutoPickCursorStore(context)
     internal val autoPickReceipts = AutoPickReceiptSyncer(api, autoPickCursorStore)
     internal val autoPickReceiptLock = Mutex()
     val notifications = LiveNotifications(context)
-    private val keepAlive = KeepAliveController(context)
+    internal val keepAlive = KeepAliveController(context, onStartRejected = ::onKeepAliveStartRejected)
     internal val keepAliveRunning = keepAlive.running
     internal val hubStreamScope = MutableStateFlow<String?>(null)
     internal val observedNetwork = MutableStateFlow<ObservedNetwork?>(null)
+    internal val reconnectWakeGeneration = AtomicLong(0L)
+    internal val backoffWakeup = AtomicReference<CompletableDeferred<Unit>?>(null)
 
     init {
         appScope.launch { restore() }
@@ -120,13 +112,15 @@ class CompanionRuntime(internal val context: Context, internal val api: HubApi =
 
     override fun shouldKeepAliveRunning() = paired.value != null && notifications.settings.value.keepAliveEnabled
     override fun keepAliveNotification() = notifications.keepAliveNotification()
-    override fun onKeepAliveForegroundChanged(running: Boolean) =
-        if (running) keepAlive.onForegroundEntered() else keepAlive.onForegroundStopped()
+    override fun onKeepAliveForegroundChanged(running: Boolean, attemptToken: Long?) =
+        if (running) keepAlive.onForegroundEntered(attemptToken) else keepAlive.onForegroundStopped(attemptToken)
 
-    internal fun retryKeepAlive(): Boolean = updateKeepAliveService()
+    override fun onKeepAliveStartFailed(attemptToken: Long?): Boolean = keepAlive.onForegroundStartFailed(attemptToken)
 
-    private fun updateKeepAliveService() =
-        keepAlive.sync(notifications.settings.value.keepAliveEnabled, paired.value != null)
+    override fun isCurrentKeepAliveAttempt(attemptToken: Long): Boolean = keepAlive.isCurrentAttempt(attemptToken)
+    override fun canAcceptKeepAliveAttempt(attemptToken: Long): Boolean = keepAlive.canAcceptAttempt(attemptToken)
+
+    private fun updateKeepAliveService() = ensureKeepAliveStarted()
 
     override suspend fun awaitReady() = firstLoad.await()
 
@@ -212,7 +206,10 @@ class CompanionRuntime(internal val context: Context, internal val api: HubApi =
         val becameVisible = isVisible && !visible.value
         visible.value = isVisible
         if (isVisible) refreshSurfaces()
-        if (becameVisible) paired.value?.let(::refreshDecisionsOnForeground)
+        if (becameVisible) {
+            wakeReconnect()
+            paired.value?.let(::refreshDecisionsOnForeground)
+        }
         if (isReady) updateKeepAliveService()
     }
 

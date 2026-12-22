@@ -93,7 +93,8 @@ public struct SnapshotProjection {
         timersFetchedAt: Date? = nil,
         asksFetchedAt: Date? = nil,
         now: Date = Date(),
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        previousTasks: [TaskItem]? = nil
     ) -> Dashboard {
         let stateAvailable = (state?["ok"] as? Bool) == true
         let paneState = stateAvailable ? state : lastGoodState
@@ -109,13 +110,13 @@ public struct SnapshotProjection {
         let workers = objects(superView, "workers").compactMap {
             projectWorker($0, paneById: paneById, workerFetchedAt: pendingFetchedAt, paneFetchedAt: stateFetchedAt)
         }
-        let pending = projectPending(superView)
-        let tasks = projectTasks(
+        let pending = projectPending(superView, key: "pending")
+        let rawOtherPending = projectPending(superView, key: "other_pending")
+        let tasks = previousTasks ?? projectTasks(
             memory: memory,
             tasksFetchedAt: tasksFetchedAt,
             workers: workers,
             pending: pending,
-            deliveries: deliveries,
             pendingFetchedAt: pendingFetchedAt
         )
         let leaders = projectLeaders(
@@ -126,22 +127,28 @@ public struct SnapshotProjection {
             cardActivity: activity["cards"] as? [String: Any]
         )
 
-        let pendingWithTask = pending.map { entry -> PendingDecision in
-            let matchingTask = tasks.first(where: { $0.decision == entry.id })
-                ?? singleMatch(tasks) { !entry.task.isEmpty && $0.workerNames.contains(entry.task) }
-            let matchingLeader = leaders.first(where: { $0.decision == entry.id })
-            let matchingWorker = workers.filter {
-                $0.name == entry.task && (entry.at == nil || $0.createdAt == nil || ($0.createdAt! <= entry.at!))
-            }.max { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
+        func enrichPending(_ items: [PendingDecision]) -> [PendingDecision] {
+            items.map { entry -> PendingDecision in
+                let matchingTask = tasks.first(where: { $0.decision == entry.id })
+                    ?? singleMatch(tasks) { !entry.task.isEmpty && $0.workerNames.contains(entry.task) }
+                let matchingLeader = leaders.first(where: { $0.decision == entry.id })
+                let matchingWorker = workers.filter {
+                    $0.name == entry.task && (entry.at == nil || $0.createdAt == nil || ($0.createdAt! <= entry.at!))
+                }.max { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
 
-            var copy = entry
-            copy.taskPath = matchingTask?.path ?? matchingLeader?.taskPath ?? ""
-            let taskMachine = matchingTask?.machineId ?? ""
-            let leaderMachine = matchingLeader?.machineId ?? ""
-            copy.machineId = !taskMachine.isEmpty ? taskMachine : (!leaderMachine.isEmpty ? leaderMachine : (matchingWorker?.machineId ?? ""))
-            copy.taskTitle = matchingTask?.title ?? matchingLeader?.title ?? ""
-            return copy
+                var copy = entry
+                copy.taskPath = matchingTask?.path ?? matchingLeader?.taskPath ?? ""
+                let taskMachine = matchingTask?.machineId ?? ""
+                let leaderMachine = matchingLeader?.machineId ?? ""
+                copy.machineId = !taskMachine.isEmpty ? taskMachine : (!leaderMachine.isEmpty ? leaderMachine : (matchingWorker?.machineId ?? ""))
+                copy.taskTitle = matchingTask?.title ?? matchingLeader?.title ?? ""
+                return copy
+            }
         }
+
+        let pendingWithTask = enrichPending(pending)
+        let mainPendingIds = Set(pendingWithTask.map(\.id))
+        let otherPendingWithTask = enrichPending(rawOtherPending.filter { !mainPendingIds.contains($0.id) })
 
         var workerByPane: [String: WorkerSnapshot] = [:]
         for w in workers.filter({ $0.matchedPane && !$0.pane.isEmpty && !$0.status.isEmpty })
@@ -155,15 +162,14 @@ public struct SnapshotProjection {
             stateFetchedAt: stateFetchedAt,
             nodes: nodes,
             tasks: tasks,
-            asks: asks,
-            asksFetchedAt: asksFetchedAt,
             dialogActivity: activity["dialogs"] as? [String: Any]
         )
 
-        let openTaskCount = objects(memory, "files").filter { isTaskPath(string($0, "name")) }.count
+        let openTaskCount = tasks.count
 
-        return Dashboard(
+        var dashboard = Dashboard(
             pending: pendingWithTask,
+            otherPending: otherPendingWithTask,
             blocked: blocked,
             tasks: tasks,
             openTaskCount: openTaskCount,
@@ -182,6 +188,41 @@ public struct SnapshotProjection {
             completedFetchedAt: completedFetchedAt,
             timersFetchedAt: timersFetchedAt
         )
+        applyDetails(to: &dashboard, asks: asks, deliveries: deliveries)
+        return dashboard
+    }
+
+    static func applyDetails(
+        to dashboard: inout Dashboard,
+        asks: [String: [String: Any]],
+        deliveries: [String: [String: Any]]
+    ) {
+        if !asks.isEmpty {
+            for index in dashboard.blocked.indices {
+                let pane = dashboard.blocked[index]
+                if let ask = asks[pane.id], let enriched = enrichingAsk(pane, with: ask) {
+                    dashboard.blocked[index] = enriched
+                }
+            }
+        }
+        if !deliveries.isEmpty {
+            for index in dashboard.tasks.indices {
+                if let delivery = deliveries[dashboard.tasks[index].path] {
+                    dashboard.tasks[index].delivery = parseDelivery(delivery)
+                }
+            }
+        }
+    }
+
+    static func enrichingAsk(_ original: BlockedPane, with ask: [String: Any]) -> BlockedPane? {
+        let sig = string(ask, "sig")
+        guard bool(ask, "asking"), original.sig.isEmpty || original.sig == sig else { return nil }
+        let approval = ask["approval"] as? [String: Any]
+        var pane = original
+        if pane.title.isEmpty { pane.title = string(approval, "title") }
+        pane.summary = string(approval, "question")
+        if pane.sig.isEmpty { pane.sig = sig }
+        return pane
     }
 
     public static func isTaskPath(_ path: String, archived: Bool = false) -> Bool {
@@ -267,9 +308,9 @@ public struct SnapshotProjection {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? localNodeID : raw
     }
 
-    private static func projectPending(_ payload: [String: Any]?) -> [PendingDecision] {
+    private static func projectPending(_ payload: [String: Any]?, key: String = "pending") -> [PendingDecision] {
         var seen: Set<String> = []
-        return objects(payload, "pending").compactMap { entry in
+        return objects(payload, key).compactMap { entry in
             let id = string(entry, "id")
             guard !id.isEmpty, seen.insert(id).inserted else { return nil }
             return PendingDecision(
@@ -371,8 +412,6 @@ public struct SnapshotProjection {
         stateFetchedAt: Date?,
         nodes: [NodeItem],
         tasks: [TaskItem],
-        asks: [String: [String: Any]],
-        asksFetchedAt: Date?,
         dialogActivity: [String: Any]?
     ) -> [BlockedPane] {
         var seen: Set<String> = []
@@ -383,29 +422,21 @@ public struct SnapshotProjection {
             let rawDialog = dialogActivity?[id] as? [String: Any]
             let dialog = (rawDialog != nil && !bool(rawDialog, "done")) ? rawDialog : nil
             let dialogSig = string(dialog, "sig")
-            let ask = asks[id].flatMap { candidate -> [String: Any]? in
-                guard bool(candidate, "asking") else { return nil }
-                if !dialogSig.isEmpty && dialogSig != string(candidate, "sig") { return nil }
-                return candidate
-            }
-            let approval = ask?["approval"] as? [String: Any]
             let machineId = machineKey(string(pane, "machine"))
             let task = singleMatch(tasks) { $0.workerPanes.contains(id) }
 
             let title = [
                 string(pane, "topic"),
                 string(pane, "name"),
-                string(pane, "title"),
-                string(approval, "title")
+                string(pane, "title")
             ].first(where: { !$0.isEmpty }) ?? ""
 
             return BlockedPane(
                 id: id,
                 title: title,
-                summary: string(approval, "question"),
                 machineId: machineId,
                 machineName: nodes.first(where: { $0.id == machineId })?.name ?? "",
-                sig: dialogSig.isEmpty ? string(ask, "sig") : dialogSig,
+                sig: dialogSig.isEmpty ? string(pane, "ask_sig") : dialogSig,
                 at: HubDateParser.parse(string(dialog, "at")) ?? HubDateParser.parse(string(pane, "human_at")),
                 taskPath: task?.path ?? "",
                 taskTitle: task?.title ?? "",
@@ -494,7 +525,6 @@ public struct SnapshotProjection {
         tasksFetchedAt: Date?,
         workers: [WorkerSnapshot],
         pending: [PendingDecision],
-        deliveries: [String: [String: Any]],
         pendingFetchedAt: Date?
     ) -> [TaskItem] {
         let followups = memory?["followup"] as? [String: Any]
@@ -574,7 +604,6 @@ public struct SnapshotProjection {
                 createdAt: HubDateParser.parse(string(followup, "created_at")),
                 updatedAt: HubDateParser.parse(string(followup, "last_progress_at")) ?? HubDateParser.parse(string(file, "mod")),
                 nextAt: HubDateParser.parse(string(followup, "next_at")),
-                delivery: deliveries[path].map(parseDelivery),
                 projects: projectsList,
                 followupStatus: rawStatus,
                 pane: crewPanes.count == 1 ? (crewPanes.first ?? "") : "",

@@ -74,7 +74,8 @@ type superView struct {
 	Paused       bool          `json:"paused"`
 	WorkerTitle  string        `json:"worker_title,omitempty"`
 	// Workbench: the 工作台 is turned on in 接入 (its entry shows).
-	Workbench bool `json:"workbench"`
+	Workbench     bool `json:"workbench"`
+	PromptButtons bool `json:"prompt_buttons"`
 	// Knowledge-base experiment. KB is only true while the experiment is
 	// fully on; the browser gates the whole entry on this strict equality so
 	// starting/error/stopping states never leak the archive.
@@ -322,11 +323,13 @@ type superActivity struct {
 type superCompactView struct {
 	Leaders             []leaderView            `json:"leaders,omitempty"`
 	Pending             []PendingItem           `json:"pending"`
+	OtherPending        []PendingItem           `json:"other_pending,omitempty"`
 	InboxPending        []InboxPendingItem      `json:"inbox_pending,omitempty"`
 	ExtLinks            map[string]string       `json:"ext_links,omitempty"`
 	Workers             any                     `json:"workers"`
 	ResourceAlerts      []resourceAlertView     `json:"resource_alerts,omitempty"`
 	Workbench           bool                    `json:"workbench"`
+	PromptButtons       bool                    `json:"prompt_buttons"`
 	KB                  bool                    `json:"kb"`
 	KBRev               uint64                  `json:"kb_rev,omitempty"`
 	KBStatus            string                  `json:"kb_status,omitempty"`
@@ -360,15 +363,20 @@ func (s *Server) superStateWindow(ctx context.Context, startup, allWorkers bool)
 	if ctx.Err() == nil {
 		s.sup.refreshRouterView()
 	}
-	return s.superStateSnapshot(startup, allWorkers, nil)
+	return s.superStateSnapshotCtx(ctx, startup, allWorkers, nil)
 }
 
 func (s *Server) superStateSnapshot(startup, allWorkers bool, res *routerListResult) superView {
+	return s.superStateSnapshotCtx(context.Background(), startup, allWorkers, res)
+}
+
+func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers bool, res *routerListResult) superView {
 	sp := s.sup
 	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Collie runs
+	promptButtons := s.ext.featureOn(featurePromptButtons)
 	inboxPend := s.inboxPending()
 	extLinks := s.ext.larkLinkStates(time.Now())
-	resourceAlerts := sp.resourceAlertViews(time.Now())
+	resourceAlerts := sp.resourceAlertViewsCtx(ctx, time.Now())
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	now := time.Now()
@@ -379,7 +387,7 @@ func (s *Server) superStateSnapshot(startup, allWorkers bool, res *routerListRes
 		routerLive, routerAlive = sp.routerFromProbeLocked(*res, now)
 	}
 	effective := sp.effectiveRouterSettingsLocked()
-	v := superView{Router: routerView{Kind: effective.Kind, Status: "asleep"}, Paused: sp.st.Settings.Paused, WorkerTitle: normalizeWorkerTitle(sp.st.Settings.WorkerTitle), Workbench: wb, ResourceAlerts: resourceAlerts}
+	v := superView{Router: routerView{Kind: effective.Kind, Status: "asleep"}, Paused: sp.st.Settings.Paused, WorkerTitle: normalizeWorkerTitle(sp.st.Settings.WorkerTitle), Workbench: wb, PromptButtons: promptButtons, ResourceAlerts: resourceAlerts}
 	if routerAlive {
 		v.Router = routerView{Alive: true, Status: routerLive.Status, PaneID: routerLive.Pane, Kind: routerLive.Kind}
 		if s.paneActivity(routerLive.Pane, routerLive.Kind, routerLive.Status) == compacting {
@@ -458,8 +466,7 @@ func (s *Server) superStateSnapshot(startup, allWorkers bool, res *routerListRes
 	v.LateReceipts = sp.lateReceiptViewsLocked(time.Now(), machines)
 	v.LateSummaries = sp.lateSummaryViewsLocked(time.Now(), machines)
 	v.Read = sp.mainRead
-	v.Pending = sp.pendingLocked(now)
-	v.OtherPending = sp.pendingForScopeLocked(now, false)
+	v.Pending, v.OtherPending = sp.pendingBothScopesLocked(now)
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
 	}
@@ -572,16 +579,21 @@ func buildSuperActivity(entries []*Entry, leaders []leaderView) superActivity {
 }
 
 func (s *Server) superCompactState(allWorkers bool) superCompactView {
+	return s.superCompactStateCtx(context.Background(), allWorkers)
+}
+
+func (s *Server) superCompactStateCtx(ctx context.Context, allWorkers bool) superCompactView {
 	sp := s.sup
 	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Collie runs
+	promptButtons := s.ext.featureOn(featurePromptButtons)
 	inboxPend := s.inboxPending()
 	extLinks := s.ext.larkLinkStates(time.Now())
-	resourceAlerts := sp.resourceAlertViews(time.Now())
+	resourceAlerts := sp.resourceAlertViewsCtx(ctx, time.Now())
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	now := time.Now()
 	leaders := sp.leaderViewsLocked()
-	pending := sp.pendingLocked(now)
+	pending, otherPending := sp.pendingBothScopesLocked(now)
 	if pending == nil {
 		pending = []PendingItem{}
 	}
@@ -590,11 +602,13 @@ func (s *Server) superCompactState(allWorkers bool) superCompactView {
 	return superCompactView{
 		Leaders:             leaders,
 		Pending:             pending,
+		OtherPending:        otherPending,
 		InboxPending:        inboxPend,
 		ExtLinks:            extLinks,
 		Workers:             workers,
 		ResourceAlerts:      resourceAlerts,
 		Workbench:           wb,
+		PromptButtons:       promptButtons,
 		KB:                  kbOn,
 		KBRev:               kbRev,
 		KBStatus:            kbStatus,

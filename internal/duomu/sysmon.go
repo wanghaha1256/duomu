@@ -26,8 +26,9 @@ const (
 	sysEvery = 10 * time.Second
 	sysKeep  = time.Hour
 	// verEvery: how often the agents' and herdr's versions are read again.
-	verEvery   = time.Hour
-	verTimeout = 5 * time.Second
+	verEvery        = time.Hour
+	verTimeout      = 10 * time.Second
+	verStartupRetry = 30 * time.Second
 
 	// Blackbox: attach Top-N memory processes to samples when memory >= 85%.
 	blackboxMemPct      = 85.0
@@ -122,11 +123,13 @@ func startSysmon(ctx context.Context, home string) *sysMonitor {
 	m := &sysMonitor{home: home, probe: newSysProbe(ctx), meter: newTokenMeter(home)}
 	m.sysinfo = m.probe.info()
 	go m.readVersions(ctx)
-	go m.run(ctx)
+	go runSysmonTicks(ctx, m.tick)
+	// The token meter owns its file offsets on a separate, serial loop.
+	go runSysmonTicks(ctx, m.meter.scan)
 	return m
 }
 
-func (m *sysMonitor) run(ctx context.Context) {
+func runSysmonTicks(ctx context.Context, tick func(time.Time)) {
 	for {
 		now := time.Now()
 		next := now.Truncate(sysEvery).Add(sysEvery)
@@ -135,7 +138,7 @@ func (m *sysMonitor) run(ctx context.Context) {
 			return
 		case <-time.After(next.Sub(now)):
 		}
-		m.tick(next)
+		tick(next)
 	}
 }
 
@@ -143,9 +146,6 @@ func (m *sysMonitor) tick(at time.Time) {
 	s := sysSample{T: at.Unix()}
 	disks := m.probe.sample(&s)
 	m.maybeAttachBlackbox(at, &s)
-	if m.meter != nil {
-		m.meter.scan(at)
-	}
 	m.mu.Lock()
 	m.disks = disks
 	m.ring = append(m.ring, s)
@@ -233,22 +233,37 @@ func (m *sysMonitor) report(since int64) sysReport {
 }
 
 func (m *sysMonitor) readVersions(ctx context.Context) {
-	for {
-		v := map[string]string{}
+	m.mu.Lock()
+	previous := m.versions
+	m.mu.Unlock()
+	for first := true; ctx.Err() == nil; first = false {
+		versions := map[string]string{}
+		missing := false
 		for _, name := range append(append([]string{}, agentKinds...), "herdr") {
 			if bin := findBin(name, m.home); bin != "" {
-				if ver := binVersion(ctx, bin); ver != "" {
-					v[name] = ver
+				ver := binVersion(ctx, bin)
+				if ver == "" {
+					ver = previous[name]
+				}
+				if ver != "" {
+					versions[name] = ver
+				} else {
+					missing = true
 				}
 			}
 		}
 		m.mu.Lock()
-		m.versions = v
+		m.versions = versions
 		m.mu.Unlock()
+		previous = versions
+		delay := verEvery
+		if first && missing {
+			delay = verStartupRetry
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(verEvery):
+		case <-time.After(delay):
 		}
 	}
 }

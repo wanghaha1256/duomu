@@ -1,8 +1,8 @@
 """Markdown to a Feishu post's rich text, and a received one back to text.
 
 Blocks become paragraphs, quotes and code blocks; inside a line, `code`,
-**bold**, *italic*, ~~strikethrough~~ and [links](https://…) keep their look. Anything else
-(tables, HTML) stays as the text it was written as.
+**bold**, *italic*, ~~strikethrough~~ and [links](https://…) keep their look.
+Explicit <at user_id="…">name</at> tags become native mentions.
 """
 import re
 
@@ -35,73 +35,67 @@ _QUOTE = re.compile(r"^\s{0,3}>\s?")
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _BULLET = re.compile(r"^(\s*)[-*+]\s+(\[[ xX]\]\s+)?")
 _RULE = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
-# Valid Feishu internal userId for AT elements: positive numeric ID or "all".
-_VALID_AT_UID = re.compile(r"^(?:[1-9]\d{0,31}|all)$")
-_AT_TAG = re.compile(r"""<at\s+(?:user_id|id)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*>([^<\n]*)</at>""")
-# One inline piece: `code`, <at user_id="…">name</at>, a [link](url), **bold**/__bold__, *italic*/_italic_, ~~strike~~, or a bare url.
-_INLINE = re.compile(
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+_AT_TAG = (
+    r"""(?<!\\)<at\s+(?:user_id|id)\s*=\s*(?P<at_quote>["'])\s*(?P<at_id>[1-9][0-9]{0,18})\s*(?P=at_quote)\s*>"""
+    r"(?P<at_name>[^<>\r\n]*)</at>"
+)
+# Find code before emphasis processing can split a code span at markup inside it.
+_AT_OUTSIDE_CODE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|" + _AT_TAG)
+_INLINE_PATTERN = (
     r"(`+)(.+?)\1"
-    r"""|<at\s+(?:user_id|id)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*>([^<\n]*)</at>"""
     r"|\[([^\]\n]+)\]\((https?://[^\s)]+)\)"
     r"|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__"
     r"|(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?!\w)|(?<![\w_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![\w])"
     r"|~~(?=[^\s~])(.+?)(?<=[^\s~])~~"
     r"|(https?://[^\s<>()\[\]]*[^\s<>()\[\].,;:!?。，；：！？、）】」』])"
 )
+_INLINE = re.compile(_INLINE_PATTERN)
+_INLINE_WITH_AT = re.compile(_INLINE_PATTERN + "|" + _AT_TAG)
 
 
-def _parse_at(raw_uid, raw_label):
-    """Validate and normalize an inline <at user_id="...">label</at> tag.
+def inline(text, style=None, *, mentions=True):
+    """A line's pieces: ("text", s, style), ("a", s, href), ("code", s) or ("at", label, user_id, style)."""
+    out = []
+    at_starts = {
+        m.start() for m in _AT_OUTSIDE_CODE.finditer(text) if m["at_id"] and int(m["at_id"]) < 1 << 63
+    } if mentions and "<at" in text else set()
+    pattern = _INLINE_WITH_AT if at_starts else _INLINE
 
-    Returns (display, uid) for valid numeric Feishu user IDs or "all",
-    or None so callers gracefully fall back to literal text.
-    """
-    uid = (raw_uid or "").strip()
-    if uid.lower() == "all":
-        uid = "all"
-    if not _VALID_AT_UID.match(uid):
-        return None
-    label = (raw_label or "").strip()
-    if not label:
-        display = "@所有人" if uid == "all" else "@"
-    elif label.startswith("@"):
-        display = label
-    else:
-        display = "@" + label
-    return display, uid
+    def parse(line, style, offset):
+        start = 0
 
+        def plain(value):
+            if value:
+                out.append(("text", value, dict(style)))
 
-def inline(text, style=None):
-    """A line's pieces: ("text", s, style), ("at", display, uid, style), ("a", s, href) or ("code", s)."""
-    out, at = [], 0
-    style = style or {}
+        def styled(match, group, extra):
+            parse(match[group], dict(style, **extra), offset + match.start(group))
 
-    def plain(s):
-        if s:
-            out.append(("text", s, dict(style)))
-
-    for m in _INLINE.finditer(text):
-        plain(text[at:m.start()])
-        at = m.end()
-        if m.group(2) is not None:
-            out.append(("code", m.group(2).strip() if m.group(1) != "`" else m.group(2)))
-        elif m.group(5) is not None:
-            parsed = _parse_at(m.group(3) if m.group(3) is not None else m.group(4), m.group(5))
-            if parsed is None:
-                plain(m.group(0))
+        for m in pattern.finditer(line):
+            plain(line[start:m.start()])
+            start = m.end()
+            if m[2] is not None:
+                out.append(("code", m[2].strip() if m[1] != "`" else m[2]))
+            elif m[3] is not None:
+                out.append(("a", m[3], m[4]))
+            elif m[5] is not None or m[6] is not None:
+                styled(m, 5 if m[5] is not None else 6, BOLD)
+            elif m[7] is not None or m[8] is not None:
+                styled(m, 7 if m[7] is not None else 8, ITALIC)
+            elif m[9] is not None:
+                styled(m, 9, STRIKE)
+            elif m[10] is not None:
+                out.append(("a", m[10], m[10]))
+            elif offset + m.start() in at_starts:
+                label = m["at_name"].strip()
+                display = label if label.startswith("@") else "@" + label
+                out.append(("at", display, m["at_id"], dict(style)))
             else:
-                out.append(("at", parsed[0], parsed[1], dict(style)))
-        elif m.group(6) is not None:
-            out.append(("a", m.group(6), m.group(7)))
-        elif m.group(8) is not None or m.group(9) is not None:
-            out.extend(inline(m.group(8) or m.group(9), dict(style, **BOLD)))
-        elif m.group(10) is not None or m.group(11) is not None:
-            out.extend(inline(m.group(10) or m.group(11), dict(style, **ITALIC)))
-        elif m.group(12) is not None:
-            out.extend(inline(m.group(12), dict(style, **STRIKE)))
-        else:
-            out.append(("a", m.group(13), m.group(13)))
-    plain(text[at:])
+                plain(m[0])
+        plain(line[start:])
+
+    parse(text, style or {}, 0)
     return out
 
 
@@ -129,7 +123,7 @@ def blocks(markdown, footer=""):
             fence, lang, code = m.group(1), m.group(2).lower(), []
             continue
         if _QUOTE.match(raw):
-            quote.append(inline(_QUOTE.sub("", raw, count=1)))
+            quote.append(inline(_QUOTE.sub("", raw, count=1), mentions=False))
             continue
         end_quote()
         if not raw.strip():
@@ -147,14 +141,14 @@ def blocks(markdown, footer=""):
             box = (b.group(2) or "").strip()
             mark = {"[ ]": "☐ ", "[x]": "☑ ", "[X]": "☑ "}.get(box, "• ")
             raw = b.group(1) + mark + raw[b.end():]
-        out.append(("p", inline(raw)))
+        out.append(("p", inline(raw, mentions=not _INDENTED_CODE.match(raw))))
     if fence is not None:
         out.append(("code", lang, code))
     end_quote()
     while out and out[-1] == ("p", []):
         out.pop()
     if footer.strip():
-        out.append(("quote", [inline(line) for line in footer.strip().split("\n")]))
+        out.append(("quote", [inline(line, mentions=False) for line in footer.strip().split("\n")]))
     return out
 
 
@@ -180,12 +174,38 @@ def inner_text(bl):
 EMOJI_TOKEN = re.compile(r"\[([^\[\]\r\n]+)\]")
 
 
+# Keep legacy TEXT tags separate from POST mentions, which must fit the int64 recipient list.
+_VALID_PLAIN_AT_UID = re.compile(r"^(?:[1-9]\d{0,31}|all)$")
+_PLAIN_AT_TAG = re.compile(r"""<at\s+(?:user_id|id)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*>([^<\n]*)</at>""")
+
+
+def _parse_plain_at(raw_uid, raw_label):
+    """Validate and normalize an inline <at user_id="...">label</at> tag.
+
+    Returns (display, uid) for valid numeric Feishu user IDs or "all",
+    or None so callers gracefully fall back to literal text.
+    """
+    uid = (raw_uid or "").strip()
+    if uid.lower() == "all":
+        uid = "all"
+    if not _VALID_PLAIN_AT_UID.match(uid):
+        return None
+    label = (raw_label or "").strip()
+    if not label:
+        display = "@所有人" if uid == "all" else "@"
+    elif label.startswith("@"):
+        display = label
+    else:
+        display = "@" + label
+    return display, uid
+
+
 def build_plain(L, text):
     """Plain TEXT message rich text; keeps literal text while honoring valid <at> mentions."""
     E = L.entities.RichTextElement
     pieces, pos, has_at = [], 0, False
-    for m in _AT_TAG.finditer(text):
-        parsed = _parse_at(m.group(1) if m.group(1) is not None else m.group(2), m.group(3))
+    for m in _PLAIN_AT_TAG.finditer(text):
+        parsed = _parse_plain_at(m.group(1) if m.group(1) is not None else m.group(2), m.group(3))
         if parsed is None:
             continue
         has_at = True
@@ -263,12 +283,12 @@ def build(L, markdown, footer="", emojis=None, images=()):
         for kind, *rest in pieces or [("text", " ", {})]:
             if kind == "text":
                 text_elements(p.childIds, rest[0], rest[1])
-            elif kind == "at":
-                add(p.childIds, TAG_AT, E.AtProperty(userId=rest[1], content=rest[0]), rest[2])
-                rt.atIds.append(p.childIds[-1])
             elif kind == "a":
                 add(p.childIds, TAG_A, E.AnchorProperty(href=rest[1], content=rest[0], textContent=rest[0], isCustom=True))
                 rt.anchorIds.append(p.childIds[-1])
+            elif kind == "at":
+                add(p.childIds, TAG_AT, E.AtProperty(userId=rest[1], content=rest[0]), rest[2])
+                rt.atIds.append(p.childIds[-1])
             else:
                 c = add(p.childIds, TAG_CODE, E.CodeProperty())
                 add(c.childIds, TAG_TEXT, E.TextProperty(content=rest[0]))

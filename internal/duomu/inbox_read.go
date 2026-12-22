@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/TaoSama/duomu/internal/extproto"
@@ -107,31 +108,209 @@ func (s *Server) inboxRead(w http.ResponseWriter, r *http.Request) {
 // read in the app as well when the extension's read-back switch is on.
 
 const (
-	extReadEvery = 30 * time.Second
-	extReadFirst = 5 * time.Second // after a start, once it has signed in
-	extReadBatch = 200             // chats a call
+	extReadBatch       = 200            // chats a call
+	extReadHotWindow   = 24 * time.Hour // recently active conversations refreshed every pass
+	extReadColdPerSync = 100            // max cold historical chats refreshed per pass (one adapter batch)
 )
 
-// syncRead replays inbox item reads and asks the extension for its chats' unread counts.
-func (r *extRun) syncRead(ctx context.Context) {
-	r.replayInboxItemReads(ctx)
-	if !r.man.has(capRead) || !r.running() || !r.signedIn() {
+var (
+	extReadEvery      = 30 * time.Second
+	extReadFirst      = 5 * time.Second // after a start, once it has signed in
+	extReadSyncBudget = 15 * time.Second
+)
+
+func (r *extRun) acquireReadSync(ctx context.Context) (func(), bool) {
+	r.mu.Lock()
+	if r.readSyncGate == nil {
+		r.readSyncGate = make(chan struct{}, 1)
+	}
+	gate := r.readSyncGate
+	r.mu.Unlock()
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+func pruneReadSyncSeen(m map[string]uint64, present map[string]struct{}) {
+	if len(m) <= len(present)*2+64 {
 		return
 	}
-	var chats []string
-	for _, c := range r.h.store.list(r.man.ID) {
-		if c.Kind != "doc" {
-			chats = append(chats, c.Chat)
+	for chat := range m {
+		if _, ok := present[chat]; !ok {
+			delete(m, chat)
 		}
 	}
-	for part := range slices.Chunk(chats, extReadBatch) {
-		var res extproto.ReadStates
-		if err := r.call(ctx, extproto.MReadState, extproto.ReadChats{Contribution: r.man.Contributes.Connector.ID, Chats: part}, &res); err != nil {
-			log.Printf("ext %s: read state: %v", r.man.ID, err)
+}
+
+// syncRead replays inbox item reads and asks the extension for its chats' unread counts.
+// Replay gets a bounded sub-budget within extReadSyncBudget when read-state polling is
+// enabled so slow replay never starves hot/cold scans; hot and cold batches rotate by
+// attempt (including non-timeout RPC errors) while remaining eligible for future retries.
+func (r *extRun) syncRead(ctx context.Context) {
+	syncCtx, cancel := context.WithTimeout(ctx, extReadSyncBudget)
+	defer cancel()
+
+	replayCtx := syncCtx
+	var replayCancel context.CancelFunc
+	if r.man.has(capRead) {
+		replayBudget := extReadSyncBudget / 3
+		if replayBudget <= 0 {
+			replayBudget = extReadSyncBudget
+		}
+		replayCtx, replayCancel = context.WithTimeout(syncCtx, replayBudget)
+	}
+	r.replayInboxItemReads(replayCtx)
+	if replayCancel != nil {
+		replayCancel()
+	}
+	if syncCtx.Err() != nil || !r.man.has(capRead) || !r.running() || !r.signedIn() {
+		return
+	}
+	release, ok := r.acquireReadSync(syncCtx)
+	if !ok {
+		return
+	}
+	defer release()
+
+	r.readPass++
+	pass := r.readPass
+	now := time.Now()
+	deadline, hasDeadline := syncCtx.Deadline()
+	convs := r.h.store.list(r.man.ID)
+	var hot, cold []string
+	present := make(map[string]struct{}, len(convs))
+	for _, c := range convs {
+		if c.Kind == "doc" {
+			continue
+		}
+		present[c.Chat] = struct{}{}
+		if c.Unread > 0 || c.AppUnread > 0 || c.AtMe || (!c.LastAt.IsZero() && now.Sub(c.LastAt) <= extReadHotWindow) {
+			hot = append(hot, c.Chat)
+		} else {
+			cold = append(cold, c.Chat)
+		}
+	}
+	if r.readHotSeen == nil {
+		r.readHotSeen = make(map[string]uint64, len(hot))
+	} else {
+		pruneReadSyncSeen(r.readHotSeen, present)
+	}
+	if r.readColdSeen == nil {
+		r.readColdSeen = make(map[string]uint64, len(cold))
+	} else {
+		pruneReadSyncSeen(r.readColdSeen, present)
+	}
+
+	splitCycle := func(chats []string, seenMap map[string]uint64, cycle *uint64) (unseen, seen []string) {
+		if *cycle == 0 {
+			*cycle = pass
+		}
+		for _, chat := range chats {
+			if seenMap[chat] < *cycle {
+				unseen = append(unseen, chat)
+			} else {
+				seen = append(seen, chat)
+			}
+		}
+		if len(unseen) == 0 {
+			*cycle = pass
+			unseen = seen
+			seen = nil
+		}
+		sort.SliceStable(unseen, func(i, j int) bool {
+			return seenMap[unseen[i]] < seenMap[unseen[j]]
+		})
+		return unseen, seen
+	}
+
+	runCold := func() bool {
+		if len(cold) == 0 || syncCtx.Err() != nil {
+			return false
+		}
+		// Refresh least-recently-attempted cold conversations within the current
+		// cycle without re-mixing already-attempted (possibly failing) batches
+		// ahead of unvisited cold tail chats.
+		unseen, _ := splitCycle(cold, r.readColdSeen, &r.readColdCycle)
+		slice := unseen
+		if len(slice) > extReadColdPerSync {
+			slice = slice[:extReadColdPerSync]
+		}
+		r.readColdDue = false
+		r.syncReadBatches(syncCtx, slice, r.readColdSeen, pass, time.Time{})
+		return true
+	}
+
+	runHot := func(reserveCold bool) {
+		if len(hot) == 0 || syncCtx.Err() != nil {
 			return
+		}
+		var stopBefore time.Time
+		if reserveCold && hasDeadline {
+			stopBefore = deadline.Add(-extReadSyncBudget / 4)
+		}
+		unseen, seen := splitCycle(hot, r.readHotSeen, &r.readHotCycle)
+		completedUnseen := r.syncReadBatches(syncCtx, unseen, r.readHotSeen, pass, stopBefore)
+		if completedUnseen && len(seen) > 0 && syncCtx.Err() == nil && (stopBefore.IsZero() || time.Now().Before(stopBefore)) {
+			r.readHotCycle = pass
+			sort.SliceStable(seen, func(i, j int) bool {
+				return r.readHotSeen[seen[i]] < r.readHotSeen[seen[j]]
+			})
+			r.syncReadBatches(syncCtx, seen, r.readHotSeen, pass, stopBefore)
+		}
+	}
+
+	if r.readColdDue && len(cold) > 0 {
+		runCold()
+		runHot(false)
+		return
+	}
+	runHot(len(cold) > 0)
+	if len(cold) > 0 {
+		if !runCold() {
+			r.readColdDue = true
+		}
+	}
+}
+
+func (r *extRun) syncReadBatches(ctx context.Context, chats []string, trackSeen map[string]uint64, pass uint64, stopBefore time.Time) bool {
+	ran := 0
+	for part := range slices.Chunk(chats, extReadBatch) {
+		if ctx.Err() != nil {
+			return false
+		}
+		if ran > 0 && !stopBefore.IsZero() && !time.Now().Before(stopBefore) {
+			return false
+		}
+		ran++
+		var res extproto.ReadStates
+		err := r.call(ctx, extproto.MReadState, extproto.ReadChats{Contribution: r.man.Contributes.Connector.ID, Chats: part}, &res)
+		if trackSeen != nil {
+			for _, chat := range part {
+				trackSeen[chat] = pass
+			}
+		}
+		if err != nil {
+			log.Printf("ext %s: read state: %v", r.man.ID, err)
+			return false
 		}
 		r.h.store.appRead(r.man.ID, res.Chats)
 	}
+	return true
+}
+
+func (r *extRun) syncReadChats(ctx context.Context, chats []string) {
+	if !r.man.has(capRead) || !r.running() || !r.signedIn() || len(chats) == 0 {
+		return
+	}
+	release, ok := r.acquireReadSync(ctx)
+	if !ok {
+		return
+	}
+	defer release()
+	r.syncReadBatches(ctx, chats, nil, 0, time.Time{})
 }
 
 // signedIn: its last status was ok; signed out, there is nothing to ask.
@@ -261,5 +440,5 @@ func (r *extRun) markRead(chats []string, maxUnread map[string]int) {
 			log.Printf("ext %s: marked %d read, %d not: %v", r.man.ID, len(res.Marked), len(res.Failed), res.Failed)
 		}
 	}
-	r.syncRead(ctx)
+	r.syncReadChats(ctx, chats)
 }

@@ -145,7 +145,10 @@ duomuApp.register(function* (shared) {
   // Set while a draft-open waits for its auto-pick cancel, so a second click cannot race it.
   let optWriteOpening = false;
   function replaceThreadPreservingOptWrite(box, html, scope) {
-    window.duomuRichText.replaceThread(box, html);
+    const focusedRow = document.activeElement?.closest(".reply-defer")?.closest(".say");
+    window.duomuRichText.replaceThread(box, html, focusedRow?.parentElement === box ? {
+      row: focusedRow, patch: shared.patchFocusedPinRow,
+    } : null);
     if (typeof shared.syncExpandedMsgActs === "function") (0, shared.syncExpandedMsgActs)(box);
     if (typeof shared.optCompose !== "undefined") shared.optCompose?.syncAfterRender?.(scope);
   }
@@ -286,11 +289,13 @@ duomuApp.register(function* (shared) {
 
   (0, shared.$$)(".composer-editor textarea").forEach(shared.bindComposerLinkPreview);
   if (typeof shared.bindMention === "function") (0, shared.bindMention)((0, shared.$)("#super-input"));
-  (0, shared.bindComposer)((0, shared.$)("#super-composer"), (0, shared.$)("#super-input"), async (draft, ready, owner, hasFiles, hasPastes, rawText) => {
+  (0, shared.bindComposer)((0, shared.$)("#super-composer"), (0, shared.$)("#super-input"), async (draft, ready, owner, hasFiles, hasPastes, rawText, includeReply = true) => {
     if (typeof shared.optCompose !== "undefined") shared.optCompose?.resetCollapsePad?.();
-    const re = owner.reply;
-    owner.reply = null;
-    shared.drawReply(owner);
+    const re = includeReply ? owner.reply : null;
+    if (includeReply) {
+      owner.reply = null;
+      shared.drawReply(owner);
+    }
     try {
       const activeTopic = typeof shared.topicFilter !== "undefined" ? shared.topicFilter : "";
       const sent = await sendSuper(draft, re, ready, null, { topic: activeTopic, clearCrossTopic: true, mentions: true });

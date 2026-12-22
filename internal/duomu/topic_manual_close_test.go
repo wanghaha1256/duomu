@@ -244,6 +244,7 @@ func TestManualCloseAutoReopensWhenTimerFires(t *testing.T) {
 
 	// The tick fires the due one-shot timer and queues its trigger.
 	sp.tick(t.Context())
+	waitRouterLaunch(t, sp)
 	sp.mu.Lock()
 	var fired *Trigger
 	for _, tr := range sp.st.Triggers {

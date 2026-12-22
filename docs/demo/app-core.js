@@ -101,8 +101,8 @@ duomuApp.register(function* (shared) {
       if (e.key === "duomu." + DRAFT_CHANGE && e.newValue) listener(JSON.parse(e.newValue));
     });
   }
-  function notifyDraftChange(key, indexOnly = false) {
-    const change = { key, indexOnly };
+  function notifyDraftChange(key, indexOnly = false, meta) {
+    const change = { key, indexOnly, meta };
     if (draftChannel) draftChannel.postMessage(change);
     else store.set(DRAFT_CHANGE, { ...change, id: shared.draftStorage.newID() });
   }
@@ -387,7 +387,8 @@ duomuApp.register(function* (shared) {
     shared.renderSide?.();
     shared.renderTaskPanel?.();
     shared.renderHeaderStatus?.();
-    if (shared.view === "prefs") shared.renderPrefs?.();
+    shared.refreshShortcutDialog?.();
+    if (shared.view === "settings") shared.refreshSettingsForLang?.();
     else if (shared.view === "changelog") shared.renderChangelog?.();
     else if (shared.view === "devices") shared.openDevices?.();
     else if (shared.view === "auto") (shared.refreshAutoForLang || shared.openAuto)?.(null, true);

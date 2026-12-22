@@ -37,6 +37,8 @@ duomuApp.register(function* (shared) {
   // Each entry carrying the run keeps its opening index, even when a file
   // adds more steps. runShut marks an opening whose run was closed by hand.
   let runTimer = 0, runSig = "", runIdx = -1, runShut = -1;
+  const RUN_CLOSE_MS = 360;
+  let pendingPaneBack;
   // Open, a run is a step in history of its own: back (a phone's swipe, the
   // browser's button) closes it and stays in the chat. fromHistory: that
   // step is the one being returned to, so none is added.
@@ -56,6 +58,7 @@ duomuApp.register(function* (shared) {
       if (typeof shared.clearExpandedMsgActs === "function") (0, shared.clearExpandedMsgActs)("run-thread");
     }
     if (!fromHistory) {
+      pendingPaneBack?.finish();
       if (lent && history.state?.reader) {
         history.replaceState({ ...history.state, reader: undefined, readerStart: undefined, run: root, runStart: history.state.readerStart ?? shared.navCur, ...(yieldFile && { file: undefined }) }, "");
       } else if ((shared.runOpen || lent) && history.state?.run) {
@@ -97,10 +100,12 @@ duomuApp.register(function* (shared) {
       },
       isBorrowed: () => !!activeBorrower(),
       stepReader,
+      dismissPaneStep,
       setWidth: () => (0, shared.setBesideW)("run", shared.store.get("runW", 0) || RUN_W),
     };
   }
   function stepReader(req, yieldFile, panelStep) {
+    pendingPaneBack?.finish();
     const st = history.state || {};
     const fileGone = yieldFile ? { file: undefined } : {};
     if ((shared.runOpen || activeBorrower()) && (st.run || st.reader)) {
@@ -110,20 +115,70 @@ duomuApp.register(function* (shared) {
       history.replaceState({ ...st, ...fileGone, reader: req, readerStart: shared.navCur }, "");
     } else (0, shared.layerStep)({ reader: req, readerStart: shared.navCur + 1 });
   }
-  // Closing it by hand takes back its step in history.
+  // Joint history includes iframe steps. Prefer the top-level entry when
+  // possible and keep Forward working when the traversal reaches its parent.
+  function dismissPaneStep(index, forget) {
+    pendingPaneBack?.finish();
+    if (shared.navCur !== index || history.state?.leaderChat) { forget(); return; }
+    const nav = window.navigation;
+    if (!nav) {
+      if (index <= 0 || history.length <= 1) forget();
+      else backFromPane(index, forget);
+      return;
+    }
+    const entry = nav.currentEntry;
+    const previous = entry && nav.entries()[entry.index - 1];
+    if (!previous?.sameDocument) {
+      forget();
+      return;
+    }
+    nav.traverseTo(previous.key).finished.catch((err) => {
+      if (nav.currentEntry?.key === entry.key && !shared.runOpen && !activeBorrower()) forget();
+      if (err.name !== "AbortError") console.warn("关闭阅读面板：", err);
+    });
+  }
+
+  function backFromPane(index, forget) {
+    let timer;
+    const onBack = (event) => {
+      if (event.state?.duomuIdx === index - 1 || shared.navCur !== index) finish(true);
+    };
+    const finish = (traversed = false) => {
+      if (pendingPaneBack !== pending) return;
+      pendingPaneBack = null;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        window.removeEventListener("popstate", onBack);
+      }
+      if (!traversed && shared.navCur === index) forget();
+    };
+    const pending = pendingPaneBack = { index, finish };
+    history.back();
+    if (shared.navCur !== index) { finish(true); return; }
+    // Back returns before popstate in the browser. Child-frame steps can
+    // consume it without a top-level popstate, so retire the reader on timeout.
+    window.addEventListener("popstate", onBack);
+    timer = setTimeout(finish, RUN_CLOSE_MS);
+  }
+
   function dismissRun() {
     const borrower = activeBorrower();
     if (borrower) { borrower.dismiss(); return; }
-    if (shared.runOpen && history.state?.run && shared.navCur === runIdx && !history.state?.leaderChat) { history.back(); return; }
+    if (!shared.runOpen) return;
+    const index = runIdx;
     closeRun();
-    runShut = runIdx;
-    if (history.state?.run) clearRunStep();
+    if (!history.state?.run) { runShut = index; return; }
+    dismissPaneStep(index, () => {
+      runShut = index;
+      if (history.state?.run) clearRunStep();
+    });
   }
   function clearRunStep(closed = false) {
     history.replaceState({ ...history.state, run: undefined, runStart: undefined, ...(closed && { closedPane: true }) }, "");
   }
   // After going back or forward in the chat: the run that step has open.
   function syncRun() {
+    if (pendingPaneBack?.index === shared.navCur) return;
     if (borrowers.some((reader) => reader.sync?.(history.state))) return;
     const r = history.state?.run;
     if (!r) { closeRun(); return; }
@@ -148,7 +203,7 @@ duomuApp.register(function* (shared) {
     (0, shared.$)("#app").classList.remove("has-run");
     markRunMore();
     clearTimeout(runTimer);
-    runTimer = setTimeout(() => { runPane.hidden = true; runBox.innerHTML = runSig = ""; }, 360);
+    runTimer = setTimeout(() => { runPane.hidden = true; runBox.innerHTML = runSig = ""; }, RUN_CLOSE_MS);
   }
   // Redrawn with the chat, from what the chat was drawn from.
   function renderRun(o = {}) {
@@ -204,10 +259,10 @@ duomuApp.register(function* (shared) {
     onEnd: () => shared.store.set("runW", runDragW),
   });
   // Your reply goes on the chosen quote, or the run's latest message (or current topic when reading one).
-  (0, shared.bindComposer)((0, shared.$)("#run-composer"), runInput, async (draft, ready, owner, hasFiles, hasPastes) => {
+  (0, shared.bindComposer)((0, shared.$)("#run-composer"), runInput, async (draft, ready, owner, hasFiles, hasPastes, _raw, includeReply = true) => {
     const topicName = typeof shared.topicReaderName !== "undefined" ? shared.topicReaderName : "";
     if (topicName) {
-      const picked = owner?.reply;
+      const picked = includeReply ? owner?.reply : null;
       if (picked) { owner.reply = null; (0, shared.drawRunReply)(owner); }
       const re = picked ? { ...picked, topic: picked.topic || topicName } : null;
       try {

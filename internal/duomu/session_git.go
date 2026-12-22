@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,16 +25,21 @@ type sessionPRCI struct {
 	Total   int    `json:"total,omitempty"`
 	Failed  int    `json:"failed,omitempty"`
 	Running int    `json:"running,omitempty"`
+	Stale   bool   `json:"stale,omitempty"`
 }
 
 type sessionPR struct {
-	Number    int          `json:"number"`
-	URL       string       `json:"url"`
-	State     string       `json:"state"`
-	Title     string       `json:"title"`
-	CI        *sessionPRCI `json:"ci,omitempty"`
-	Additions int          `json:"additions,omitempty"`
-	Deletions int          `json:"deletions,omitempty"`
+	Number     int          `json:"number"`
+	URL        string       `json:"url"`
+	State      string       `json:"state"`
+	Title      string       `json:"title"`
+	CI         *sessionPRCI `json:"ci,omitempty"`
+	Additions  int          `json:"additions,omitempty"`
+	Deletions  int          `json:"deletions,omitempty"`
+	headSHA    string
+	diffKnown  bool
+	diffSHA    string
+	ciComplete bool
 }
 
 type sessionGitDirs map[string]*sessionGit
@@ -53,14 +60,15 @@ type sessionPREntry struct {
 }
 
 type sessionGitCache struct {
-	mu       sync.Mutex
-	dirs     map[string]sessionGitDirEntry
-	scans    map[string]bool
-	queue    []string
-	workers  int
-	pulls    map[sessionPRKey]sessionPREntry
-	fetching bool
-	retryAt  time.Time
+	mu           sync.Mutex
+	dirs         map[string]sessionGitDirEntry
+	scans        map[string]bool
+	queue        []string
+	workers      int
+	pulls        map[sessionPRKey]sessionPREntry
+	enrichCursor map[sessionPRKey]int
+	fetching     bool
+	retryAt      time.Time
 }
 
 const (
@@ -72,6 +80,7 @@ const (
 	sessionPRInterval    = 2 * time.Second
 	sessionPRLimit       = 10
 	sessionPRDetailLimit = 4
+	sessionPRConcurrency = 6
 	sessionGitTimeout    = 3 * time.Second
 	sessionGitHubTimeout = 8 * time.Second
 )
@@ -231,27 +240,111 @@ func sessionBranchPRKeys(ctx context.Context, dir, branch string) []sessionPRKey
 }
 
 func (s *Server) refreshSessionPRs(key sessionPRKey) {
+	c := &s.sessionGit
+	c.mu.Lock()
+	prev := slices.Clone(c.pulls[key].pulls)
+	c.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), sessionGitHubTimeout)
 	defer cancel()
-	pulls, err := s.querySessionPRs(ctx, key)
-	c := &s.sessionGit
+	pulls, partialErr, err := s.querySessionPRsWithPrev(ctx, key, prev)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
 	c.fetching = false
 	c.retryAt = now.Add(sessionPRInterval)
 	if err != nil {
-		// Keep the previous success while GitHub is unreachable or throttled.
+		// Keep the previous pulls while GitHub is unreachable or throttled,
+		// cloning and marking any visible CI snapshots as stale (and revoking
+		// ciComplete) so failed refreshes never publish a fresh solid green dot.
 		// A failure for one repository must not postpone all the other keys.
 		entry := c.pulls[key]
+		entry.pulls = markSessionPRsStale(entry.pulls)
 		entry.until = now.Add(sessionPRRetry)
 		cacheSessionGit(&c.pulls, key, entry)
 		return
 	}
-	cacheSessionGit(&c.pulls, key, sessionPREntry{pulls, now.Add(sessionPRTTL)})
+	ttl := sessionPRTTL
+	if partialErr || hasStalePR(pulls) {
+		ttl = sessionPRRetry
+	}
+	cacheSessionGit(&c.pulls, key, sessionPREntry{pulls, now.Add(ttl)})
+}
+
+func hasStalePR(pulls []sessionPR) bool {
+	for i := range pulls {
+		if pulls[i].CI != nil && pulls[i].CI.Stale {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) nextSessionPREnrichCursor(key sessionPRKey) int {
+	c := &s.sessionGit
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.enrichCursor[key]
+	cacheSessionGit(&c.enrichCursor, key, cur+1)
+	return cur
 }
 
 func (s *Server) querySessionPRs(ctx context.Context, key sessionPRKey) ([]sessionPR, error) {
+	pulls, _, err := s.querySessionPRsWithPrev(ctx, key, nil)
+	return pulls, err
+}
+
+func clonePRCI(ci *sessionPRCI) *sessionPRCI {
+	if ci == nil {
+		return nil
+	}
+	cp := *ci
+	return &cp
+}
+
+func markSessionPRsStale(pulls []sessionPR) []sessionPR {
+	if len(pulls) == 0 {
+		return pulls
+	}
+	out := make([]sessionPR, len(pulls))
+	for i, pr := range pulls {
+		pr.ciComplete = false
+		if pr.CI != nil {
+			ci := clonePRCI(pr.CI)
+			if ci.State != "unknown" {
+				ci.Stale = true
+			}
+			pr.CI = ci
+		}
+		out[i] = pr
+	}
+	return out
+}
+
+func isTerminalPRState(state string) bool {
+	return state == "merged" || state == "closed"
+}
+
+func canReuseTerminalPR(prev sessionPR, state, headSHA string) bool {
+	if headSHA == "" || prev.headSHA != headSHA {
+		return false
+	}
+	if !isTerminalPRState(state) || !isTerminalPRState(prev.State) {
+		return false
+	}
+	if !prev.diffKnown || prev.diffSHA != headSHA {
+		return false
+	}
+	if !prev.ciComplete {
+		return false
+	}
+	if prev.CI != nil && (prev.CI.Stale || prev.CI.State == "unknown" || prev.CI.State == "running") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) querySessionPRsWithPrev(ctx context.Context, key sessionPRKey, prev []sessionPR) ([]sessionPR, bool, error) {
 	var found []struct {
 		githubPull
 		MergedAt *time.Time `json:"merged_at"`
@@ -260,12 +353,19 @@ func (s *Server) querySessionPRs(ctx context.Context, key sessionPRKey) ([]sessi
 	err := s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/pulls", key.baseRepo), &found,
 		"-f", "head="+repoOwner+":"+key.branch, "-f", "state=all", "-f", fmt.Sprintf("per_page=%d", sessionPRLimit))
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	prevByNum := make(map[int]sessionPR, len(prev))
+	for _, p := range prev {
+		prevByNum[p.Number] = p
 	}
 	type candidate struct {
 		pr      sessionPR
 		repo    string
 		headSHA string
+		prev    sessionPR
+		hasPrev bool
+		reused  bool
 	}
 	var cands []candidate
 	for _, pr := range found {
@@ -285,34 +385,152 @@ func (s *Server) querySessionPRs(ctx context.Context, key sessionPRKey) ([]sessi
 		case state != "open" && state != "closed":
 			continue
 		}
-		cands = append(cands, candidate{
-			pr:      sessionPR{Number: ref.number, URL: ref.URL(), State: state, Title: pr.Title, Additions: pr.Additions, Deletions: pr.Deletions},
+		sha := strings.TrimSpace(pr.Head.SHA)
+		hasInlineDiff := pr.Additions > 0 || pr.Deletions > 0
+		diffSHA := ""
+		if hasInlineDiff {
+			diffSHA = sha
+		}
+		cand := candidate{
+			pr: sessionPR{
+				Number:    ref.number,
+				URL:       ref.URL(),
+				State:     state,
+				Title:     pr.Title,
+				Additions: pr.Additions,
+				Deletions: pr.Deletions,
+				headSHA:   sha,
+				diffKnown: hasInlineDiff,
+				diffSHA:   diffSHA,
+			},
 			repo:    ref.repo,
-			headSHA: strings.TrimSpace(pr.Head.SHA),
-		})
+			headSHA: sha,
+		}
+		if prevPR, ok := prevByNum[ref.number]; ok {
+			cand.prev = prevPR
+			cand.hasPrev = true
+			if canReuseTerminalPR(prevPR, state, sha) {
+				cand.pr.Additions = prevPR.Additions
+				cand.pr.Deletions = prevPR.Deletions
+				cand.pr.diffKnown = true
+				cand.pr.diffSHA = prevPR.diffSHA
+				cand.pr.ciComplete = true
+				cand.pr.CI = clonePRCI(prevPR.CI)
+				cand.reused = true
+			}
+		}
+		cands = append(cands, cand)
 	}
-	// Enrich active (open/draft) PRs first, then remaining PRs up to sessionPRDetailLimit.
-	enriched := 0
-	for pass := 0; pass < 2 && enriched < sessionPRDetailLimit; pass++ {
-		for i := range cands {
-			if enriched >= sessionPRDetailLimit {
-				break
+
+	// Partition non-reused candidates with a headSHA so active PRs still get
+	// priority while stale/incomplete terminal PRs receive a rotating recovery
+	// slot within sessionPRDetailLimit and cannot be starved indefinitely.
+	var inactiveStale, activeNeeds, activeFresh, inactiveOther []int
+	for i := range cands {
+		if cands[i].reused || cands[i].headSHA == "" {
+			continue
+		}
+		active := cands[i].pr.State == "open" || cands[i].pr.State == "draft"
+		freshPrev := cands[i].hasPrev &&
+			cands[i].prev.headSHA == cands[i].headSHA &&
+			cands[i].prev.diffKnown && cands[i].prev.diffSHA == cands[i].headSHA &&
+			cands[i].prev.ciComplete &&
+			(cands[i].prev.CI == nil || !cands[i].prev.CI.Stale)
+		if active {
+			if freshPrev {
+				activeFresh = append(activeFresh, i)
+			} else {
+				activeNeeds = append(activeNeeds, i)
 			}
-			active := cands[i].pr.State == "open" || cands[i].pr.State == "draft"
-			if (pass == 0) != active {
-				continue
-			}
-			if cands[i].headSHA != "" {
-				s.enrichSessionPR(ctx, cands[i].repo, &cands[i].pr, cands[i].headSHA)
-				enriched++
+		} else {
+			if cands[i].hasPrev && !freshPrev {
+				inactiveStale = append(inactiveStale, i)
+			} else {
+				inactiveOther = append(inactiveOther, i)
 			}
 		}
 	}
+
+	totalEligible := len(inactiveStale) + len(activeNeeds) + len(activeFresh) + len(inactiveOther)
+	cursor := 0
+	if totalEligible > sessionPRDetailLimit {
+		cursor = s.nextSessionPREnrichCursor(key)
+	}
+	var toEnrich []int
+	selected := make([]bool, len(cands))
+	pick := func(idx int) {
+		if selected[idx] || len(toEnrich) >= sessionPRDetailLimit {
+			return
+		}
+		selected[idx] = true
+		toEnrich = append(toEnrich, idx)
+	}
+	pickRotated := func(bucket []int, max int) {
+		n := len(bucket)
+		if n == 0 || max <= 0 {
+			return
+		}
+		start := cursor % n
+		for k := 0; k < n && k < max && len(toEnrich) < sessionPRDetailLimit; k++ {
+			pick(bucket[(start+k)%n])
+		}
+	}
+	// Give stale terminal PRs one rotating recovery slot. Prioritize both active
+	// buckets for the other slots, then let stale terminal PRs fill spare capacity.
+	if len(inactiveStale) > 0 && sessionPRDetailLimit > 1 {
+		pickRotated(inactiveStale, 1)
+	}
+	pickRotated(activeNeeds, sessionPRDetailLimit)
+	pickRotated(activeFresh, sessionPRDetailLimit)
+	pickRotated(inactiveStale, sessionPRDetailLimit)
+	pickRotated(inactiveOther, sessionPRDetailLimit)
+
+	// Preserve cached diff/CI on any non-selected PR so it does not silently
+	// reset to +0 -0 / empty CI when many PRs exist.
+	for i := range cands {
+		if cands[i].reused || selected[i] || !cands[i].hasPrev {
+			continue
+		}
+		if !cands[i].pr.diffKnown && cands[i].prev.diffKnown {
+			cands[i].pr.Additions = cands[i].prev.Additions
+			cands[i].pr.Deletions = cands[i].prev.Deletions
+			cands[i].pr.diffKnown = true
+			cands[i].pr.diffSHA = cands[i].prev.diffSHA
+		}
+		if cands[i].headSHA != "" && cands[i].prev.headSHA == cands[i].headSHA {
+			if cands[i].pr.CI == nil && cands[i].prev.CI != nil {
+				cands[i].pr.CI = clonePRCI(cands[i].prev.CI)
+				cands[i].pr.ciComplete = cands[i].prev.ciComplete
+			}
+		}
+	}
+
+	var hadEnrichErr atomic.Bool
+	if len(toEnrich) > 0 {
+		sem := make(chan struct{}, sessionPRConcurrency)
+		var wg sync.WaitGroup
+		for _, idx := range toEnrich {
+			idx := idx
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var prevPtr *sessionPR
+				if cands[idx].hasPrev {
+					prevPtr = &cands[idx].prev
+				}
+				if s.enrichSessionPR(ctx, sem, cands[idx].repo, &cands[idx].pr, cands[idx].headSHA, prevPtr) {
+					hadEnrichErr.Store(true)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	pulls := make([]sessionPR, len(cands))
 	for i := range cands {
 		pulls[i] = cands[i].pr
 	}
-	return pulls, nil
+	return pulls, hadEnrichErr.Load(), nil
 }
 
 type githubCheckRuns struct {
@@ -328,28 +546,123 @@ type githubCommitStatus struct {
 	} `json:"statuses"`
 }
 
-func (s *Server) enrichSessionPR(ctx context.Context, repo string, pr *sessionPR, headSHA string) {
-	if pr.Additions == 0 && pr.Deletions == 0 {
-		var detail githubPull
-		if err := s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/pulls/%d", repo, pr.Number), &detail); err == nil {
-			pr.Additions = detail.Additions
-			pr.Deletions = detail.Deletions
-			if headSHA == "" {
-				headSHA = strings.TrimSpace(detail.Head.SHA)
-			}
-		}
+func acquireGitHubSlot(ctx context.Context, sem chan struct{}) bool {
+	if sem == nil {
+		return ctx.Err() == nil
 	}
-	if headSHA != "" {
-		pr.CI = s.queryPRCI(ctx, repo, headSHA)
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
-func (s *Server) queryPRCI(ctx context.Context, repo, sha string) *sessionPRCI {
-	var checks githubCheckRuns
-	checksErr := s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/commits/%s/check-runs", repo, sha), &checks, "-f", "per_page=100")
-	var status githubCommitStatus
-	statusErr := s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/commits/%s/status", repo, sha), &status)
-	return summarizePRCI(checks, checksErr, status, statusErr)
+func (s *Server) enrichSessionPR(ctx context.Context, sem chan struct{}, repo string, pr *sessionPR, headSHA string, prev *sessionPR) bool {
+	needDetail := !pr.diffKnown || (headSHA != "" && pr.diffSHA != headSHA)
+	needCI := headSHA != ""
+	var (
+		detail    githubPull
+		detailErr error
+		checks    githubCheckRuns
+		checksErr error
+		status    githubCommitStatus
+		statusErr error
+		wg        sync.WaitGroup
+	)
+	if needDetail {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !acquireGitHubSlot(ctx, sem) {
+				detailErr = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			detailErr = s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/pulls/%d", repo, pr.Number), &detail)
+		}()
+	}
+	if needCI {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if !acquireGitHubSlot(ctx, sem) {
+				checksErr = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			checksErr = s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/commits/%s/check-runs", repo, headSHA), &checks, "-f", "per_page=100")
+		}()
+		go func() {
+			defer wg.Done()
+			if !acquireGitHubSlot(ctx, sem) {
+				statusErr = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			statusErr = s.deliveryGitHub(ctx, fmt.Sprintf("repos/%s/commits/%s/status", repo, headSHA), &status)
+		}()
+	}
+	wg.Wait()
+
+	sameSHA := prev != nil && headSHA != "" && prev.headSHA == headSHA
+	hadErr := false
+
+	if needDetail {
+		if detailErr == nil {
+			detailSHA := strings.TrimSpace(detail.Head.SHA)
+			if headSHA != "" && detailSHA != headSHA {
+				// When the list already gave a head SHA, require the detail
+				// response to echo the exact same non-empty SHA before trusting
+				// its diff counts (guards against concurrent pushes, stale
+				// caches, or partial responses missing head.sha).
+				hadErr = true
+				if prev != nil && prev.diffKnown {
+					pr.Additions = prev.Additions
+					pr.Deletions = prev.Deletions
+					pr.diffKnown = true
+					pr.diffSHA = prev.diffSHA
+				}
+			} else {
+				pr.Additions = detail.Additions
+				pr.Deletions = detail.Deletions
+				pr.diffKnown = true
+				if headSHA == "" {
+					headSHA = detailSHA
+					pr.headSHA = headSHA
+				}
+				pr.diffSHA = detailSHA
+			}
+		} else {
+			hadErr = true
+			if prev != nil && prev.diffKnown {
+				pr.Additions = prev.Additions
+				pr.Deletions = prev.Deletions
+				// Keep the last confirmed diff snapshot across consecutive
+				// failures while preserving its source diffSHA so refreshes
+				// continue fetching the new headSHA until it succeeds.
+				pr.diffKnown = true
+				pr.diffSHA = prev.diffSHA
+			}
+		}
+	}
+	if needCI {
+		ci := summarizePRCI(checks, checksErr, status, statusErr)
+		if checksErr != nil || statusErr != nil {
+			hadErr = true
+			pr.ciComplete = false
+			if sameSHA && prev.CI != nil && prev.CI.State != "unknown" && (ci == nil || ci.State == "unknown") {
+				ci = clonePRCI(prev.CI)
+			}
+			if ci != nil && ci.State != "unknown" {
+				ci.Stale = true
+			}
+		} else {
+			pr.ciComplete = true
+		}
+		pr.CI = ci
+	}
+	return hadErr
 }
 
 func summarizePRCI(checks githubCheckRuns, checksErr error, status githubCommitStatus, statusErr error) *sessionPRCI {
@@ -399,6 +712,8 @@ func summarizePRCI(checks githubCheckRuns, checksErr error, status githubCommitS
 		state = "fail"
 	} else if running > 0 {
 		state = "running"
+	} else if checksErr != nil || statusErr != nil {
+		state = "unknown"
 	}
 	return &sessionPRCI{
 		State:   state,

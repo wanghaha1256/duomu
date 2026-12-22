@@ -40,9 +40,10 @@
       const name = bot ? c.name : ai ? "" : m.mine ? tx("inbox.you", null, "你") : m.sender_name || "";
       return { ai, mine, pic, name };
     }
-    function senderAvatar(c, head, ai, pic, name) {
+    function senderAvatar(c, head, ai, pic, name, message) {
       const fallback = ai ? ico("bot") : esc([...(name || "?")][0]);
-      return `<span class="conv-ava${SQUARE.has(c.ext) ? " sq" : ""}" aria-hidden="true">${head ? fallback + avatarImage(pic) : ""}</span>`;
+      const face = `<span class="conv-ava${SQUARE.has(c.ext) ? " sq" : ""}" aria-hidden="true">${head ? fallback + avatarImage(pic) : ""}</span>`;
+      return head && message ? (window.duomuInboxProfile?.trigger(c, message, face, esc) ?? face) : face;
     }
     const startsRun = (m, prev) => !prev || who(prev) !== who(m) || dayLabel(prev.at) !== dayLabel(m.at) || Date.parse(m.at) - Date.parse(prev.at) > RUN_GAP;
 
@@ -157,7 +158,7 @@
         const receipt = c.ext === "larkx" ? duomuInboxLark.messageReceipt(c, m) : "";
         const meta = head ? `<div class="meta">${name ? `<b>${esc(name)}</b>` : ""}${ai ? `<span class="conv-ai">${ico("bot")}${esc(tx("inbox.aiReplyBadge", null, "AI 代答"))}</span>` : ""}<time title="${esc(fullTime(m.at))}">${esc(hhmm(m.at))}</time></div>` : "";
         return `${dayEl}${unreadEl}<li class="conv-msg ${mine ? "me" : "them"}${head ? " head" : ""}" data-msg-id="${esc(m.id || "")}"${topicUnreadAnchor ? " data-unread-anchor" : ""}>
-          ${mine ? "" : senderAvatar(c, head, ai, pic, name)}
+          ${mine ? "" : senderAvatar(c, head, ai, pic, name, m)}
           <div class="conv-body">${meta}
             <div class="msg conv-bubble${card ? " bare" : ""}${recalled ? " recalled" : ""} ${rich ? "im-rich" : (m.ref && !m.human) ? "assistant" : ""}"${lark ? duomuInboxLark.messageAttrs(m, lark) : ""}>${quote}${body}${lark ? reactions(m) : ""}${receipt}</div>
             ${lark && !topicRoot && !topicFeed ? duomuInboxLark.openButton(m, commentSummaries?.get(m.source_id || m.id)) : ""}${o ? outLine(o) : ""}</div></li>`;
@@ -214,7 +215,7 @@
         const sendReply = `<button type="button" class="btn ${personalSend ? "" : "primary "}small conv-act-btn" data-conv-send-reply>${ico("send")}<span>${esc(sendBtnLabel)}</span></button>`;
         const sendPersonal = personalSend ? `<button type="button" class="btn primary small conv-act-btn" data-conv-send-reply data-conv-send-personal>${ico("send")}<span>${esc(tx("inbox.sendAsSelf", null, "以本人发送"))}</span></button>` : "";
         dockBody = `<div class="conv-dock-hint">${logo(c.ext)}<span>${esc(replyHint)}</span></div>
-          <div class="cbox conv-cbox" data-send-media="${esc(sendMedia)}"><div class="files" hidden></div><div class="conv-media-warn" data-conv-media-warn hidden></div>
+          <div class="cbox conv-cbox" data-send-media="${esc(sendMedia)}">${window.duomuPromptButtons?.buttons(["reply"], "dock") || ""}<div class="files" hidden></div><div class="conv-media-warn" data-conv-media-warn hidden></div>
             ${larkReply ? duomuInboxLark.quoteHTML(larkReply, lark) : ""}
             <textarea class="conv-input" rows="1" data-conv-input placeholder="${esc(inputHint)}">${esc(inputText)}</textarea>
             ${composerBar(attachBtn + emojiBtn, topicCancel + sendReply + sendPersonal, sendLabel)}
@@ -263,18 +264,20 @@
             <button type="button" class="conv-chip-btn" data-conv-duomu-quick="把会话里需要我处理的事情列个清单">${esc(tx("inbox.duomuQuickTodo", null, "提取待办"))}</button>
           </div>`;
         const handoffInput = `<textarea class="conv-input" rows="1" data-conv-input placeholder="${esc(tx("inbox.duomuInputPh", null, "让 Duomu 总结、查代码或派活处理…"))}">${esc(inputText)}</textarea>`;
-        dockBody = `${messageAlert ? "" : handoffHint}<div class="cbox conv-cbox" data-send-media="all"><div class="files" hidden></div>
+        dockBody = `${messageAlert ? "" : handoffHint}<div class="cbox conv-cbox" data-send-media="all">${window.duomuPromptButtons?.buttons(["tasks"], "dock") || ""}<div class="files" hidden></div>
             ${messageAlert ? `<details class="wb-conv-watch-options"${inputText ? " open" : ""}><summary>${esc(tx("inbox.extraNotes", null, "补充说明"))}</summary>${handoffHint}${handoffInput}</details>` : handoffInput}
             ${composerBar(attachBtn, askBtn, sendLabel)}
             <input type="file" multiple hidden></div>`;
       }
 
       const trig = trigger || "/ai";
+      const face = avatar(c);
+      const titleAvatar = window.duomuInboxProfile?.trigger(c, null, face, esc) ?? face;
       return `<div class="card conv-card${topicRoot ? " lark-topic-conv" : ""}" data-conv-id="${esc(c.id)}">
         <div class="card-h conv-head${topicRoot ? " lark-topic-head" : ""}">
           ${topicRoot ? `<button type="button" class="icon-btn conv-back lark-topic-back" data-lark-back aria-label="${esc(tx("inbox.backConv", null, "返回会话"))}" title="${esc(tx("inbox.backConv", null, "返回会话"))}">${ico("chevron-left")}</button>`
             : `<button type="button" class="icon-btn conv-back" data-conv-close aria-label="${esc(tx("inbox.backList", null, "返回会话列表"))}" title="${esc(tx("inbox.backList", null, "返回会话列表"))}">${ico("chevron-left")}</button>`}
-          <div class="conv-title">${avatar(c)}<div class="conv-title-meta">
+          <div class="conv-title">${titleAvatar}<div class="conv-title-meta">
             <div class="conv-title-name"${c.name && c.name !== c.chat ? ` title="${esc(c.chat)}"` : ""}>${topicRoot ? window.duomuInboxEmoji.text(duomuInboxLark.title(topicRoot), lark) : esc(c.name || c.chat)}</div>
             <div class="conv-title-sub">${esc(subParts.join(" · "))}</div></div></div>
           <div class="conv-head-acts">

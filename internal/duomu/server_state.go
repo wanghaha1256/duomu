@@ -3,6 +3,7 @@ package duomu
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -163,30 +165,71 @@ func (s *Server) state(ctx context.Context) PaneState {
 				activityFetchedAt = titleFetched[v.Machine]
 			}
 			v.Gen = ps.Gen
-			v.Run = ps.Run // started by that machine's own node
-			if run, ok := s.herdr.Run(p.ID); ok {
-				// A node can confirm a Claude effort switch for a worker started by the hub.
-				if v.Kind == "claude" && ps.Run != nil && ps.Run[1] != "" {
-					run[1] = ps.Run[1]
-				}
-				v.Run = run // started from here
-			}
-			if ps.Ran != nil {
-				ran := *ps.Ran // what it last replied with, or its session-only effort
-				if v.Run != nil {
-					if ran[0] == "" {
-						ran[0] = v.Run[0]
-					}
-					if ran[1] == "" {
-						ran[1] = v.Run[1]
-					}
-				}
-				v.Run = &ran
-			}
+			// Read local PendingSwitch BEFORE RunWithSwitch (reverse of writer
+			// order: RememberRunSwitch -> clearPendingSwitch) so state() can
+			// never publish a torn frame with old Run and nil PendingSwitch.
 			if v.Machine == "" {
 				v.PendingSwitch = s.pendingSwitch(local)
 			} else {
 				v.PendingSwitch = ps.PendingSwitch
+			}
+			v.Run = ps.Run // started or switched on that machine's own node
+			runAt := [2]time.Time{ps.RunModelAt, ps.RunEffortAt}
+			if run, swAt, ok := s.herdr.RunWithSwitch(p.ID); ok {
+				if v.Machine == "" {
+					merged := *run
+					v.Run = &merged
+					runAt = swAt
+				} else {
+					var merged [2]string
+					var mergedAt [2]time.Time
+					for i := 0; i < 2; i++ {
+						if ps.Run != nil && !runAt[i].IsZero() && !swAt[i].After(runAt[i]) {
+							// Remote node executed a newer explicit in-session switch
+							// for this field on a hub-launched pane.
+							merged[i] = ps.Run[i]
+							mergedAt[i] = runAt[i]
+						} else if i == 1 && v.Kind == "claude" && ps.Run != nil && ps.Run[1] != "" && swAt[1].IsZero() {
+							// An older node without run_effort_at can still report a Claude effort switch.
+							merged[1] = ps.Run[1]
+						} else {
+							merged[i] = run[i]
+							mergedAt[i] = swAt[i]
+						}
+					}
+					v.Run = &merged
+					runAt = mergedAt
+				}
+			}
+			if ps.Ran != nil {
+				// Merge model and effort independently with per-field switch
+				// timestamps so a Claude effort-only switch never overwrites a
+				// transcript-reported model with the stale launch model.
+				var out [2]string
+				modelSwitchWins := !runAt[0].IsZero() && v.Run != nil && v.Run[0] != "" && (ps.RanAt.IsZero() || !ps.RanAt.After(runAt[0]))
+				if modelSwitchWins {
+					out[0] = v.Run[0]
+				} else if ps.Ran[0] != "" {
+					out[0] = ps.Ran[0]
+				} else if v.Run != nil {
+					out[0] = v.Run[0]
+				}
+				ranEffortAt := ps.RanEffortAt
+				if ranEffortAt.IsZero() && ps.Ran[1] != "" {
+					ranEffortAt = ps.RanAt
+				}
+				effortSwitchWins := !runAt[1].IsZero() && v.Run != nil && (ranEffortAt.IsZero() || !ranEffortAt.After(runAt[1]))
+				if effortSwitchWins {
+					out[1] = v.Run[1]
+					if out[1] == "" && v.Kind != "codex" {
+						out[1] = ps.Ran[1]
+					}
+				} else if ps.Ran[1] != "" {
+					out[1] = ps.Ran[1]
+				} else if v.Run != nil {
+					out[1] = v.Run[1]
+				}
+				v.Run = &out
 			}
 		}
 		if v.IsRouter || s.isWorkbenchRouterDir(cwd) || cwd != "" && v.Machine == machine && cwd == routerDir {
@@ -407,27 +450,20 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 	}
+	superKey := superFrameKey{
+		omitEntries: omitEntries,
+		wantSummary: wantSummary,
+		allWorkers:  allWorkers,
+	}
 	sendSuper := func() error {
 		if s.sup == nil {
 			return nil
 		}
-		var payload any
-		if omitEntries {
-			compact := s.superCompactState(allWorkers)
-			if wantSummary {
-				compact = s.summarizeCompact(compact)
-			}
-			payload = compact
-		} else {
-			view := s.superStateWindow(ctx, false, allWorkers)
-			var summarized []workerSummary
-			if wantSummary {
-				s.enrichEndedWorkerIndex(view.EndedWorkerIndex)
-				summarized = s.workerSummaries(view.Workers)
-			}
-			payload = view.wireView(wantSummary, summarized)
+		data, err := s.sharedSuperJSON(ctx, superKey)
+		if err != nil {
+			return err
 		}
-		if _, err := sse.sendChangedJSON("super", payload, &lastSuper); err != nil {
+		if _, err := sse.sendChangedRaw("super", data, &lastSuper); err != nil {
 			return err
 		}
 		if _, err := sse.sendChangedJSON("tasks-version", s.tasksDigest(), &lastTasks); err != nil {
@@ -559,6 +595,171 @@ func (s *Server) tasksDigest() string {
 	return val
 }
 
+const (
+	sharedSuperFrameTTL     = 800 * time.Millisecond
+	sharedSuperBuildTimeout = 5 * time.Second
+)
+
+type superFrameKey struct {
+	omitEntries bool
+	wantSummary bool
+	allWorkers  bool
+}
+
+type superFrameGen struct {
+	snapshotSeq uint64
+	listsVer    uint64
+	wbOn        bool
+}
+
+type superFrameFlight struct {
+	gen  superFrameGen
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+type superFrameEntry struct {
+	gen      superFrameGen
+	data     []byte
+	builtAt  time.Time
+	inflight *superFrameFlight
+}
+
+func (s *Server) sharedSuperJSON(ctx context.Context, key superFrameKey) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !key.omitEntries {
+		s.sup.refreshRouterView()
+	}
+	gen := superFrameGen{
+		snapshotSeq: s.sup.snapshotSeq.Load(),
+		listsVer:    s.herdr.listsVersion(),
+		wbOn:        s.workbenchOn(),
+	}
+	now := time.Now()
+	retried := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.superFrameMu.Lock()
+		if s.superFrames == nil {
+			s.superFrames = make(map[superFrameKey]*superFrameEntry)
+		}
+		entry := s.superFrames[key]
+		if entry == nil {
+			entry = &superFrameEntry{}
+			s.superFrames[key] = entry
+		}
+		if entry.data != nil && entry.gen == gen && now.Sub(entry.builtAt) < sharedSuperFrameTTL {
+			data := entry.data
+			s.superFrameMu.Unlock()
+			return data, nil
+		}
+		if entry.inflight != nil && entry.inflight.gen == gen {
+			flight := entry.inflight
+			s.superFrameMu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if !retried {
+						retried = true
+						continue
+					}
+					return nil, flight.err
+				}
+				return flight.data, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		flight := &superFrameFlight{gen: gen, done: make(chan struct{})}
+		entry.inflight = flight
+		s.superFrameMu.Unlock()
+
+		// Build on a server-level bounded context so one SSE client canceling
+		// never degrades or poisons shared state for concurrent live clients.
+		go func() {
+			baseCtx, buildCancel := context.WithTimeout(context.Background(), sharedSuperBuildTimeout)
+			defer buildCancel()
+			var degraded atomic.Bool
+			buildCtx := withSnapshotDegradedTracker(baseCtx, &degraded)
+			if s.sup != nil {
+				stopCh := s.sup.searchStopNotify()
+				doneCh := baseCtx.Done()
+				go func() {
+					select {
+					case <-stopCh:
+						buildCancel()
+					case <-doneCh:
+					}
+				}()
+			}
+
+			var payload any
+			if key.omitEntries {
+				compact := s.superCompactStateCtx(buildCtx, key.allWorkers)
+				if key.wantSummary {
+					compact = s.summarizeCompact(compact)
+				}
+				payload = compact
+			} else {
+				view := s.superStateSnapshotCtx(buildCtx, false, key.allWorkers, nil)
+				var summarized []workerSummary
+				if key.wantSummary {
+					s.enrichEndedWorkerIndex(view.EndedWorkerIndex)
+					summarized = s.workerSummaries(view.Workers)
+				}
+				payload = view.wireView(key.wantSummary, summarized)
+			}
+			data, err := json.Marshal(payload)
+			if err != nil {
+				data = nil
+			}
+			buildErr := err
+			if buildErr == nil {
+				buildErr = buildCtx.Err()
+			}
+			s.superFrameBuilt.Add(1)
+			flight.data = data
+			flight.err = buildErr
+
+			builtAt := time.Now()
+			s.superFrameMu.Lock()
+			if buildErr == nil && !degraded.Load() && data != nil &&
+				gen.snapshotSeq >= entry.gen.snapshotSeq && gen.listsVer >= entry.gen.listsVer {
+				entry.gen = gen
+				entry.data = data
+				entry.builtAt = builtAt
+			}
+			if entry.inflight == flight {
+				entry.inflight = nil
+			}
+			close(flight.done)
+			s.superFrameMu.Unlock()
+		}()
+
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, flight.err
+			}
+			return flight.data, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 // timersDigest returns a compact hash of the visible timer list so SSE clients
 // refresh open timer views when CLI, another tab, or a tick mutates any timer
 // even when the main super snapshot payload did not change.
@@ -566,6 +767,16 @@ func (s *Server) timersDigest() string {
 	if s.sup == nil {
 		return "0"
 	}
+	seq := s.sup.snapshotSeq.Load()
+	now := time.Now()
+	s.timersDigestMu.Lock()
+	if s.timersDigestVal != "" && s.timersDigestSeq == seq && now.Sub(s.timersDigestAt) < sharedSuperFrameTTL {
+		val := s.timersDigestVal
+		s.timersDigestMu.Unlock()
+		return val
+	}
+	s.timersDigestMu.Unlock()
+
 	sp := s.sup
 	sp.mu.Lock()
 	ts := sortedTimers(sp.st.Timers)
@@ -613,5 +824,11 @@ func (s *Server) timersDigest() string {
 		}
 	}
 	sp.mu.Unlock()
-	return fmt.Sprintf("%d:%016x", len(ts), h.Sum64())
+	val := fmt.Sprintf("%d:%016x", len(ts), h.Sum64())
+	s.timersDigestMu.Lock()
+	s.timersDigestSeq = seq
+	s.timersDigestAt = now
+	s.timersDigestVal = val
+	s.timersDigestMu.Unlock()
+	return val
 }

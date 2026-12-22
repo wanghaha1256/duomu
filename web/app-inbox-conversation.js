@@ -44,10 +44,15 @@ duomuApp.register(function* (shared) {
       const cached = shared.inboxDetails.get(id), previous = cached?.detail.conv;
       // Both endpoints expose the same conversation fields. Use the entire
       // list row so optional fields that disappeared cannot survive a reopen.
+      // Keep a name localized by Feishu while the source list name matches.
+      const localizedName = cached?.detail.inboxLang && cached.sourceName === prevConv?.name && previous.name !== prevConv?.name ? previous.name : "";
+      const currentConv = localizedName || previous?.read_topics
+        ? { ...prevConv, ...(localizedName && { name: localizedName }), ...(previous.read_topics && { read_topics: previous.read_topics }) }
+        : prevConv;
       shared.inboxDetail = previous && cached.until > Date.now() && prevConv && !hadUnread &&
         previous.last_at === prevConv.last_at && previous.preview === prevConv.preview &&
         !!previous.on === !!prevConv.on && !!previous.owner === !!prevConv.owner
-        ? { ...cached.detail, conv: previous.read_topics ? { ...prevConv, read_topics: previous.read_topics } : prevConv } : null;
+        ? { ...cached.detail, conv: currentConv } : null;
       shared.inboxPreview = !shared.inboxDetail && prevConv ? { conv: prevConv } : null;
       inboxDraftSeq++;
       shared.inboxInput = "";
@@ -236,6 +241,10 @@ duomuApp.register(function* (shared) {
     el._idle = setTimeout(() => el.classList.remove("scrolling"), shared.INBOX_SCROLLBAR_MS);
   }, true);
   duomuExt.init({ esc:shared.esc, hhmm:shared.hhmm, calendarDate:shared.calendarDate, fullTime:shared.fullTime, ago: (t) => (typeof shared.ago === "function" ? shared.ago(t) : ""), md: (t) => (0, shared.md)(t), workerHref: (n) => { const p = (0, shared.paneOf)(n); return p ? `#/p/${encodeURIComponent(p)}` : ""; } });
+  shared.$('#auto-tabs [data-tab="settings"]').addEventListener("click", (event) => {
+    event.preventDefault();
+    (0, shared.followHash)("#/settings/duomu");
+  });
   (0, shared.bindTabs)("#auto-tabs", "auto", "#auto-body", () => shared.autoTab, (t) => {
     shared.autoTab = t; shared.store.set("autoTab", t);
     shared.memReveal = "";
@@ -248,7 +257,7 @@ duomuApp.register(function* (shared) {
 
   // Each tab draws from the last answer to its request at once; the request
   // only refreshes it. The answers ride in the startup snapshot.
-  const AUTO_API = { inbox: "inbox", events: "triggers", timers: "timers", memory: "memory", hooks: "settings", settings: "settings" };
+  const AUTO_API = { inbox: "inbox", events: "triggers", timers: "timers", memory: "memory", hooks: "settings" };
   const AUTO_PATH = { inbox: "/api/inbox", ext: "/api/ext", markets: "/api/ext-markets" };
   let autoData = {}, autoErr = {};
   const autoInflight = {};

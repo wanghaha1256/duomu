@@ -29,6 +29,7 @@ function createMockCanvas() {
     clip() { ops.push(["clip"]); },
     fill() { ops.push(["fill", this.fillStyle]); },
     stroke() { ops.push(["stroke", this.strokeStyle]); },
+    strokeRect(x, y, w, h) { ops.push(["strokeRect", x, y, w, h, this.strokeStyle]); },
     fillRect(x, y, w, h) { ops.push(["fillRect", x, y, w, h, this.fillStyle]); },
     fillText(text, x, y) { ops.push(["fillText", String(text), x, y, this.fillStyle]); },
     drawImage() { ops.push(["drawImage"]); },
@@ -82,7 +83,7 @@ function loadShareCard({ lang = "zh", skin = "default", theme = "light", isSecur
   ctx.window = ctx;
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const f of ["i18n.js", "i18n-core.js", "i18n-chat.js", "i18n-share-card.js", "i18n-settings.js", "i18n-reader.js", "markdown.js", "rich-content.js", "share-card.js"]) {
+  for (const f of ["i18n.js", "i18n-core.js", "i18n-chat.js", "i18n-share-card.js", "i18n-settings.js", "i18n-reader.js", "markdown.js", "rich-content.js", "highlight.js", "html-selection.js", "file-quotes.js", "share-card.js"]) {
     vm.runInContext(readWeb(f), ctx, { filename: f });
   }
   ctx.DuomuI18n.setLang(lang, { persist: false, notify: false });
@@ -508,13 +509,11 @@ test("supports all 4 Duomu skins x light/dark, bilingual labels, scale clamp, SV
       const pal = T.resolvePalette(app);
       assert.ok(pal.bg && pal.fg && pal.accent && pal.redactBg);
       assert.match(T.buildFilename(app), new RegExp(`^duomu-share-\\d{8}-\\d{4}-${skin}-${theme}\\.png$`));
-      assert.match(T.formatAppearanceBadge(app), theme === "dark" ? /深色/ : /浅色/);
     }
   }
 
-  // English badge
   const en = loadShareCard({ lang: "en", skin: "kami", theme: "dark" });
-  assert.equal(en.T.formatAppearanceBadge(en.T.getActiveAppearance()), "Kami · Dark");
+  assert.equal(en.ctx.DuomuI18n.t("shareCard.layoutPage"), "Print page");
 
   // Safari 16M pixel area clamp
   assert.equal(en.T.pickSafeScale(648, 1000, 2), 2);
@@ -1008,4 +1007,237 @@ test("share-card snippetOf stays self-contained when rich-content.js is not load
   });
   assert.doesNotMatch(unclosed.topic, /never-closed/);
   assert.match(unclosed.topic, /Header \[code\]/);
+});
+
+test("nested share inline styles reach the canvas without exposing Markdown delimiters", () => {
+  const { T } = loadShareCard();
+  const text = "**1. 确认：`open_mode` 走 `route_action`？**\n\n"
+    + "**2. *分支*中的 ~~旧入口~~ [`run_job`](https://example.com)？**\n\n"
+    + "**`job_next` 侧需配置：**（不碰已废弃的 `entry_source`）与 *`inline`*";
+  const messages = [{ role: "collie", blocks: T.parseMessageBlocks({ role: "collie", text }, "m0") }];
+  const model = { messages, redactedIds: new Set() };
+  const pal = T.resolvePalette();
+  const layout = T.layoutCardCanvas(createMockCanvas().getContext(), model, pal);
+  const pieces = layout.ops.filter((op) => op.kind === "paragraph").flatMap((op) => op.lines.flat());
+  assert.doesNotMatch(pieces.map((seg) => seg.text).join(""), /[`*~]|https:/);
+  assert.deepEqual(Array.from(pieces.filter((seg) => seg.kind === "code"), (seg) => seg.text),
+    ["open_mode", "route_action", "run_job", "job_next", "entry_source", "inline"]);
+  const html = T.buildDomCardHtml(model, pal);
+  assert.match(html, /<strong><code[^>]*>job_next<\/code><\/strong>/);
+  assert.match(html, /<em><code[^>]*>inline<\/code><\/em>/);
+  assert.match(html, /<strong><em>分支<\/em><\/strong>/);
+  assert.match(html, /<strong><del>旧入口<\/del><\/strong>/);
+});
+
+test("share cards recognize consecutive sent citations and user blockquotes", () => {
+  const { T } = loadShareCard();
+  const entry = { role: "user", text: [
+    "[引用 1] 聊天消息 e42 · Duomu · 15:17", "> 第一行 `job_next`", "> 第二行",
+    "", "[引用 2] 聊天消息 e43 · Duomu · 15:19", "> 另一个引用", "意见：继续核对",
+    "", "> 普通引用", "", "回复正文",
+  ].join("\n") };
+  const blocks = T.parseMessageBlocks(entry, "m0");
+  assert.deepEqual(Array.from(blocks, (b) => b.type), ["quote", "quote", "quote", "paragraph"]);
+  assert.equal(blocks[0].title, "Duomu · 15:17");
+  assert.equal(blocks[0].text, "第一行 `job_next`\n第二行");
+  assert.equal(blocks[1].note, "继续核对");
+  const anonymous = T.parseMessageBlocks(entry, "m0", { hideUser: true });
+  assert.equal(anonymous[0].title, "");
+  assert.equal(anonymous[0].text, blocks[0].text);
+  const model = { messages: [{ role: "user", blocks }], redactedIds: new Set() };
+  const pal = T.resolvePalette();
+  const layout = T.layoutCardCanvas(createMockCanvas().getContext(), model, pal);
+  assert.equal(layout.ops.find((op) => op.kind === "user-bubble").innerOps[0].kind, "user-quote");
+  assert.match(T.buildDomCardHtml(model, pal), /<blockquote[^>]*>[\s\S]*Duomu · 15:17/);
+});
+
+test("share canvas keeps mixed list nesting, source numbering and task markers", () => {
+  const { T } = loadShareCard();
+  const text = "3. parent\n   - child\n     + [x] task\n3. sibling";
+  const model = { messages: [{ role: "collie", blocks: T.parseMessageBlocks({ text }, "m0") }], redactedIds: new Set() };
+  const layout = T.layoutCardCanvas(createMockCanvas().getContext(), model, T.resolvePalette());
+  const items = layout.ops.filter((op) => op.kind === "list").flatMap((op) => op.items);
+  assert.equal(items[0].marker, "3.");
+  assert.ok(items[0].indent < items[1].indent && items[1].indent < items[2].indent);
+  assert.equal(items[2].task, "done");
+  assert.equal(items[3].marker, "4.");
+  assert.equal(items[3].indent, items[0].indent);
+});
+
+test("share table alignment, code highlighting and code wrapping reach both outputs", () => {
+  const { T } = loadShareCard();
+  const long = "long_identifier_".repeat(45);
+  const text = [
+    "## Table and code",
+    "| Left | Center | Right |",
+    "| :--- | :---: | ---: |",
+    "| [Readme.md](https://example.com/a(b)) | **\`" + long + "\`** | 42 |",
+    "---",
+    "~~~javascript",
+    "const message = \"hello\";",
+    "    " + long,
+    "~~~",
+  ].join("\n");
+  const blocks = T.parseMessageBlocks({ text }, "m0");
+  const model = { messages: [{ role: "collie", blocks }], redactedIds: new Set(), cardWidth: 380 };
+  const pal = T.resolvePalette();
+  const canvas = createMockCanvas();
+  const layout = T.layoutCardCanvas(canvas.getContext(), model, pal);
+  const table = layout.ops.find((op) => op.kind === "table");
+  assert.deepEqual(Array.from(table.align), ["left", "center", "right"]);
+  const chipLines = table.rows[0].cells[1];
+  assert.ok(chipLines.length > 1);
+  assert.equal(chipLines.flat().map((seg) => seg.text).join(""), long);
+  assert.ok(chipLines.every((row) => row.reduce((width, seg) => width + seg.w + 2, 0) <= table.colW - table.cellPadX * 2));
+  const html = T.buildDomCardHtml(model, pal);
+  assert.match(html, /text-align:center/);
+  assert.match(html, /Readme\.md<\/span>/);
+  assert.doesNotMatch(html, /https?:/);
+  assert.match(html, /<span class="hl-k">const<\/span>/);
+  assert.match(html, /<span class="hl-s">&quot;hello&quot;<\/span>/);
+  T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+  assert.ok(canvas._ops.some((op) => op[0] === "fillText" && op[1] === "const"), "Canvas draws highlighted code runs");
+});
+
+test("share inline delimiter matching keeps escapes, literal backticks and identifiers", () => {
+  const { T } = loadShareCard();
+  const input = "（**_强调_并含 \`a*b\`**） 以及 __\`snake_case\`__，***强调*** 和 a_b_c、\\*literal\\*、\`\` a\`b \`\`";
+  const tokens = T.tokenizeInline(input);
+  const code = tokens.filter((tok) => tok.kind === "code");
+  assert.deepEqual(Array.from(code, (tok) => tok.text), ["a*b", "snake_case", "a\`b"]);
+  assert.ok(code[0].styles.includes("bold") && code[1].styles.includes("bold"));
+  assert.match(tokens.map((tok) => tok.text).join(""), /a_b_c、\*literal\*、a\`b$/);
+});
+
+test("share cards render an empty language fence in both outputs", async (t) => {
+  const { T } = loadShareCard();
+  const text = ["Before", "~~~js", "~~~", "After"].join("\n");
+  const blocks = T.parseMessageBlocks({ text }, "m0");
+  assert.equal(blocks.find((block) => block.type === "code").lines.length, 0);
+  const model = { messages: [{ role: "collie", author: "Duomu", blocks }], redactedIds: new Set() };
+  const pal = T.resolvePalette();
+
+  await t.test("DOM keeps the language header and surrounding text", () => {
+    const html = T.buildDomCardHtml(model, pal);
+    assert.match(html, /Before[\s\S]*sc-code-head[^>]*><span>js<\/span>[\s\S]*After/);
+  });
+
+  await t.test("Canvas keeps the language header and surrounding text", () => {
+    const canvas = createMockCanvas();
+    T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+    const text = canvas._ops.filter((op) => op[0] === "fillText").map((op) => op[1]);
+    assert.deepEqual(text, ["Duomu", "Before", "js", "After"]);
+  });
+});
+
+test("share bold preserves literal single asterisks and nested emphasis", async (t) => {
+  const { T } = loadShareCard();
+  const examples = ["匹配 *.js 文件", "2*3 矩阵", "路径 assets/*.ts"];
+  const text = [...examples.map((example) => "**" + example + "**"), "**a *b***", "*c **d***"].join("\n\n");
+  const blocks = T.parseMessageBlocks({ text }, "m0");
+  const model = { messages: [{ role: "collie", blocks }], redactedIds: new Set() };
+  const pal = T.resolvePalette();
+
+  await t.test("DOM retains the outer bold and the deliberate italic spans", () => {
+    const html = T.buildDomCardHtml(model, pal);
+    for (const example of examples) assert.ok(html.includes("<strong>" + example + "</strong>"), example);
+    assert.match(html, /<strong><em>b<\/em><\/strong>/);
+    assert.match(html, /<em><strong>d<\/strong><\/em>/);
+  });
+
+  await t.test("Canvas keeps the literal asterisks inside bold text", () => {
+    const { ops } = T.layoutCardCanvas(createMockCanvas().getContext(), model, pal);
+    const paragraphs = ops.filter((op) => op.kind === "paragraph").map((op) => op.lines.flat());
+    for (const [index, example] of examples.entries()) {
+      const segments = paragraphs[index];
+      assert.equal(segments.map((segment) => segment.text).join(""), example);
+      assert.ok(segments.every((segment) => segment.kind === "bold"), example);
+    }
+  });
+});
+
+test("share layout, surface, theme and reading font remain independent in Canvas", () => {
+  const { T } = loadShareCard({ theme: "dark" });
+  const target = { id: "a", role: "collie", text: "| A | B |\n|---|---|\n| x | y |" };
+  const user = { id: "q", role: "user", text: "A question" };
+  const bundle = T.resolveContextBundle({ target, entries: [user, target] });
+  const model = T.buildRenderModel(bundle, { cardWidth: 600 });
+  const app = T.getActiveAppearance();
+  const page = T.resolvePalette(app, { layout: "page", tone: "light", pageSurface: "cream", pageFont: "serif" });
+  const bright = T.resolvePalette(app, { layout: "page", tone: "light", pageSurface: "white" });
+  const frame = T.resolvePalette(app, { layout: "frame", tone: "follow", frameSurface: "aurora" });
+  const pure = T.resolvePalette(app, { layout: "frame", tone: "follow", frameSurface: "plain" });
+  assert.equal(page.theme, "light");
+  assert.equal(frame.theme, "dark");
+  assert.notEqual(page.cardBg, bright.cardBg);
+  assert.match(page.sans, /Songti/);
+  assert.notEqual(frame.stageBg, pure.stageBg);
+
+  const draw = (pal) => {
+    const canvas = createMockCanvas();
+    T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+    return canvas;
+  };
+  const printed = draw(page);
+  const framed = draw(frame);
+  assert.equal(printed.width, 1200);
+  assert.equal(pure.stagePad, 0);
+  assert.ok(framed.width > printed.width);
+  assert.ok(printed._ops.some(([op, value]) => op === "fillText" && value === "问"));
+  assert.ok(framed._ops.some(([op, value]) => op === "fill" && value === frame.userBg));
+  assert.ok(!printed._ops.some(([op, value]) => op === "fillText" && /本地/.test(value)));
+});
+
+test("trim recovery masks generic inline-code values and fallback titles before shortening", () => {
+  const { T } = loadShareCard();
+  const target = { id: "a", role: "collie", text: "`GET /draft/" + "example".repeat(9) + "`\n\n| Token |\n| --- |\n| hiddenvalue |\n\nuser@example.org" };
+  const bundle = T.resolveContextBundle({ target, entries: [target] });
+  const opts = { editMode: "trim", includeDeleted: true, deletedIds: new Set(["a-0", "eyebrow"]) };
+  const base = T.buildRenderModel(bundle, opts);
+  for (const rid of T.editableLeafRids(base)) opts.deletedIds.add(rid);
+  const html = (sanitize) => T.buildDomCardHtml(T.buildRenderModel(bundle, { ...opts, sanitize }), T.resolvePalette());
+  assert.match(html(false), /GET \/draft/);
+  assert.match(html(true), /•••/);
+  assert.match(html(false), /hiddenvalue|user@example/);
+  assert.doesNotMatch(html(true), /GET \/draft|hiddenvalue|user@example/);
+});
+
+test("anonymous share hides chat citation timestamps in the fallback title and Canvas", () => {
+  const { T } = loadShareCard();
+  const user = { id: "q", role: "user", text: "[引用 1] 聊天消息 e42 · Someone · 15:17\n> Excerpt\n\nQuestion" };
+  const target = { id: "a", role: "collie", text: "Answer" };
+  const bundle = T.resolveContextBundle({ target, entries: [user, target] });
+  const model = T.buildRenderModel(bundle, { hideUser: true });
+  const canvas = createMockCanvas();
+  T.renderShareCanvas(model, T.resolvePalette(), { createCanvas: () => canvas });
+  assert.ok(canvas._ops.some(([op, value]) => op === "fillText" && value === "Excerpt"));
+  assert.doesNotMatch(JSON.stringify(canvas._ops), /15:17|Someone/);
+  assert.doesNotMatch(T.buildDomCardHtml(model, T.resolvePalette()), /15:17|Someone/);
+});
+
+test("theme SVG capture receives the export palette and paints the loaded image", async () => {
+  const { T, ctx } = loadShareCard();
+  let themed;
+  ctx.duomuRichText = { safeSVG: () => ({}) };
+  ctx.duomuRichViewer = { staticSVG: (_svg, _context, appearance) => {
+    themed = appearance;
+    return '<svg viewBox="0 0 240 80"><rect fill="var(--bg-2)" width="240" height="80"/></svg>';
+  } };
+  ctx.Image = class {
+    naturalWidth = 480;
+    naturalHeight = 160;
+    set src(value) { this.value = value; queueMicrotask(() => this.onload()); }
+  };
+  const target = { id: "a", role: "collie", text: '```svg\n<svg viewBox="0 0 240 80"><rect width="240" height="80"/></svg>\n```' };
+  const bundle = T.resolveContextBundle({ target, entries: [target] });
+  T.state.bundle = bundle;
+  const model = T.buildRenderModel(bundle, { sanitize: true });
+  const pal = T.resolvePalette(T.getActiveAppearance(), { layout: "page", tone: "dark", pageSurface: "charcoal" });
+  await T.captureMediaForModel(model, pal);
+  assert.equal(themed.palette["--bg-2"], pal.bg2);
+  assert.equal(themed.palette["--fg"], pal.fg);
+  assert.equal(themed.dark, true);
+  const canvas = createMockCanvas();
+  T.renderShareCanvas(model, pal, { mediaMap: T.state.mediaCache, createCanvas: () => canvas });
+  assert.ok(canvas._ops.some(([op]) => op === "drawImage"));
 });

@@ -46,13 +46,17 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
             </button>
           </div>
-          <button type="button" class="icon-btn side-select-btn" id="side-select-btn" title="多选" data-i18n-title="side.select" data-i18n-aria="side.select" aria-label="多选" aria-pressed="false">
+          <button type="button" class="icon-btn side-search-fulltext" id="side-search-fulltext" aria-label="搜全文" aria-describedby="side-search-fulltext-tip" aria-expanded="false" aria-pressed="false"></button>
+          <span class="nav-badge-tip" id="side-search-fulltext-tip" role="tooltip"><span class="nav-badge-tip-hover"><strong></strong><span class="tip-sub"></span></span></span>
+          <button type="button" class="icon-btn side-select-btn" id="side-select-btn" aria-label="多选会话" aria-describedby="side-select-tip" aria-pressed="false">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 2 2 4-4m-6 9 2 2 4-4m-6 9 2 2 4-4m3-11h9m-9 7h9m-9 7h9"/></svg>
           </button>
-          <button type="button" class="icon-btn side-batch-read" id="side-batch-read" title="全部标为已读" data-i18n-title="side.markAllRead" data-i18n-aria="side.markAllRead" aria-label="全部标为已读">
+          <span class="nav-badge-tip" id="side-select-tip" role="tooltip"><strong>多选会话</strong></span>
+          <button type="button" class="icon-btn side-batch-read" id="side-batch-read" aria-label="全部标为已读" aria-describedby="side-batch-read-tip">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
             <span class="unread-dot" id="side-batch-unread-dot" hidden></span>
           </button>
+          <span class="nav-badge-tip" id="side-batch-read-tip" role="tooltip"><strong>全部标为已读</strong></span>
         </div>
         <div class="side-filter-row">
           <div class="side-views" id="side-view"></div>
@@ -84,7 +88,7 @@
         <a class="icon-btn" href="#/devices/machines" id="nav-machines" data-i18n-title="dev.tabMachines" data-i18n-aria="dev.tabMachines" title="电脑" aria-label="电脑">
           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="13" height="10" rx="1.5"/><path d="M7 18h5M9.5 14v4"/><rect x="17" y="9" width="5" height="11" rx="1.2"/></svg>
         </a>
-        <a class="icon-btn" href="#/prefs" id="nav-prefs" data-i18n-title="side.prefs" data-i18n-aria="side.prefs" title="偏好设置">
+        <a class="icon-btn" href="#/settings/general" id="nav-prefs" data-i18n-title="settings.title" data-i18n-aria="settings.title" title="设置" aria-label="设置">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
         </a>
         <div class="menu-wrap foot-more-wrap">
@@ -99,6 +103,9 @@
             <a class="foot-menu-item" role="menuitem" href="#/devices/stats" id="menu-stats">
               <svg viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16V4"/></svg>
               <span data-i18n="dev.tabStats">统计</span>
+            </a>
+            <a class="foot-menu-item" role="menuitem" href="#/settings/shortcuts">
+              <span data-i18n="settings.shortcuts">快捷键</span><kbd class="shortcut-key">?</kbd>
             </a>
             <button type="button" class="foot-menu-item" role="menuitem" id="menu-hard-reload">
               <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
@@ -240,12 +247,19 @@
     </section>
 
     <!-- ── preferences: this device's look and habits ── -->
-    <section class="view" id="v-prefs" hidden>
+    <section class="view" id="v-settings" hidden>
       <header class="d-head">
         <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-title="common.back" aria-label="返回" title="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
-        <div class="d-title"><div class="d-name" data-i18n="prefs.title">偏好设置</div><div class="d-meta muted" data-i18n="prefs.subtitle">只影响这台设备上的这个浏览器</div></div>
+        <div class="d-title"><div class="d-name" data-i18n="settings.title">设置</div><div class="d-meta muted" id="settings-local-scope" data-i18n="prefs.subtitle" hidden>只影响这台设备上的这个浏览器</div></div>
       </header>
-      <div class="auto-body" id="prefs-body"></div>
+      <nav class="tabs" id="settings-tabs" data-i18n-aria="settings.title" aria-label="设置">
+        <a href="#/settings/general" data-settings-tab="general" data-i18n="settings.general">通用</a>
+        <a href="#/settings/duomu" data-settings-tab="duomu">Duomu</a>
+        <a href="#/settings/shortcuts" data-settings-tab="shortcuts" data-i18n="settings.shortcuts">快捷键</a>
+      </nav>
+      <div class="auto-body" id="prefs-body" hidden></div>
+      <div class="auto-body" id="duomu-settings-body" hidden></div>
+      <div class="auto-body" id="shortcuts-body" hidden></div>
     </section>
 
     <!-- ── release history ── -->

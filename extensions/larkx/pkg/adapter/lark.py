@@ -15,6 +15,7 @@ from pathlib import Path
 import actions
 import history
 import lark_inbox
+from user_profile import PROFILE_GATEWAY_COMMAND, PROFILE_NEW_LAYOUT, PROFILE_WEB_VERSION
 from lark_send import FeishuSending
 import message_view
 import peer
@@ -72,6 +73,10 @@ def gateway_post(url, *, headers, **kwargs):
     # Older command versions receive the upgrade placeholder instead of Card JSON 2.0.
     if headers["x-command"] in CARD_HISTORY_COMMANDS:
         headers = {**headers, "x-command-version": CARD_HISTORY_VERSION}
+        if locale := lark_inbox.INBOX_GATEWAY_LOCALE.get():
+            headers["locale"] = locale
+    if headers["x-command"] == PROFILE_GATEWAY_COMMAND and PROFILE_NEW_LAYOUT.get():
+        headers = {**headers, "x-command-version": PROFILE_WEB_VERSION, "x-web-version": PROFILE_WEB_VERSION}
     return requests.post(url, headers=headers, **kwargs)
 
 
@@ -221,6 +226,7 @@ class Feishu(FeishuConversations, FeishuSending):
                 self._link_previews.close()
             self.client = client
             self.me = account
+            self._invalidate_at_chats_locked()
             self.names = _Names()
             self._emojis = None  # (expires, {emoji_key: (label, url)})
             self._link_previews = LinkPreviews(self, client)
@@ -765,7 +771,7 @@ class Feishu(FeishuConversations, FeishuSending):
         link_msg = msg if mtype in (richtext.MSG_POST, MSG_TEXT) else None
         if root and root != mid:
             entry = {k: out[k] for k in HISTORY_FIELDS if k in out}
-            inbox.saw_topic_reply(chat, link_msg, entry)
+            inbox.saw_topic_reply(chat, msg, entry)
             self.native_inbox.invalidate(chat)
         if link_msg is not None:
             if out.get("view") is not None:
@@ -798,10 +804,10 @@ class Feishu(FeishuConversations, FeishuSending):
         """Each chat's unread count in Feishu, and whether an unread message there @-mentions you or
         everyone; chats it doesn't know are left out. When the @ list can't be read, at_me isn't said."""
         try:
-            at = self.at_chats()
+            at, at_token = self._at_chats_snapshot()
         except Exception as e:
             log.warning("unread @ messages: %s", e)
-            at = None
+            at, at_token = None, None
         known_chats = self.chats_now(chats) if known is None else known
         stale_groups = [k for k, v in known_chats.items()
                         if v.get("type") != CHAT_P2P and self.names.peek("feedcard:" + k, ttl=CHAT_STATE_TTL) is None]
@@ -843,6 +849,22 @@ class Feishu(FeishuConversations, FeishuSending):
                 pic = self.group_picture(v)
             if pic:
                 out[k]["avatar"] = pic
+        if at is not None and not self._at_chats_token_current(at_token):
+            # A read-position write or account/client switch invalidated the @
+            # snapshot while unread() was blocked in chats_now/refresh_folded/chatters.
+            # Refresh against the current generation or omit at_me so stale at_me=True
+            # never reaches the Hub.
+            try:
+                fresh_at, fresh_token = self._at_chats_snapshot()
+            except Exception as e:
+                log.warning("unread @ messages refresh: %s", e)
+                fresh_at, fresh_token = None, None
+            if fresh_at is not None and self._at_chats_token_current(fresh_token):
+                for k, item in out.items():
+                    item["at_me"] = k in fresh_at
+            else:
+                for item in out.values():
+                    item.pop("at_me", None)
         return out
 
     def personal_account(self):

@@ -8,6 +8,8 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const unesc = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (m) => ({ "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" }[m]));
   const TABLE_NUMBER = /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?[%％]?$/;
+  const tableCells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  const isTableNumber = (value) => TABLE_NUMBER.test(value);
   const QUOTE_LINE = /^ {0,3}&gt;[ \t]?(.*)$/;
 
   const reminderChannels = new Set(["github", "larkx", "lark-bot"]);
@@ -87,28 +89,93 @@
   }
   const imageSize = (name, value) => /^[1-9][0-9]{0,5}$/.test(value) ? ` ${name}="${value}"` : "";
 
-  function createRenderer({ fileLinkAttrs, filePattern = /(?!)/g, imagePattern, thumbnailURL, detectCodeLang, highlightCode, externalContent = false, externalImages = false, hideComments = false }) {
-    // Minimal, safe Markdown: escape first, then add a little structure.
-    const previewCaches = [new Map(), new Map()], fileCache = new Map(), sessionCaches = [new Map(), new Map()];
-    const CODE_CHIP_MAX = 24; // inline code up to this many characters is kept on one line in a table cell
-    function md(src, { session = false, rich = false, copyCode = session, shareBlocks = false, sourceLines = false, relativeFiles = false, fileImage = null, cwd = "", workers = [] } = {}) {
-      rich = rich && !externalContent ? window.duomuRichContent : null;
-      const text = String(src || "");
-      if ((sourceLines || fileImage) && !session) return mdRender(text, { rich, relativeFiles, sourceLines, fileImage, copyCode, shareBlocks });
-      const mdCache = relativeFiles ? fileCache : (session ? sessionCaches : previewCaches)[rich ? 1 : 0];
-      const langTag = globalThis.DuomuI18n?.getLang?.() || "zh";
-      // Include the dictionary generation so HTML rendered before a lazy
-      // dictionary loaded (with fallback copy) is not reused afterwards. A
-      // single JSON array key avoids variable-width concatenation ambiguity.
-      const dictVer = globalThis.DuomuI18n?.dictVersion?.() ?? 0;
-      const key = JSON.stringify([langTag, dictVer, copyCode, shareBlocks, cwd, workers, text]);
-      let out = mdCache.get(key);
-      if (out === undefined) {
-        out = mdRender(text, { session, rich, relativeFiles, copyCode, shareBlocks, cwd, workers });
-        if (mdCache.size > 8000) mdCache.delete(mdCache.keys().next().value);
-        mdCache.set(key, out);
+  const CACHE_BYTES = 4 * 1024 ** 2;
+  const CACHE_ENTRY_OVERHEAD = 128;
+  // Fences can contain blank lines. Details and citation rewrites can span
+  // them too, so keep those constructs in the mutable suffix for the parser.
+  function stablePrefixEnd(text) {
+    let end = 0, closeFence = null;
+    for (let start = 0, newline; (newline = text.indexOf("\n", start)) >= 0; start = newline + 1) {
+      const line = text.slice(start, text[newline - 1] === "\r" ? newline - 1 : newline);
+      if (/[\r\u0000\u0001\u2028\u2029]/.test(line)) break;
+      if (closeFence) {
+        if (closeFence.test(line)) {
+          closeFence = null;
+          end = newline + 1;
+        }
+        continue;
       }
-      return out;
+      const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fence && (fence[1][0] === "~" || !fence[2].includes("`"))) {
+        closeFence = new RegExp("^ {0,3}" + fence[1][0] + "{" + fence[1].length + ",}[ \\t]*$");
+      } else if (/<(?:details(?: |>)|oai-mem-citation>)/i.test(line)) {
+        break;
+      } else if (!line.trim()) {
+        end = newline + 1;
+      }
+    }
+    return end;
+  }
+
+  function createRenderer({ fileLinkAttrs, filePattern = /(?!)/g, imagePattern, thumbnailURL, detectCodeLang, highlightCode, externalContent = false, externalImages = false, hideComments = false }) {
+    const cache = new Map();
+    let cacheBytes = 0;
+    const CODE_CHIP_MAX = 24; // inline code up to this length stays on one line in a table cell
+    function get(key) {
+      const entry = cache.get(key);
+      if (entry) {
+        cache.delete(key);
+        cache.set(key, entry);
+      }
+      return entry;
+    }
+    function put(key, value, length) {
+      // Account for both the key and rendered strings at two bytes per code
+      // unit, plus a fixed allowance for the entry and its metadata.
+      const bytes = (key.length + length) * 2 + CACHE_ENTRY_OVERHEAD;
+      cacheBytes -= cache.get(key)?.bytes || 0;
+      cache.delete(key);
+      if (bytes > CACHE_BYTES) return;
+      while (cacheBytes + bytes > CACHE_BYTES) {
+        const oldest = cache.keys().next().value;
+        cacheBytes -= cache.get(oldest).bytes;
+        cache.delete(oldest);
+      }
+      cache.set(key, { ...value, bytes });
+      cacheBytes += bytes;
+    }
+    function md(src, { session = false, rich = false, copyCode = session, shareBlocks = false, sourceLines = false, relativeFiles = false, fileImage = null, cwd = "", workers = [], stream = "", streamId = "" } = {}) {
+      rich = rich && !externalContent ? window.duomuRichContent : null;
+      const source = String(src || "");
+      const text = shareBlocks ? (window.duomuPromptButtons?.stripPlanMarker(source) ?? source) : source;
+      if ((sourceLines || fileImage) && !session) return mdRender(text, { rich, relativeFiles, sourceLines, fileImage, copyCode, shareBlocks });
+      const opts = { session, rich, relativeFiles, copyCode, shareBlocks, cwd, workers };
+      const lang = globalThis.DuomuI18n?.getLang?.() || "zh";
+      const version = globalThis.DuomuI18n?.dictVersion?.() ?? 0;
+      const config = JSON.stringify([lang, version, session, !!rich, copyCode, shareBlocks, relativeFiles, cwd, workers]);
+      if (stream) {
+        if (hideComments) return mdRender(text, opts);
+        const key = "stream:" + stream;
+        const prior = get(key);
+        const same = prior?.id === streamId && prior.config === config && text.startsWith(prior.text);
+        if (same && text === prior.text) return prior.prefix + prior.tail;
+        const start = same ? prior.end : 0;
+        let prefix = same ? prior.prefix : "";
+        const next = text.slice(start);
+        const cut = stablePrefixEnd(next);
+        if (cut) prefix += mdRender(next.slice(0, cut), opts);
+        const tail = mdRender(next.slice(cut), opts);
+        put(key, { id: streamId, config, text, end: start + cut, prefix, tail },
+          streamId.length + config.length + text.length + prefix.length + tail.length);
+        return prefix + tail;
+      }
+      // JSON escapes newlines in config, leaving this separator unambiguous.
+      const key = config + "\n" + text;
+      const cached = get(key);
+      if (cached) return cached.html;
+      const html = mdRender(text, opts);
+      put(key, { html }, html.length);
+      return html;
     }
     function parseInlineCodePath(raw) {
       if (!raw || raw.includes("://") || raw.includes("//") || /[\s<>"'`*?;$&|()\\]/.test(raw)) return "";
@@ -160,7 +227,7 @@
           const shareButton = shareBlocks ? `<button type="button" class="md-code-share" data-share-block="code" data-i18n-title="shareCard.codeModalTitle" data-i18n-aria="shareCard.codeModalTitle" aria-label="${esc(shareLabel)}" title="${esc(shareLabel)}">${shareIcon}<span data-i18n="shareCard.blockExport">${tx("shareCard.blockExport", "出图")}</span></button>` : "";
           const copyButton = copyCode ? `<button type="button" class="md-code-copy" aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${window.duomuIcons?.svg("copy") || ""}<span>${tx("common.copy", "复制")}</span></button>` : "";
           const { stats, body } = rich ? rich.codeBlock(raw, lang?.id, codePre) : { stats: "", body: codePre(raw) };
-          blocks.push(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${esc(label)}</span>${stats}<span class="md-code-acts">${shareButton}${copyButton}</span></div>${body}</div>`);
+          blocks.push(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${esc(label)}</span>${stats}<span class="md-code-acts">${shareButton}${copyButton}${shareBlocks ? window.duomuPromptButtons?.buttons(["code"], "code") || "" : ""}</span></div>${body}</div>`);
         } else blocks.push(codePre(raw));
         return `\u0000${blocks.length - 1}\u0000`;
       };
@@ -414,7 +481,6 @@
       const flushPara = () => { if (para.length) { out.push(`<p>${para.map(({ line, n }) => sourceLines ? `<span${attrs(n)}>${inline(line)}</span>` : inline(line)).join("<br>")}</p>`); para = []; } };
       const flushList = () => { if (list) { out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map(({ line, n, indent }) => rich ? rich.listItem(line, inline, indent) : `<li${attrs(n)}>${inline(line)}</li>`).join("")}</${list.tag}>`); list = null; } };
       // A GFM table: a | row, a |---| row, then more | rows.
-      const cells = (row) => row.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
       const isSep = (row) => /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(row) && row.includes("-");
       const lines = text.split("\n");
       const details = rich?.detailsBlocks(lines, inline);
@@ -436,23 +502,23 @@
         if (details?.has(li)) { flushPara(); flushList(); out.push(details.get(li)); continue; }
         if (line.includes("|") && li + 1 < lines.length && isSep(lines[li + 1]) && lines[li + 1].includes("|")) {
           flushPara(); flushList();
-          const head = cells(line), start = li;
+          const head = tableCells(line), start = li;
           const alignNumbers = session || rich;
-          const align = cells(lines[li + 1]).map((c) => {
+          const align = tableCells(lines[li + 1]).map((c) => {
             if (c.endsWith(":")) return c.startsWith(":") ? "center" : "right";
             return alignNumbers && c.startsWith(":") ? "left" : "";
           });
           const rows = [], rowSources = [];
           li += 2;
           while (li < lines.length && !details?.has(li) && lines[li].includes("|") && lines[li].trim()) {
-            rows.push(cells(lines[li]));
+            rows.push(tableCells(lines[li]));
             rowSources.push(source[li]);
             li++;
           }
           li--;
           const numeric = alignNumbers ? head.map((_, k) => {
             const values = rows.map((row) => row[k]).filter(Boolean);
-            return values.length > 0 && values.every((value) => TABLE_NUMBER.test(value));
+            return values.length > 0 && values.every(isTableNumber);
           }) : [];
           const td = (tag, c, k) => {
             const direction = align[k] || (numeric[k] ? "right" : "");
@@ -499,5 +565,5 @@
     return md;
   }
 
-  window.duomuMarkdown = { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs };
+  window.duomuMarkdown = { createRenderer, esc, unesc, inboxLink, replaceBareLinks, replaceBareURLs, tableCells, isTableNumber };
 })();

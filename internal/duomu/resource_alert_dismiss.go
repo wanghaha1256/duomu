@@ -1,6 +1,7 @@
 package duomu
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -8,8 +9,24 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+type snapshotDegradedKey struct{}
+
+func withSnapshotDegradedTracker(ctx context.Context, degraded *atomic.Bool) context.Context {
+	return context.WithValue(ctx, snapshotDegradedKey{}, degraded)
+}
+
+func markSnapshotDegraded(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if flag, ok := ctx.Value(snapshotDegradedKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+}
 
 func (alert resourceAlertView) dismissalID() string {
 	// Cache and model alerts reuse their source IDs across incidents.
@@ -19,47 +36,128 @@ func (alert resourceAlertView) dismissalID() string {
 }
 
 func (sp *Super) applyResourceAlertDismissals(alerts []resourceAlertView) {
+	sp.applyResourceAlertDismissalsCtx(context.Background(), alerts)
+}
+
+func (sp *Super) applyResourceAlertDismissalsCtx(ctx context.Context, alerts []resourceAlertView) {
 	if len(alerts) == 0 {
 		return
 	}
-	ids := make([]string, len(alerts))
 	for i := range alerts {
-		ids[i] = alerts[i].dismissalID()
-		alerts[i].DismissID = ids[i]
+		alerts[i].DismissID = alerts[i].dismissalID()
 	}
 	if sp.db == nil {
 		return
 	}
-	if err := sp.readResourceAlertDismissals(alerts, ids); err != nil {
+	dismissed, err := sp.loadResourceAlertDismissals(ctx)
+	if err != nil {
+		markSnapshotDegraded(ctx)
 		log.Printf("read resource alert dismissals: %v", err)
+	}
+	for i := range alerts {
+		alerts[i].Dismissed = dismissed[alerts[i].DismissID]
 	}
 }
 
-func (sp *Super) readResourceAlertDismissals(alerts []resourceAlertView, ids []string) error {
-	keys, err := json.Marshal(ids)
-	if err != nil {
-		return err
+func (sp *Super) loadResourceAlertDismissals(ctx context.Context) (map[string]bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	rows, err := sp.db.Query(`SELECT id FROM resource_alert_dismissals WHERE id IN (SELECT value FROM json_each(?))`, string(keys))
+	for {
+		sp.resourceDismissMu.Lock()
+		if sp.resourceDismissLoaded {
+			set := sp.resourceDismissSet
+			sp.resourceDismissMu.Unlock()
+			return set, nil
+		}
+		if flight := sp.resourceDismissFlight; flight != nil {
+			fallback := sp.resourceDismissSet
+			sp.resourceDismissMu.Unlock()
+			select {
+			case <-flight:
+				continue
+			case <-ctx.Done():
+				return fallback, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			fallback := sp.resourceDismissSet
+			sp.resourceDismissMu.Unlock()
+			return fallback, err
+		}
+		flight := make(chan struct{})
+		sp.resourceDismissFlight = flight
+		fallback := sp.resourceDismissSet
+		sp.resourceDismissMu.Unlock()
+
+		var (
+			dismissed map[string]bool
+			loadErr   error
+		)
+		go func() {
+			qctx, cancel := context.WithTimeout(context.Background(), sharedSuperBuildTimeout)
+			defer cancel()
+			dismissed, loadErr = sp.queryAllResourceAlertDismissals(qctx)
+			sp.resourceDismissMu.Lock()
+			if loadErr == nil {
+				if sp.resourceDismissSet != nil {
+					for id := range sp.resourceDismissSet {
+						dismissed[id] = true
+					}
+				}
+				sp.resourceDismissSet = dismissed
+				sp.resourceDismissLoaded = true
+			}
+			if sp.resourceDismissFlight == flight {
+				sp.resourceDismissFlight = nil
+			}
+			close(flight)
+			sp.resourceDismissMu.Unlock()
+		}()
+		select {
+		case <-flight:
+			if loadErr != nil {
+				return fallback, loadErr
+			}
+			sp.resourceDismissMu.Lock()
+			set := sp.resourceDismissSet
+			sp.resourceDismissMu.Unlock()
+			return set, nil
+		case <-ctx.Done():
+			return fallback, ctx.Err()
+		}
+	}
+}
+
+func (sp *Super) queryAllResourceAlertDismissals(ctx context.Context) (map[string]bool, error) {
+	rows, err := sp.db.QueryContext(ctx, `SELECT id FROM resource_alert_dismissals`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	dismissed := make(map[string]bool)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return err
+			return nil, err
 		}
 		dismissed[id] = true
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	for i := range alerts {
-		alerts[i].Dismissed = dismissed[alerts[i].DismissID]
+	return dismissed, nil
+}
+
+func (sp *Super) rememberResourceAlertDismissed(id string) {
+	sp.resourceDismissMu.Lock()
+	next := make(map[string]bool, len(sp.resourceDismissSet)+1)
+	for k, v := range sp.resourceDismissSet {
+		next[k] = v
 	}
-	return nil
+	next[id] = true
+	sp.resourceDismissSet = next
+	sp.resourceDismissMu.Unlock()
 }
 
 func (s *Server) superDismissResourceAlert(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +180,7 @@ func (s *Server) superDismissResourceAlert(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not dismiss alert"})
 		return
 	}
+	sp.rememberResourceAlertDismissed(body.ID)
 	sp.resourceAlertChanged()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

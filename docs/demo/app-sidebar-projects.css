@@ -1,9 +1,27 @@
 /* Sidebar project search, pin/archive actions and derived branch fold. Tokens
    only; touch sizes live in real pointer and width media queries at the bottom. */
 
-.side-search-row { display: flex; align-items: center; gap: 6px; padding-inline: var(--row-px); }
-.side-search-row .side-search-field { flex: 1; min-width: 0; }
-.side-batch-read { position: relative; flex: none; }
+.side-search-row {
+  position: relative;
+  display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+  align-items: center; gap: 6px; padding-inline: var(--row-px);
+}
+.side-search-row > :is(.side-search-field, .icon-btn) { grid-row: 1; min-width: 0; }
+.side-batch-read { position: relative; }
+.side-search-row .nav-badge-tip {
+  display: none; top: calc(100% + 6px); right: 0; bottom: auto;
+  max-width: min(260px, 100%);
+  text-align: start; overflow-wrap: anywhere;
+}
+.side-search-row .nav-badge-tip-hover { flex-wrap: wrap; gap: 2px 8px; white-space: normal; }
+.side-search-row > .icon-btn:focus-visible + .nav-badge-tip { display: flex; }
+@media (hover: hover) {
+  .side-search-row:has(> .icon-btn:hover) > .icon-btn:not(:hover) + .nav-badge-tip { display: none; }
+  .side-search-row > .icon-btn:hover + .nav-badge-tip { display: flex; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .side-search-row > .icon-btn { width: 44px; height: 44px; }
+}
 .side-batch-read .unread-dot {
   position: absolute;
   top: 3px;
@@ -198,7 +216,6 @@
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   .side-search-field { border-radius: 999px; }
   .side-search-clear { width: 44px; height: 44px; }
-  .side-batch-read { width: 44px; height: 44px; }
   .derived-group > summary { min-height: 44px; }
 }
 

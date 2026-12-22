@@ -57,7 +57,7 @@ type subUsageHub struct {
 	mu           sync.Mutex
 	acctState    map[string]*acctCacheEntry // account key → cached probe state
 	authBlocked  map[string]string          // key+"@"+machineID → blocked token_expires_at marker
-	inFlight     chan struct{}
+	inFlight     *subUsageCollection
 	lastSnap     *subUsageSnapshot
 	cacheLoaded  bool
 	cacheGen     uint64
@@ -90,51 +90,78 @@ func (u *subUsageHub) resetCache() {
 	u.clearPersistedCache(gen)
 }
 
+// Presentation choices are applied after collection, independently for each caller.
+type subUsageCollectionKey struct {
+	dedupe  bool
+	refresh time.Duration
+	proxy   string
+}
+
+type subUsageCollection struct {
+	key      subUsageCollectionKey
+	done     chan struct{}
+	snapshot subUsageSnapshot // published by closing done
+}
+
 func (u *subUsageHub) collect(ctx context.Context, cfg subUsageConfig, fresh bool) subUsageSnapshot {
 	u.ensureCacheLoaded(u.now())
-	for {
+	key := subUsageCollectionKey{cfg.DedupeAccounts, cfg.RefreshEvery, cfg.ProxyURL}
+	for ctx.Err() == nil {
 		u.mu.Lock()
-		if u.inFlight != nil {
-			wait := u.inFlight
-			u.mu.Unlock()
-			select {
-			case <-wait:
-				fresh = false
-				continue
-			case <-ctx.Done():
-				u.mu.Lock()
-				now := u.now()
-				if u.lastSnap != nil {
-					out := pruneUsageSnapshot(cloneUsageSnapshot(*u.lastSnap), now)
-					if !snapshotHasAccounts(out) {
-						out.TransientEmpty = true
-					}
-					u.mu.Unlock()
-					return out
-				}
-				out := u.fallbackSnapshotLocked(now)
-				u.mu.Unlock()
-				return out
+		flight := u.inFlight
+		if flight == nil {
+			flight = &subUsageCollection{key: key, done: make(chan struct{})}
+			u.inFlight = flight
+			// The collection is shared. Each caller owns only its wait.
+			go u.runCollection(context.WithoutCancel(ctx), cfg, fresh, flight)
+		}
+		u.mu.Unlock()
+
+		select {
+		case <-flight.done:
+			if flight.key == key && ctx.Err() == nil {
+				return cloneUsageSnapshot(flight.snapshot)
 			}
+			// A different configuration needs its own round.
+		case <-ctx.Done():
+			return u.collectionFallback()
 		}
-		done := make(chan struct{})
-		u.inFlight = done
-		u.mu.Unlock()
-
-		snap := u.runTwoPhase(ctx, cfg, fresh)
-
-		u.mu.Lock()
-		u.lastSnap = &snap
-		needPersist := u.cacheGen > u.persistedGen
-		u.inFlight = nil
-		close(done)
-		out := cloneUsageSnapshot(snap)
-		u.mu.Unlock()
-		if needPersist {
-			u.persistCache(snap.CollectedAt)
-		}
-		return out
 	}
+	return u.collectionFallback()
+}
+
+func (u *subUsageHub) runCollection(ctx context.Context, cfg subUsageConfig, fresh bool, flight *subUsageCollection) {
+	ctx, cancel := context.WithTimeout(ctx, extHeaderStatusWait)
+	defer cancel()
+	snap := u.runTwoPhase(ctx, cfg, fresh)
+
+	u.mu.Lock()
+	needPersist := u.cacheGen > u.persistedGen
+	u.mu.Unlock()
+	if needPersist {
+		u.persistCache(snap.CollectedAt)
+	}
+
+	u.mu.Lock()
+	flight.snapshot = snap
+	u.lastSnap = &snap
+	u.inFlight = nil
+	close(flight.done)
+	u.mu.Unlock()
+}
+
+func (u *subUsageHub) collectionFallback() subUsageSnapshot {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	now := u.now()
+	if u.lastSnap == nil {
+		return u.fallbackSnapshotLocked(now)
+	}
+	out := pruneUsageSnapshot(cloneUsageSnapshot(*u.lastSnap), now)
+	if !snapshotHasAccounts(out) {
+		out.TransientEmpty = true
+	}
+	return out
 }
 
 type invTarget struct {

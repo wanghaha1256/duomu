@@ -1,6 +1,25 @@
 // The workbench's built-in pages have a path segment reserved outside module IDs.
 (() => {
   const tx = (k, zh, vars) => globalThis.DuomuI18n?.t(k, vars, zh) ?? (vars ? String(zh).replace(/\{(\w+)\}/g, (_, n) => vars[n] ?? "") : zh);
+  const fmtCache = new Map();
+  let lastTz = "";
+  const readTzKey = () => {
+    let iana = "";
+    try { iana = new Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+    const winter = new Date(Date.UTC(2026, 0, 1, 12)).getTimezoneOffset();
+    const summer = new Date(Date.UTC(2026, 6, 1, 12)).getTimezoneOffset();
+    return `${iana}|${winter}|${summer}|${new Date().getTimezoneOffset()}`;
+  };
+  function getFmt(locale, key, options, tz = readTzKey()) {
+    if (tz !== lastTz) { fmtCache.clear(); lastTz = tz; }
+    const cacheKey = `${locale}|${key}`;
+    let fmt = fmtCache.get(cacheKey);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat(locale, options);
+      fmtCache.set(cacheKey, fmt);
+    }
+    return fmt;
+  }
   const modTitle = (m) => globalThis.DuomuI18n?.localizeWbModuleTitle ? globalThis.DuomuI18n.localizeWbModuleTitle(m) : (m?.title || "");
   const grpTitle = (g) => globalThis.DuomuI18n?.localizeWbGroupTitle ? globalThis.DuomuI18n.localizeWbGroupTitle(g) : (g?.title || "");
   const messagesPage = "_/messages";
@@ -186,10 +205,11 @@
 
     function overviewHTML(groups, title, options) {
       const now = new Date();
+      const tz = readTzKey();
       const isEn = globalThis.DuomuI18n?.isEn?.();
       const date = isEn
-        ? new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", weekday: "short" }).format(now)
-        : `${now.getMonth() + 1} 月 ${now.getDate()} 日 · ${new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(now)}`;
+        ? getFmt("en-US", "mdw", { month: "short", day: "numeric", weekday: "short" }, tz).format(now)
+        : `${now.getMonth() + 1} 月 ${now.getDate()} 日 · ${getFmt("zh-CN", "w", { weekday: "short" }, tz).format(now)}`;
       const sep = isEn ? ", " : "，", end = isEn ? "." : "。";
       return `<header class="wb-page-heading"><p class="wb-date">${date}</p><h1>${title}</h1></header>
         ${groups.map((group) => {

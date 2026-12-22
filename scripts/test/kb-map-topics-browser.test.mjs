@@ -87,3 +87,73 @@ test("topics map keeps nodes, focus and the view across clicks, keys and the vie
     await browser.close();
   }
 });
+
+for (const viewport of [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844, mobile: true },
+]) {
+  test(`topics map retries a partial portrait response at ${viewport.width}px`,
+    { skip: !playwrightPath, timeout: 20000 }, async (t) => {
+      const { chromium } = createRequire(import.meta.url)(playwrightPath);
+      const browser = await chromium.launch({ executablePath: process.env.COLLIE_TEST_CHROMIUM || undefined });
+      try {
+        const { page } = await openDemoPage(browser, viewport);
+        page.setDefaultTimeout(3500);
+        const errors = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
+        const portraitPath = "/icon-512.png?portrait-fixture";
+        await page.evaluate((avatarURL) => {
+          const fetchDemo = window.fetch;
+          let reads = 0;
+          window.fetch = async (input, options) => {
+            const response = await fetchDemo(input, options);
+            if (new URL(input, location.href).pathname !== "/api/kb/map") return response;
+            const data = await response.json();
+            document.body.dataset.mapFixtureReads = String(++reads);
+            const source = data.topics[0].links[0];
+            source.portrait = reads === 1 ? {} : { avatar: avatarURL, chat_kind: "group" };
+            return new Response(JSON.stringify({ ...data, ...(reads === 1 ? { partial: true } : {}) }), {
+              status: 200, headers: { "Content-Type": "application/json" },
+            });
+          };
+          location.hash = "#/auto/kb/map";
+        }, portraitPath);
+
+        const selectPoint = async () => {
+          const group = page.locator('[data-kbm-node][aria-label="判定 · 2"]');
+          await group.press("ArrowRight");
+          const point = page.locator('[data-kbm-node][aria-label$="：置顶档案不淡出"], [data-kbm-node][aria-label$=": 置顶档案不淡出"]');
+          await point.press("Enter");
+          await point.waitFor({ state: "visible" });
+          assert.equal(await point.getAttribute("aria-pressed"), "true");
+          await page.locator(".kbm-point-h").getByText("置顶档案不淡出", { exact: true }).waitFor({ state: "attached" });
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        };
+        const switchMode = (mode) => page.locator(`[data-kb-map-mode="${mode}"]`).click();
+        const avatarSelector = `.kbm-sources .inbox-ava img[src="${portraitPath}"]`;
+        const avatar = page.locator(avatarSelector);
+        await selectPoint();
+        assert.equal(await avatar.count(), 0);
+        await switchMode("tree");
+        await switchMode("topics");
+        await selectPoint();
+        if (viewport.mobile) {
+          await page.locator("#kb-map-inspector").waitFor({ state: "hidden" });
+          await avatar.waitFor({ state: "attached" });
+        } else {
+          await avatar.waitFor({ state: "visible" });
+          await page.waitForFunction((selector) => document.querySelector(selector)?.naturalWidth > 0, avatarSelector);
+        }
+        await switchMode("tree");
+        await switchMode("topics");
+        await selectPoint();
+        assert.equal(await page.locator("body").getAttribute("data-map-fixture-reads"), "2");
+        assert.equal(await avatar.count(), 1);
+        assert.deepEqual(errors, []);
+        t.diagnostic(`visible knowledge point, ${viewport.mobile ? "restored avatar markup in the hidden inspector" : "visible decoded avatar"}, two requests, 0 errors and 0 overflow`);
+      } finally {
+        await browser.close();
+      }
+    });
+}

@@ -150,6 +150,7 @@ func TestRecurringTopicListsPausedTimerAndReadsPastRuns(t *testing.T) {
 		timer.NextRun = time.Now().Add(-time.Minute)
 		sp.mu.Unlock()
 		sp.tick(t.Context())
+		waitRouterLaunch(t, sp)
 		sp.mu.Lock()
 		var trigger string
 		for _, tr := range sp.st.Triggers {

@@ -83,6 +83,7 @@ type Super struct {
 	searchBackfillFirstDone chan struct{}                // first attempt finished; retries may still be running
 	searchBackfillRetryBase time.Duration                // test override; zero uses the production default
 	searchBackfillRetryHook func(attempt int, err error) // test hook for repairing an injected failure
+	searchMemorySyncMu      sync.Mutex                   // isolates memory/dreams disk walk from searchSyncMu
 
 	routerLaunching      bool
 	routerFilesWG        sync.WaitGroup
@@ -154,6 +155,10 @@ type Super struct {
 	// the eventual EndedAt keeps the real disappearance time, not the debounce
 	// tick that confirmed it.
 	workerMissingSince map[string]time.Time
+	// workerMissSample records the latest machine snapshot version/timestamp
+	// counted for workerMissed so a single reused watch snapshot cannot advance
+	// absence debounce multiple times.
+	workerMissSample map[string]tickAgentSample
 	// workerSeenLive marks workers observed alive at least once, so a startup
 	// grace can protect never-seen launches from a stale live snapshot.
 	workerSeenLive map[string]bool
@@ -210,6 +215,12 @@ type Super struct {
 	semanticHook            IngressSemanticHook // optional Layer-1 small-model classifier hook
 	superGuard
 
+	snapshotSeq           atomic.Uint64
+	resourceDismissMu     sync.Mutex
+	resourceDismissLoaded bool
+	resourceDismissFlight chan struct{}
+	resourceDismissSet    map[string]bool
+
 	worktreeCooldown        time.Duration
 	worktreeCooldownSet     bool
 	worktreeSweepAt         time.Time
@@ -252,6 +263,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 
 		workerMissed:              map[string]int{},
 		workerMissingSince:        map[string]time.Time{},
+		workerMissSample:          map[string]tickAgentSample{},
 		workerSeenLive:            map[string]bool{},
 		bypassVerified:            map[string]bypassVerifyStamp{},
 		workerNeedsBypassRelaunch: map[string]bool{},
@@ -327,6 +339,11 @@ func (sp *Super) changed() {
 }
 
 func (sp *Super) notifySubscribersLocked() {
+	sp.snapshotSeq.Add(1)
+	sp.notifyVersionSubscribersLocked()
+}
+
+func (sp *Super) notifyVersionSubscribersLocked() {
 	for ch := range sp.subs {
 		select {
 		case ch <- struct{}{}:

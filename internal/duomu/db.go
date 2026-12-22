@@ -78,7 +78,7 @@ CREATE INDEX IF NOT EXISTS ext_outbox_conv ON ext_outbox(conv, at);
 CREATE INDEX IF NOT EXISTS ext_outbox_state ON ext_outbox(state, at);
 CREATE INDEX IF NOT EXISTS ext_outbox_watch_rule ON ext_outbox(json_extract(data, '$.watch_rule_id'), at) WHERE json_extract(data, '$.watch_rule_id') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ext_msgs_at ON ext_msgs(conv, at);
-` + inboxSearchChangeSchema + `
+` + inboxSearchChangeSchema + inboxListChangeSchema + `
 CREATE TABLE IF NOT EXISTS inbox_drafts (
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL,
   receipt TEXT NOT NULL, data TEXT NOT NULL
@@ -169,7 +169,8 @@ CREATE TABLE IF NOT EXISTS search_session_state (
     doc_count      INTEGER NOT NULL DEFAULT 0,
     last_msg_at    INTEGER NOT NULL DEFAULT 0,
     updated_at     INTEGER NOT NULL DEFAULT 0,
-    pending_tools  TEXT NOT NULL DEFAULT ''
+    pending_tools  TEXT NOT NULL DEFAULT '',
+    indexed_eof    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS search_session_state_updated ON search_session_state(updated_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
@@ -256,6 +257,14 @@ func migrateSearchSessionState(db *sql.DB) error {
 	}
 	if has == 0 {
 		if _, err := db.Exec(`ALTER TABLE search_session_state ADD COLUMN pending_tools TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('search_session_state') WHERE name='indexed_eof'`).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		if _, err := db.Exec(`ALTER TABLE search_session_state ADD COLUMN indexed_eof INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -1087,17 +1096,67 @@ func threadEntries(db *sql.DB, thread string) []*Entry {
 	return out
 }
 
-// loadAgentRuns restores the models agents were started with (Herdr.runs).
+// loadAgentRuns restores the models agents were started with (Herdr.runs) and
+// explicit in-session switch timestamps, persisting both atomically inside a
+// single SQLite transaction so a write failure or crash cannot leave torn state.
 func loadAgentRuns(db *sql.DB, h *Herdr) {
 	m := map[string][2]string{}
 	var raw string
 	if db.QueryRow(`SELECT v FROM kv WHERE k='agent_runs'`).Scan(&raw) == nil {
 		json.Unmarshal([]byte(raw), &m)
 	}
-	h.LoadRuns(m, func(m map[string][2]string) {
-		b, _ := json.Marshal(m)
-		if _, err := db.Exec(`INSERT INTO kv(k,v) VALUES('agent_runs',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
+	sw := map[string][2]time.Time{}
+	var rawSw string
+	if db.QueryRow(`SELECT v FROM kv WHERE k='agent_run_switches'`).Scan(&rawSw) == nil {
+		rawNanos := map[string][2]int64{}
+		if json.Unmarshal([]byte(rawSw), &rawNanos) == nil {
+			for k, ns := range rawNanos {
+				var ts [2]time.Time
+				if ns[0] > 0 {
+					ts[0] = time.Unix(0, ns[0])
+				}
+				if ns[1] > 0 {
+					ts[1] = time.Unix(0, ns[1])
+				}
+				if !ts[0].IsZero() || !ts[1].IsZero() {
+					sw[k] = ts
+				}
+			}
+		}
+	}
+	h.LoadRunsWithSwitches(m, sw, func(runs map[string][2]string, switches map[string][2]time.Time) {
+		runsJSON, _ := json.Marshal(runs)
+		out := make(map[string][2]int64, len(switches))
+		for k, ts := range switches {
+			var ns [2]int64
+			if !ts[0].IsZero() {
+				ns[0] = ts[0].UnixNano()
+			}
+			if !ts[1].IsZero() {
+				ns[1] = ts[1].UnixNano()
+			}
+			if ns[0] > 0 || ns[1] > 0 {
+				out[k] = ns
+			}
+		}
+		swJSON, _ := json.Marshal(out)
+		tx, err := db.Begin()
+		if err != nil {
+			log.Printf("save agent runs begin: %v", err)
+			return
+		}
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('agent_runs',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(runsJSON)); err != nil {
+			_ = tx.Rollback()
 			log.Printf("save agent runs: %v", err)
+			return
+		}
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('agent_run_switches',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(swJSON)); err != nil {
+			_ = tx.Rollback()
+			log.Printf("save agent run switches: %v", err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			log.Printf("save agent runs commit: %v", err)
 		}
 	})
 }

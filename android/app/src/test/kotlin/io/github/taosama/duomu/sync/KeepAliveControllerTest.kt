@@ -78,4 +78,44 @@ class KeepAliveControllerTest {
         assertFalse(controller.running.value)
         assertEquals(2, stops)
     }
+
+    @Test
+    fun backgroundStartRejectionSchedulesSelfHealUnlessSuppressedForRetryWorker() {
+        var rejectedCallbacks = 0
+        val controller = KeepAliveController(
+            context = context,
+            starter = { _, _ -> throw IllegalStateException("ForegroundServiceStartNotAllowed") },
+            stopper = { _, _ -> },
+            onStartRejected = { rejectedCallbacks++ },
+        )
+
+        assertFalse(controller.sync(keepAliveEnabled = true, paired = true, scheduleOnFailure = true))
+        assertEquals(1, rejectedCallbacks)
+
+        // Retry worker suppresses re-scheduling because WorkManager owns its own retry backoff.
+        assertFalse(controller.sync(keepAliveEnabled = true, paired = true, scheduleOnFailure = false))
+        assertEquals(1, rejectedCallbacks)
+    }
+
+    @Test
+    fun concurrentStartRequestsAreSingleFlightedUntilPromotionOrStop() {
+        var startAttempts = 0
+        val controller = KeepAliveController(
+            context = context,
+            starter = { _, _ -> startAttempts++ },
+            stopper = { _, _ -> },
+        )
+
+        // First call requests service start; second concurrent call before onForegroundEntered
+        // must join the in-flight start instead of firing a duplicate startForegroundService.
+        assertTrue(controller.sync(keepAliveEnabled = true, paired = true))
+        assertTrue(controller.sync(keepAliveEnabled = true, paired = true))
+        assertEquals(1, startAttempts)
+
+        // Once foreground promotion is reported, state becomes running.
+        controller.onForegroundEntered()
+        assertTrue(controller.running.value)
+        assertTrue(controller.sync(keepAliveEnabled = true, paired = true))
+        assertEquals(1, startAttempts)
+    }
 }

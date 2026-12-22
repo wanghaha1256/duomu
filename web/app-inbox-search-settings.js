@@ -10,13 +10,16 @@ duomuApp.register(function* (shared) {
     const ul = (0, shared.$)("#inbox-rows");
     if (!ul || !r) return;
     const channel = (0, shared.selectedInboxChannel)(), sub = (0, shared.selectedInboxFilter)(channel);
-    ul.innerHTML = duomuExt.inboxListRowsHTML(r, shared.inboxCur, channel, sub, shared.inboxQuery, shared.inboxSearchMatches, (0, shared.workbenchInbox)());
+    const workbench = (0, shared.workbenchInbox)();
+    const html = duomuExt.inboxListRowsHTML(r, shared.inboxCur, channel, sub, shared.inboxQuery, shared.inboxSearchMatches, workbench);
+    if (syncFilters && !workbench) duomuInboxHistory.patchConversationSearchRows(ul, html);
+    else ul.innerHTML = html;
     const shown = (0, shared.shownInboxConvs)(r);
     const root = (0, shared.inboxControls)();
     root.querySelector(".inbox-search-cnt").textContent = String(shown.length);
     root.querySelector(".inbox-search-meta").hidden = !shared.inboxQuery.trim();
     root.querySelector("[data-inbox-read-all]").disabled = !shown.some((c) => c.unread > 0);
-    if ((0, shared.workbenchInbox)()) return;
+    if (workbench) return;
     const filtersHTML = syncFilters && duomuExt.inboxFiltersHTML(duomuExt.inboxPlace(r, channel, sub));
     const filters = filtersHTML && (0, shared.$)("#auto-body .inbox-chips");
     if (filters) {
@@ -188,16 +191,6 @@ duomuApp.register(function* (shared) {
         (0, shared.toast)(globalThis.DuomuI18n?.t("mem.deleted") ?? "已删除");
         (0, shared.loadAuto)();
       } catch (err) { (0, shared.toast)(err.message, "attn"); }
-      return;
-    }
-    if (t.dataset.act === "alias-refresh") {
-      t.disabled = true; t.textContent = globalThis.DuomuI18n?.t("set.aliasRefreshing") ?? "读取中…";
-      await (0, shared.renderAliasList)(true);
-      const f = (0, shared.$)("#settings-form");
-      if (f) for (const who of ["router", "worker"]) {
-        if (await (0, shared.fillAliases)(f, who)) await (0, shared.fillModels)(f, who);
-      }
-      t.disabled = false; t.textContent = globalThis.DuomuI18n?.t("set.aliasRefresh") ?? "重新读取";
       return;
     }
     if (t.dataset.act === "dream-now") {

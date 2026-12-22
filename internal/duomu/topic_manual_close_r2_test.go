@@ -147,6 +147,7 @@ func TestR2_RealTimerFireReopensAndResolvesTopic(t *testing.T) {
 	sp.mu.Unlock()
 
 	sp.tick(t.Context())
+	waitRouterLaunch(t, sp)
 
 	sp.mu.Lock()
 	var fired *Trigger
