@@ -1,3 +1,4 @@
+import { modelEffortHelpers } from "./app-source.cjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -128,6 +129,8 @@ function bootPaneChips(livePane) {
     document: { addEventListener() {}, hidden: false },
     duomuApp: { register(gen) { mods.push(gen(shared)); } },
   });
+  const helpers = modelEffortHelpers(readWeb("app-model-pickers.js"));
+  vm.runInContext(helpers + "\nObject.assign(shared, { modelOption, defaultEffortOf });", ctx);
   const src = readWeb("app-pane-header-stream.js");
   // Extract only the session chip + lock + switch section so stream plumbing isn't needed.
   const start = src.indexOf("  const CODEX_INLINE_MODEL =");
@@ -286,4 +289,43 @@ test("codex queued switch keeps new model chip stable, shows success toast, and 
   assert.equal(mSel.value, "gpt-5.3");
   assert.equal(eSel.value, "low");
   assert.equal(toasts.length, toastCountBeforeFallback);
+});
+
+test("a rejected Claude effort switch shows its reason once and clears the queue", async () => {
+  const pane = {
+    pane_id: "w1:p2", name: "claude-1", kind: "claude", status: "working", is_agent: true,
+    machine: "", run: ["claude-sonnet-4-6", "medium"],
+  };
+  const { shared, els, toasts } = bootPaneChips(pane);
+  await shared.renderSessionChips(pane);
+  await shared.switchSession({ effort: "xhigh" });
+  const bar = els.get("#pane-model-queue-bar");
+  assert.equal(bar.hidden, false);
+
+  pane.status = "idle";
+  delete pane.pending_switch;
+  pane.switch_failure = { generation: 1, reason: "当前模型不提供这个思考强度" };
+  await shared.renderSessionChips(pane);
+  await shared.renderSessionChips(pane);
+
+  assert.equal(bar.hidden, true);
+  assert.deepEqual(toasts.filter((toast) => toast.tone === "attn"), [
+    { msg: "未能切换思考强度：当前模型不提供这个思考强度", tone: "attn" },
+  ]);
+});
+
+test("a model switch adapts to the selected model's declared default effort", async () => {
+  const pane = { pane_id: "w1:p1", name: "codex-1", kind: "codex", status: "working", is_agent: true, machine: "", run: ["gpt-6.3-astra", "persistent"] };
+  const { shared, els, calls } = bootPaneChips(pane);
+  shared.modelsFor = async () => ({
+    default: "gpt-6.3-astra", default_effort: "persistent", efforts: ["persistent"],
+    models: [{ id: "gpt-6.2-sol", efforts: ["low", "medium", "high"], default_effort: "medium" }],
+  });
+  await shared.renderSessionChips(pane);
+  await shared.switchSession({ model: "gpt-6.2-sol" });
+  assert.equal(calls[0].body.effort, "medium");
+  await shared.renderSessionChips(pane);
+  const options = els.get("#p-effort").innerHTML;
+  assert.doesNotMatch(options, /value="persistent"/);
+  assert.match(options, /value="medium"/);
 });

@@ -141,7 +141,7 @@ duomuApp.register(function* (shared) {
     if (!entryId) return "";
     const saved = bookmarksForEntry(entryId).length > 0;
     const label = saved ? L("saved", null, "已存书签") : L("save", null, "存为书签");
-    return `<button type="button" class="bm-btn${saved ? " on" : ""}" data-bm-entry="${esc(entryId)}" data-bm-saved="${saved}" aria-pressed="${saved}" title="${esc(label)}" aria-label="${esc(label)}">${ico(saved ? "bookmark-check" : "bookmark")}</button>`;
+    return `<button type="button" class="bm-btn${saved ? " on" : ""}" data-bm-entry="${esc(entryId)}" data-bm-saved="${saved}" aria-pressed="${saved}" data-tip="${esc(label)}" aria-label="${esc(label)}">${ico(saved ? "bookmark-check" : "bookmark")}</button>`;
   }
 
   function syncMsgBookmarkButtons() {
@@ -151,12 +151,13 @@ duomuApp.register(function* (shared) {
       const saved = bookmarksForEntry(entryId).length > 0;
       const savedStr = String(saved);
       const label = saved ? L("saved", null, "已存书签") : L("save", null, "存为书签");
-      if (btn.dataset.bmSaved !== savedStr || btn.title !== label) {
+      if (btn.dataset.bmSaved !== savedStr || btn.dataset.tip !== label || btn.getAttribute?.("aria-label") !== label) {
         btn.dataset.bmSaved = savedStr;
         btn.classList.toggle("on", saved);
         btn.setAttribute("aria-pressed", savedStr);
-        btn.title = label;
+        btn.dataset.tip = label;
         btn.setAttribute("aria-label", label);
+        btn.removeAttribute?.("title");
         btn.innerHTML = ico(saved ? "bookmark-check" : "bookmark");
       }
     }
@@ -450,9 +451,11 @@ duomuApp.register(function* (shared) {
       }),
     ].join("");
 
-    const filterRailInnerHTML = `<button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="-1" aria-label="${esc(L("filterBack", null, "向左滚动筛选"))}" aria-disabled="true">${ico("chevron-left")}</button>
+    const backTip = esc(L("filterBack", null, "向左滚动筛选"));
+    const fwdTip = esc(L("filterForward", null, "向右滚动筛选"));
+    const filterRailInnerHTML = `<button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="-1" aria-label="${backTip}" data-tip="${backTip}" aria-disabled="true">${ico("chevron-left")}</button>
       <div class="inbox-chips" role="toolbar" aria-label="${esc(L("filterBarAria", null, "书签筛选"))}">${chips}</div>
-      <button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="1" aria-label="${esc(L("filterForward", null, "向右滚动筛选"))}" aria-disabled="true">${ico("chevron-right")}</button>`;
+      <button type="button" class="inbox-filter-arrow" data-inbox-filter-arrow="1" aria-label="${fwdTip}" data-tip="${fwdTip}" aria-disabled="true">${ico("chevron-right")}</button>`;
     const filterRail = `<div class="inbox-filter-rail" data-inbox-filters="bookmarks">
       ${filterRailInnerHTML}
     </div>`;

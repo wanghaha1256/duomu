@@ -224,7 +224,8 @@ duomuApp.register(function* (shared) {
           const opts = (m.options || []).map((o) => box && open
             ? `<button type="button" class="btn small" data-act="ask-reply" data-text="${(0, shared.esc)(o)}">${(0, shared.esc)(o)}</button>`
             : `<span class="opt">${(0, shared.esc)(o)}</span>`).join("");
-          html += `<div class="ask-card ${open ? "open" : ""}">`
+          const loc = m.loc ? ` data-loc-at="${m.loc.at}" data-loc-part="${m.loc.part || 0}"` : "";
+          html += `<div class="ask-card ${open ? "open" : ""}"${loc}>`
             + (m.input ? `<div class="recap">${(0, shared.esc)(m.input)}</div>` : "")
             + `<div class="q"><span class="dot ${open ? "blocked" : "unknown"}"></span>${(0, shared.esc)(m.text)}</div>`
             + (opts ? `<div class="opts">${opts}</div>` : "")
@@ -274,7 +275,7 @@ duomuApp.register(function* (shared) {
           const dataId = virtualId ? ` data-id="${(0, shared.esc)(virtualId)}"` : "";
           const locAttr = m.loc ? ` data-loc-at="${m.loc.at}" data-loc-part="${m.loc.part || 0}"` : "";
           const shareAction = virtualId && m.kind === "assistant" ? (0, shared.nonMainShare.shareActHTML)(m) : "";
-          html += `<div class="${className}"${dataId}${locAttr}>${body}${shareAction ? `<div class="msg-acts">${shareAction}</div>` : ""}</div>`;
+          html += `<div class="${className}"${dataId}${locAttr}>${body}${shareAction ? `<div class="msg-acts" title="">${shareAction}</div>` : ""}</div>`;
         }
         cut();
         appendReceipt(i);

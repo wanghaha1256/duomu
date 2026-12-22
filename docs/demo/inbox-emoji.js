@@ -43,7 +43,7 @@
 
   const button = (lark, disabled = false) => {
     const label = esc(tx("lark.insertEmoji", "插入表情"));
-    return `<button type="button" class="icon-btn" data-inline-emoji aria-label="${label}" title="${label}" aria-haspopup="dialog" aria-expanded="false"${disabled || !lark?.emoji?.length ? " disabled" : ""}>${window.duomuIcons.svg("smile")}</button>`;
+    return `<button type="button" class="icon-btn" data-inline-emoji aria-label="${label}" data-tip="${label}" aria-haspopup="dialog" aria-expanded="false"${disabled || !lark?.emoji?.length ? " disabled" : ""}>${window.duomuIcons.svg("smile")}</button>`;
   };
 
   function panel(lark) {
@@ -51,7 +51,7 @@
     const recent = [...new Set([...(lark.recent_emoji || []), ...keys.keys()])]
       .filter((key) => keys.has(key)).slice(0, 6).map((key) => keys.get(key));
     const group = (title, values) => `<h3>${title}</h3><div class="inline-emoji-grid">${[...values].map(({ label, url }) =>
-      `<button type="button" data-emoji-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}">${icon(label, url)}</button>`).join("")}</div>`;
+      `<button type="button" data-emoji-label="${esc(label)}" aria-label="${esc(label)}" data-tip="${esc(label)}">${icon(label, url)}</button>`).join("")}</div>`;
     return group(tx("lark.recentEmoji", "常用表情"), recent) + group(tx("lark.allEmoji", "全部表情"), items.values());
   }
 
