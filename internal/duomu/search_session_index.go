@@ -2385,15 +2385,29 @@ func (s *Server) collectLocalSessionCandidates(ctx context.Context) ([]sessionIn
 		rows, err := s.sup.db.QueryContext(ctx, `SELECT id, kind, session, name, title, cwd, stopped, archived, native
 			FROM session_lifecycle WHERE machine = '' ORDER BY max(stopped, archived, native) DESC`)
 		if err == nil {
+			type lifecycleRow struct {
+				id, kind, session, name, title, cwd string
+				stopped, archived, native           int64
+			}
+			var lifecycle []lifecycleRow
 			for rows.Next() {
 				if ctx.Err() != nil {
 					break
 				}
-				var id, kind, sess, name, title, cwd string
-				var stopped, archived, native int64
-				if rows.Scan(&id, &kind, &sess, &name, &title, &cwd, &stopped, &archived, &native) != nil {
+				var record lifecycleRow
+				if rows.Scan(&record.id, &record.kind, &record.session, &record.name, &record.title,
+					&record.cwd, &record.stopped, &record.archived, &record.native) != nil {
 					continue
 				}
+				lifecycle = append(lifecycle, record)
+			}
+			rows.Close()
+			for _, record := range lifecycle {
+				if ctx.Err() != nil {
+					break
+				}
+				id, kind, sess, name, title, cwd := record.id, record.kind, record.session, record.name, record.title, record.cwd
+				stopped, archived, native := record.stopped, record.archived, record.native
 				if sess == "" || name == routerName {
 					continue
 				}
@@ -2426,7 +2440,6 @@ func (s *Server) collectLocalSessionCandidates(ctx context.Context) ([]sessionIn
 					LastAt:     max(stopped, archived, native),
 				}, 2)
 			}
-			rows.Close()
 		}
 	}
 
