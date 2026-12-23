@@ -96,6 +96,10 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/prompt-history", s.superPromptHistorySave)
 	api("GET /api/super/saved-prompts", s.superSavedPromptsGet)
 	api("POST /api/super/saved-prompts", s.superSavedPrompts)
+	api("GET /api/prompt-buttons", s.superPromptButtonsGet)
+	api("POST /api/prompt-buttons", s.superPromptButtonsPost)
+	api("POST /api/prompt-buttons/gif", s.superPromptButtonsGIF)
+	api("POST /api/prompt-preview", s.superPromptPreview)
 	api("GET /api/super/aliases", s.superAliases)
 	api("POST /api/super/seen", s.superSeen)
 	api("GET /api/super/lark", s.superLark)
@@ -274,7 +278,7 @@ func (s *Server) superSearchAuth(w http.ResponseWriter, r *http.Request) {
 
 // superSearch searches the unified FTS5 index and preserves legacy workers=1
 // task matching for main-chat search. task_q separates task terms from a status
-// prefix in q; an empty q without task_q lists recent openable ended tasks.
+// prefix in q; browse=1 lists recent main-chat messages and tasks when q is empty.
 func (s *Server) superSearch(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeSuperSearch(w, r) {
 		return
@@ -284,26 +288,52 @@ func (s *Server) superSearch(w http.ResponseWriter, r *http.Request) {
 	thread := query.Get("thread")
 	scope := query.Get("scope")
 	cursor := query.Get("cursor")
+	browse := query.Get("browse") == "1"
 	limit := defaultSearchLimit
 	if raw := strings.TrimSpace(query.Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
 		}
 	}
-	result, err := s.sup.SearchScoped(thread, q, limit, scope, cursor)
+	if normalizeSearchScope(scope) == searchScopeSession {
+		sessionRes, err := s.SearchSessions(r.Context(), sessionSearchRequest{
+			Query:  q,
+			Limit:  limit,
+			Cursor: cursor,
+		})
+		if err != nil {
+			log.Printf("search sessions: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "搜索失败，请稍后重试"})
+			return
+		}
+		writeJSON(w, 200, sessionSearchToSuperResult(sessionRes))
+		return
+	}
+	var (
+		result SearchResult
+		err    error
+	)
+	if strings.TrimSpace(q) == "" && browse && normalizeSearchScope(scope) == searchScopeChat {
+		result, err = s.sup.BrowseChat(thread, limit, cursor)
+	} else {
+		result, err = s.sup.SearchScoped(thread, q, limit, scope, cursor)
+	}
 	if err != nil {
 		log.Printf("search: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "搜索失败，请稍后重试"})
 		return
 	}
 	if query.Get("workers") == "1" && normalizeSearchScope(scope) == searchScopeChat && (thread == "" || thread == mainThread) {
-		taskQuery, recentOnly := result.Query, false
-		if query.Has("task_q") {
-			taskQuery = query.Get("task_q")
-		} else {
-			recentOnly = result.Query == ""
+		switch {
+		case query.Has("task_q"):
+			result.Workers = s.searchWorkerTasks(query.Get("task_q"), workerSearchQuery)
+		case result.Query != "":
+			result.Workers = s.searchWorkerTasks(result.Query, workerSearchQuery)
+		case browse:
+			result.Workers = s.searchWorkerTasks("", workerSearchBrowse)
+		default:
+			result.Workers = s.searchWorkerTasks("", workerSearchLegacyOnly)
 		}
-		result.Workers = s.searchWorkerTasks(taskQuery, recentOnly)
 	}
 	writeJSON(w, 200, result)
 }

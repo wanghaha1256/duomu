@@ -3,12 +3,13 @@ package duomu
 import (
 	"context"
 	"encoding/base64"
-	"github.com/TaoSama/duomu/internal/extproto"
 	"log"
 	"os"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/TaoSama/duomu/internal/extproto"
 )
 
 // The adapter's file upload batch budgets ten minutes (chunked uploads plus
@@ -35,6 +36,7 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 		return true
 	}
 	defer h.sending.Delete(o.Ref)
+	defer h.sendAttempts.Delete(o.Ref)
 	persistedSent := false
 	defer func() {
 		if o.Trigger != "" || !o.isWatchAutoReply() || o.WatchMsgKey == "" || h.sp == nil || persistedSent {
@@ -107,7 +109,11 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 			return h.store.putOutIf(o, outPending) == nil
 		}
 	}
-	o.Tries++
+	start := func() {
+		o.Tries++
+		o.AttemptAt = time.Now()
+		h.sendAttempts.Store(o.Ref, o.AttemptAt)
+	}
 	if o.ReplyMode != "" && !r.man.has(capLarkInbox) {
 		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, "飞书扩展版本不支持这个回复方式", time.Now()
 		return h.store.putOutIf(o, outPending) == nil
@@ -185,7 +191,7 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 			send.Text = withBigFileLinks(send.Text, o.Footer, inlineLinks)
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, extSendWait(r.man.ID, send))
-		err = r.call(sendCtx, extproto.MChannelSend, send, &res)
+		err = r.callWithStart(sendCtx, extproto.MChannelSend, send, &res, start)
 		cancel()
 	} else {
 		var out extproto.ActionResult
@@ -193,8 +199,8 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 		if o.ReplyTo != "" {
 			args["reply_to"] = o.ReplyTo
 		}
-		err = r.call(ctx, extproto.MActionsDo, extproto.ActionsDo{Contribution: r.man.Contributes.Connector.ID,
-			Name: r.man.Contributes.Connector.SendAction, Args: args, RequestID: o.Ref}, &out)
+		err = r.callWithStart(ctx, extproto.MActionsDo, extproto.ActionsDo{Contribution: r.man.Contributes.Connector.ID,
+			Name: r.man.Contributes.Connector.SendAction, Args: args, RequestID: o.Ref}, &out, start)
 		if err == nil {
 			res.MessageID = sentIDOf(out.Text)
 		}
@@ -216,15 +222,68 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 		log.Printf("ext %s: send %s failed: %v", r.man.ID, o.Ref, err)
 		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, err.Error(), time.Now()
 	}
-	changed, saveErr := h.store.putOutIfChanged(o, outPending)
-	if saveErr == nil && changed && o.State == extproto.DeliverySent {
+	changed, saveErr := h.settleOutboxIfChanged(o, outPending)
+	if saveErr != nil {
+		log.Printf("ext %s: settle send %s: %v", r.man.ID, o.Ref, saveErr)
+		return false
+	}
+	if changed && o.State == extproto.DeliverySent {
 		persistedSent = true
-		// The reply passed the current authorization check and reached the
-		// chat; only now may its feedback side effect enter chat:main.
-		h.deliverOutboxFeedback(o)
-		h.recordWatchReplySentIfNeeded(o)
+		h.onOutboxSent(o)
 	}
 	return true
+}
+
+// settleOutboxIfChanged persists an outbox state transition. When a manual
+// human inbox reply transitions to DeliverySent, the outbox CAS update,
+// ext_self_replies watermark, ext_convs timestamp, and stale-watch pruning
+// commit in a single SQLite transaction so a write error or crash cannot mark
+// the send as sent without persisting the watermark.
+func (h *extHost) settleOutboxIfChanged(o *OutboxItem, from ...string) (bool, error) {
+	if o != nil && o.AttemptAt.IsZero() {
+		if started, ok := h.sendAttempts.Load(o.Ref); ok {
+			o.AttemptAt = started.(time.Time)
+		}
+	}
+	if o == nil || o.State != extproto.DeliverySent || !o.ManualHuman || o.WatchRuleID != "" || h.sp == nil || h.sp.db == nil {
+		return h.store.putOutIfChanged(o, from...)
+	}
+	c, ok := h.store.conv(o.Conv)
+	if !ok || c.ID == "" || c.Kind == chatSelf {
+		return h.store.putOutIfChanged(o, from...)
+	}
+	boundaryAt := o.At
+	if boundaryAt.IsZero() {
+		boundaryAt = o.DoneAt
+	}
+	if boundaryAt.IsZero() {
+		return h.store.putOutIfChanged(o, from...)
+	}
+	if h.store.db == h.sp.db {
+		persistedConv, changed, err := h.sp.settleManualInboxOutboxSentLockedTx(o, c, boundaryAt, from...)
+		if err != nil || !changed {
+			return false, err
+		}
+		if persistedConv != nil {
+			h.store.syncConvSelfReplyInMemory(persistedConv)
+		}
+		return true, nil
+	}
+	if err := h.sp.cancelStaleWatchesForInboxSendErr(c, o.ReplyTo, o.ReplyMode, boundaryAt); err != nil {
+		return false, err
+	}
+	return h.store.putOutIfChanged(o, from...)
+}
+
+// onOutboxSent runs post-settlement side effects once an outbox item actually
+// transitions into DeliverySent (covering immediate send, retry, and async
+// delivery receipts). Manual human self-reply persistence is already committed
+// atomically inside settleOutboxIfChanged.
+func (h *extHost) onOutboxSent(o *OutboxItem) {
+	// The reply passed the current authorization check and reached the
+	// chat; only now may its feedback side effect enter chat:main.
+	h.deliverOutboxFeedback(o)
+	h.recordWatchReplySentIfNeeded(o)
 }
 
 func (h *extHost) recordWatchReplyFailedIfNeeded(o *OutboxItem) {

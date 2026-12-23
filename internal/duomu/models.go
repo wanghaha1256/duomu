@@ -1,6 +1,7 @@
 package duomu
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -26,16 +27,20 @@ type ModelOpt struct {
 	Note          string   `json:"note,omitempty"`
 	DefaultEffort string   `json:"default_effort,omitempty"`
 	Efforts       []string `json:"efforts"` // nil: the kind's efforts; empty: none
+	Unconfirmed   bool     `json:"unconfirmed,omitempty"`
+	Probed        bool     `json:"probed,omitempty"` // Codex app-server confirmed the model
+	synthetic     bool
 }
 
 type ModelInfo struct {
-	Kind          string     `json:"kind"`
-	Models        []ModelOpt `json:"models"`
-	Efforts       []string   `json:"efforts"`
-	Default       string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
-	DefaultEffort string     `json:"default_effort,omitempty"`
-	Stale         bool       `json:"stale,omitempty"`
-	Cached        bool       `json:"cached,omitempty"` // serving a prior successful catalog after a failed probe
+	Kind           string     `json:"kind"`
+	Models         []ModelOpt `json:"models"`
+	Efforts        []string   `json:"efforts"`
+	Default        string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
+	DefaultEffort  string     `json:"default_effort,omitempty"`
+	Stale          bool       `json:"stale,omitempty"`
+	Cached         bool       `json:"cached,omitempty"` // serving a prior successful catalog after a failed probe
+	catalogDefault string
 }
 
 var allEfforts = []string{"low", "medium", "high", "xhigh", "max"}
@@ -155,7 +160,7 @@ func (c *modelCache) getWithBackoff(ctx context.Context, key string, refresh boo
 	if p == nil {
 		p = &modelProbe{done: make(chan struct{})}
 		mk.pending = p
-		go c.fetch(ctx, mk, p, probe)
+		go c.fetch(ctx, key, mk, p, probe)
 	}
 	c.Unlock()
 	select {
@@ -181,7 +186,7 @@ func (c *modelCache) last(key string) *ModelInfo {
 	return nil
 }
 
-func (c *modelCache) fetch(ctx context.Context, mk *modelMark, p *modelProbe, probe func(context.Context) (*ModelInfo, bool)) {
+func (c *modelCache) fetch(ctx context.Context, key string, mk *modelMark, p *modelProbe, probe func(context.Context) (*ModelInfo, bool)) {
 	// A browser changing its selection can cancel its own wait. The probe is
 	// shared with other requests and has its own deadline.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
@@ -192,10 +197,16 @@ func (c *modelCache) fetch(ctx context.Context, mk *modelMark, p *modelProbe, pr
 	if info.Models == nil {
 		info.Models = []ModelOpt{}
 	}
-	if ok && len(info.Models) > 0 {
+	// A successful degraded reply carries the node's current per-model
+	// trust decisions. Keep it with the short retry backoff.
+	if ok && info.Stale {
+		mk.at = time.Time{}
+	} else if ok && len(info.Models) > 0 {
 		mk.at = time.Now()
 	} else {
-		if mk.info != nil && (!mk.info.Stale || mk.info.Cached) {
+		if mk.info != nil && strings.HasSuffix(key, "\x00codex") {
+			info = staleCodexLaunchCatalog(mk.info)
+		} else if mk.info != nil && (!mk.info.Stale || mk.info.Cached) {
 			last := *mk.info
 			info = &last
 			info.Cached = true
@@ -267,7 +278,10 @@ func (c claudeSettings) env(k string) string {
 }
 
 func (s *Server) claudeModels(info *ModelInfo) {
-	cfg := s.readClaudeSettings()
+	claudeModelsFrom(s.readClaudeSettings(), info)
+}
+
+func claudeModelsFrom(cfg claudeSettings, info *ModelInfo) {
 	info.Default, info.DefaultEffort = cfg.Model, cfg.Effort
 	seen := map[string]bool{}
 	add := func(o ModelOpt) {
@@ -298,7 +312,8 @@ func (s *Server) claudeModels(info *ModelInfo) {
 		gw = append(gw, o)
 	}
 	// Keep aliases first, with the capabilities of their gateway model.
-	for _, a := range []struct{ id, env string }{{"opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"}, {"sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"}, {"haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"}} {
+	families := []struct{ id, env string }{{"opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"}, {"sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"}, {"haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"}}
+	for _, a := range families {
 		mapped := cfg.env(a.env)
 		o := ModelOpt{ID: a.id, Label: aliasLabel(a.id), Note: mapped, DefaultEffort: cfg.ModelSettings[a.id].Effort}
 		for _, m := range gw {
@@ -316,7 +331,25 @@ func (s *Server) claudeModels(info *ModelInfo) {
 	for _, o := range gw {
 		add(o)
 	}
-	add(ModelOpt{ID: cfg.Model, Label: aliasLabel(cfg.Model), DefaultEffort: cfg.ModelSettings[cfg.Model].Effort})
+	for _, a := range families {
+		id := a.id + "[1m]"
+		if !seen[id] && cfg.Model != id && claudeLongGatewayModel(info, a.id).ID == "" {
+			continue
+		}
+		m := findModelForEffort(info, id)
+		if seen[id] {
+			i := slices.IndexFunc(info.Models, func(o ModelOpt) bool { return o.ID == id })
+			info.Models[i].Efforts = m.Efforts
+			continue
+		}
+		add(ModelOpt{ID: id, Efforts: m.Efforts, DefaultEffort: cmp.Or(cfg.ModelSettings[id].Effort, m.DefaultEffort)})
+	}
+	if cfg.Model != "" && !seen[cfg.Model] {
+		o := ModelOpt{ID: cfg.Model, Label: aliasLabel(cfg.Model), DefaultEffort: cfg.ModelSettings[cfg.Model].Effort}
+		m := findModelForEffort(info, cfg.Model)
+		o.Efforts, o.DefaultEffort = m.Efforts, cmp.Or(o.DefaultEffort, m.DefaultEffort)
+		add(o)
+	}
 }
 
 var bareAlias = regexp.MustCompile(`^[a-z]+$`)
@@ -331,17 +364,28 @@ func aliasLabel(id string) string {
 }
 
 func (s *Server) codexModels(ctx context.Context, info *ModelInfo) bool {
-	disk := s.codexDiskModels(info)
+	disk, diskDefault := s.codexDiskModelsWithDefault(info)
+	var probedDefault string
 	if bin := findBin("codex", s.home); bin != "" {
-		info.Models = codexModelList(ctx, bin)
+		info.Models, probedDefault = codexModelListWithDefault(ctx, bin)
 	}
 	if len(info.Models) == 0 {
 		info.Models = disk
-	} else {
-		for i, m := range info.Models {
-			if m.DefaultEffort == "" {
-				info.Models[i].DefaultEffort = findModel(disk, m.ID).DefaultEffort
-			}
+		info.catalogDefault = diskDefault
+		if info.Default == "" {
+			info.Default = diskDefault
+		}
+		discovered := finishCodexModels(info)
+		return discovered && !codexCatalogHasMissingEfforts(disk)
+	}
+	info.catalogDefault = probedDefault
+	if info.Default == "" {
+		info.Default = cmp.Or(probedDefault, diskDefault)
+	}
+	for i, m := range info.Models {
+		info.Models[i].Probed = true
+		if m.DefaultEffort == "" && len(m.Efforts) > 0 {
+			info.Models[i].DefaultEffort = findModel(disk, m.ID).DefaultEffort
 		}
 	}
 	return finishCodexModels(info)
@@ -350,7 +394,7 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) bool {
 func finishCodexModels(info *ModelInfo) bool {
 	discovered := len(info.Models) > 0
 	if info.Default != "" && findModel(info.Models, info.Default).ID == "" {
-		info.Models = append([]ModelOpt{{ID: info.Default, Note: "当前默认"}}, info.Models...)
+		info.Models = append([]ModelOpt{{ID: info.Default, Note: "当前默认", synthetic: true}}, info.Models...)
 	}
 	codexEfforts(info)
 	return discovered
@@ -389,14 +433,24 @@ func unionEfforts(models []ModelOpt) []string {
 
 // codexModelList asks a short-lived `codex app-server` for its models.
 func codexModelList(ctx context.Context, bin string) []ModelOpt {
+	models, _ := codexModelListWithDefault(ctx, bin)
+	return models
+}
+
+func codexModelListWithDefault(ctx context.Context, bin string) ([]ModelOpt, string) {
 	raw, err := codexOnce(ctx, bin, "model/list", map[string]any{})
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	return parseCodexModelList(raw)
+	return parseCodexModelListWithDefault(raw)
 }
 
 func parseCodexModelList(raw []byte) []ModelOpt {
+	models, _ := parseCodexModelListWithDefault(raw)
+	return models
+}
+
+func parseCodexModelListWithDefault(raw []byte) ([]ModelOpt, string) {
 	var res struct {
 		Data []struct {
 			ID            string `json:"id"`
@@ -404,6 +458,7 @@ func parseCodexModelList(raw []byte) []ModelOpt {
 			Display       string `json:"displayName"`
 			Desc          string `json:"description"`
 			Hidden        bool   `json:"hidden"`
+			IsDefault     bool   `json:"isDefault"`
 			DefaultEffort string `json:"defaultReasoningEffort"`
 			Efforts       []struct {
 				Effort string `json:"reasoningEffort"`
@@ -411,9 +466,10 @@ func parseCodexModelList(raw []byte) []ModelOpt {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil
+		return nil, ""
 	}
 	var list []ModelOpt
+	var defaultModel string
 	for _, d := range res.Data {
 		if d.Hidden {
 			continue
@@ -425,15 +481,21 @@ func parseCodexModelList(raw []byte) []ModelOpt {
 		if id == "" {
 			continue
 		}
+		if d.IsDefault && defaultModel == "" {
+			defaultModel = id
+		}
 		o := ModelOpt{ID: id, Label: d.Display, Note: d.Desc, DefaultEffort: d.DefaultEffort}
-		for _, e := range d.Efforts {
-			if e.Effort != "" {
-				o.Efforts = append(o.Efforts, e.Effort)
+		if d.Efforts != nil {
+			o.Efforts = make([]string, 0, len(d.Efforts))
+			for _, e := range d.Efforts {
+				if e.Effort != "" {
+					o.Efforts = append(o.Efforts, e.Effort)
+				}
 			}
 		}
 		list = append(list, o)
 	}
-	return list
+	return list, defaultModel
 }
 
 // findBin locates an agent's program: PATH, the usual install places, then

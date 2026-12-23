@@ -226,6 +226,7 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 
 	var sumRes, modRes agyCallRes
 	var sumWins, modWins []subUsageWindow
+	var invalidPools map[string]bool
 	var sumOK, modOK, gotSum, gotMod bool
 	var backfillTimer *time.Timer
 	var backfillCh <-chan time.Time
@@ -247,27 +248,33 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 		case sumRes = <-sCh:
 			gotSum = true
 			if sumRes.err == nil && sumRes.code >= 200 && sumRes.code < 300 {
-				var sr agyQuotaSummaryResp
-				if parseSubUsageJSON(sumRes.body, &sr) == nil {
+				var sw agyQuotaSummaryWire
+				if parseSubUsageJSON(sumRes.body, &sw) == nil {
 					sumOK = true
+					sr, sumInvalid := sw.toSummaryAndInvalid()
 					sumWins = parseAgyQuotaSummary(sr, checkedAt)
-					if !gotMod && agySummaryHasQuota(sumWins) {
+					invalidPools = mergeInvalidPools(invalidPools, sumInvalid)
+					if !gotMod && !c.agyStrictModels && agySummaryHasQuota(sumWins) {
 						// Check non-blockingly if models already finished so we merge
 						// reset times for free when fast, without stalling on slow models.
 						select {
 						case modRes = <-modCh:
 							gotMod = true
 							if modRes.err == nil && modRes.code >= 200 && modRes.code < 300 {
-								var mr agyFetchModelsResp
-								if parseSubUsageJSON(modRes.body, &mr) == nil {
+								var mw agyFetchModelsWire
+								if parseSubUsageJSON(modRes.body, &mw) == nil {
 									modOK = true
+									mr, modInvalid := mw.toModelsAndInvalid()
 									modWins = parseAgyFetchModels(mr, checkedAt)
+									invalidPools = mergeInvalidPools(invalidPools, modInvalid)
+								} else {
+									invalidPools = mergeInvalidPools(invalidPools, map[string]bool{"*": true})
 								}
 							}
 						default:
 						}
 					}
-					if !gotMod && agySummaryHasQuota(sumWins) {
+					if !gotMod && !c.agyStrictModels && agySummaryHasQuota(sumWins) {
 						wait := agyOptionalBackfillWait(fetchCtx, sumWins)
 						if wait <= 0 {
 							modCancel()
@@ -277,15 +284,21 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 							backfillCh = backfillTimer.C
 						}
 					}
+				} else {
+					invalidPools = mergeInvalidPools(invalidPools, map[string]bool{"*": true})
 				}
 			}
 		case modRes = <-mCh:
 			gotMod = true
 			if modRes.err == nil && modRes.code >= 200 && modRes.code < 300 {
-				var mr agyFetchModelsResp
-				if parseSubUsageJSON(modRes.body, &mr) == nil {
+				var mw agyFetchModelsWire
+				if parseSubUsageJSON(modRes.body, &mw) == nil {
 					modOK = true
+					mr, modInvalid := mw.toModelsAndInvalid()
 					modWins = parseAgyFetchModels(mr, checkedAt)
+					invalidPools = mergeInvalidPools(invalidPools, modInvalid)
+				} else {
+					invalidPools = mergeInvalidPools(invalidPools, map[string]bool{"*": true})
 				}
 			}
 		case <-backfillCh:
@@ -298,6 +311,13 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 		}
 	}
 
+	// Strict router probes must observe both quota endpoints before trusting a
+	// healthy verdict; a slow, errored, or timed-out endpoint cannot be masked
+	// by the other endpoint returning healthy first.
+	if c.agyStrictModels && (!sumOK || !modOK) {
+		invalidPools = mergeInvalidPools(invalidPools, map[string]bool{"*": true})
+	}
+
 	wins, limited, availAt := mergeAgyWindows(sumWins, modWins, now)
 	if len(wins) > 0 {
 		acct.Windows = wins
@@ -305,7 +325,7 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 			acct.Status = "limited"
 			acct.AvailableAt = availAt
 		}
-		return subUsageProbeResult{Account: acct}
+		return subUsageProbeResult{Account: acct, invalidPools: invalidPools}
 	}
 
 	rl.record(sumRes.code, sumRes.hdr, now)
@@ -321,7 +341,7 @@ func (c *subUsageCollector) probeAntigravity(ctx context.Context, now time.Time,
 		return subUsageProbeResult{Account: acct, AuthFailed: true}
 	}
 	if sumOK && modOK {
-		return subUsageProbeResult{Skip: true}
+		return subUsageProbeResult{Skip: true, invalidPools: invalidPools}
 	}
 
 	acct.Status = "error"

@@ -130,7 +130,7 @@ function bootPaneChips(livePane) {
     duomuApp: { register(gen) { mods.push(gen(shared)); } },
   });
   const helpers = modelEffortHelpers(readWeb("app-model-pickers.js"));
-  vm.runInContext(helpers + "\nObject.assign(shared, { modelOption, defaultEffortOf });", ctx);
+  vm.runInContext(helpers + "\nObject.assign(shared, { modelOption, defaultEffortOf, observedEffortOf: typeof observedEffortOf === 'function' ? observedEffortOf : defaultEffortOf });", ctx);
   const src = readWeb("app-pane-header-stream.js");
   // Extract only the session chip + lock + switch section so stream plumbing isn't needed.
   const start = src.indexOf("  const CODEX_INLINE_MODEL =");
@@ -314,12 +314,12 @@ test("a rejected Claude effort switch shows its reason once and clears the queue
   ]);
 });
 
-test("a model switch adapts to the selected model's declared default effort", async () => {
+test("a model switch adapts to medium instead of a low catalog default", async () => {
   const pane = { pane_id: "w1:p1", name: "codex-1", kind: "codex", status: "working", is_agent: true, machine: "", run: ["gpt-6.3-astra", "persistent"] };
   const { shared, els, calls } = bootPaneChips(pane);
   shared.modelsFor = async () => ({
-    default: "gpt-6.3-astra", default_effort: "persistent", efforts: ["persistent"],
-    models: [{ id: "gpt-6.2-sol", efforts: ["low", "medium", "high"], default_effort: "medium" }],
+    kind: "codex", default: "gpt-6.3-astra", default_effort: "persistent", efforts: ["persistent"],
+    models: [{ id: "gpt-6.2-sol", efforts: ["low", "medium", "high"], default_effort: "low" }],
   });
   await shared.renderSessionChips(pane);
   await shared.switchSession({ model: "gpt-6.2-sol" });
@@ -328,4 +328,21 @@ test("a model switch adapts to the selected model's declared default effort", as
   const options = els.get("#p-effort").innerHTML;
   assert.doesNotMatch(options, /value="persistent"/);
   assert.match(options, /value="medium"/);
+});
+
+test("existing session with unobserved effort does not display new launch medium policy or mutated machine config", async () => {
+  const pane = { pane_id: "w1:p3", name: "codex-old", kind: "codex", status: "idle", is_agent: true, machine: "", run: ["gpt-6.1-sol", ""] };
+  const { shared, els } = bootPaneChips(pane);
+  let machineDefault = "";
+  shared.modelsFor = async () => ({
+    kind: "codex", default: "gpt-6.1-sol", default_effort: machineDefault,
+    models: [{ id: "gpt-6.1-sol", efforts: ["low", "medium", "high"], default_effort: "low" }],
+  });
+  await shared.renderSessionChips(pane);
+  assert.equal(els.get("#p-effort").value, "");
+
+  // Changing machine config default_effort to high must not relabel the historical pane.
+  machineDefault = "high";
+  await shared.renderSessionChips(pane, true);
+  assert.equal(els.get("#p-effort").value, "");
 });

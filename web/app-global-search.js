@@ -11,6 +11,7 @@ duomuApp.register(function* (shared) {
     get backSearchPreview() { return backSearchPreview; },
     get stepSearchHit() { return stepSearchHit; },
     get jumpSearchHit() { return jumpSearchHit; },
+    get searchGroupLabelHTML() { return searchGroupLabelHTML; },
   };
 
   const $ = (s, el) => (0, shared.$)(s, el);
@@ -48,10 +49,10 @@ duomuApp.register(function* (shared) {
           <input id="super-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true"
                  aria-controls="super-search-list" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" autofocus>
           <span class="ts-meta" id="super-search-meta" aria-live="polite"></span>
-          <button class="ts-clear" type="button" id="super-search-clear" data-i18n-aria="common.clearInput" aria-label="${label("common.clearInput")}" hidden>${ico("x")}</button>
+          <button class="ts-clear" type="button" id="super-search-clear" data-i18n-tip="common.clearInput" data-i18n-aria="common.clearInput" data-tip="${label("common.clearInput")}" aria-label="${label("common.clearInput")}" hidden>${ico("x")}</button>
         </div>
-        <button class="ts-case-btn" type="button" data-search-case data-i18n-title="tsearch.caseSensitive" data-i18n-aria="tsearch.caseSensitive" aria-pressed="false">Aa</button>
-        <button class="icon-btn ts-close" type="button" id="super-search-close" data-i18n-aria="common.close" aria-label="${label("common.close")}">${ico("x")}</button>
+        <button class="ts-case-btn" type="button" data-search-case data-i18n-tip="tsearch.caseSensitive" data-i18n-aria="tsearch.caseSensitive" data-tip="${label("tsearch.caseSensitive")}" aria-pressed="false">Aa</button>
+        <button class="icon-btn ts-close" type="button" id="super-search-close" data-i18n-tip="common.close" data-i18n-aria="common.close" data-tip="${label("common.close")}" aria-label="${label("common.close")}">${ico("x")}</button>
       </div>
       <div class="seg search-scopes" role="group" data-i18n-aria="search.scope">${scopeHTML}</div>
       <div class="ts-filters search-filters" hidden>
@@ -70,7 +71,7 @@ duomuApp.register(function* (shared) {
       </div>
     </header>
     <div class="ts-notice" data-search-notice hidden>
-      <span data-i18n="search.stale">${label("search.stale")}</span>
+      <span data-search-notice-text data-i18n="search.stale">${label("search.stale")}</span>
       <button class="btn small" type="button" data-search-refresh data-i18n="tsearch.refresh">${label("tsearch.refresh")}</button>
     </div>
     <div class="search-split">
@@ -94,11 +95,22 @@ duomuApp.register(function* (shared) {
   const filtersDefault = () => ({ role: "", engine: "", since: "all", session: "", caseSensitive: false });
   let scope = "main", criteria = filtersDefault(), currentTarget, opener, routeAtOpen;
   let result = { hits: [] }, active = -1, previewing = false, timer = 0, request, slowTimer = 0;
-  let loading = false, stale = false, slow = false;
+  let loading = false, stale = false, staleKey = "search.stale", slow = false;
   const lastQuery = { main: "", current: "", all: "", bookmarks: "" };
   const onAgentScope = () => scope === "all" || scope === "current";
-  const rows = () => Array.from(list.children);
+  const rows = () => Array.from(list.querySelectorAll('[role="option"]'));
   const query = () => input.value.trim();
+  const effectiveTextQuery = (hit) => {
+    const raw = query();
+    if (!raw || onAgentScope()) return raw;
+    const bm = shared.parseBookmarkSearchQuery?.(raw);
+    if (scope === "bookmarks" || bm?.onlyBookmark) return bm?.cleanQ || "";
+    const parsed = globalThis.duomuSearchTaskQuery?.parse(raw);
+    if (!parsed?.status) return raw;
+    if (!parsed.textQuery) return "";
+    return hit?.href ? parsed.textQuery : raw;
+  };
+  const searchGroupLabelHTML = (key) => `<div class="group-label" role="presentation">${label(key)}</div>`;
   const narrow = () => (0, shared.narrow)();
   const hasFilters = () => criteria.role || criteria.engine || criteria.since !== "all" || criteria.session || criteria.caseSensitive;
   const setPressed = (button, on) => {
@@ -126,7 +138,13 @@ duomuApp.register(function* (shared) {
     caseButton.hidden = !onAgentScope();
     setPressed(caseButton, criteria.caseSensitive);
     $("#super-search-clear").hidden = !input.value;
-    $("[data-search-notice]", dialog).hidden = !stale;
+    const notice = $("[data-search-notice]", dialog);
+    notice.hidden = !stale;
+    const noticeText = notice?.querySelector?.("[data-search-notice-text]");
+    if (noticeText) {
+      noticeText.dataset.i18n = staleKey;
+      noticeText.textContent = t(staleKey);
+    }
     const sideOpen = dialog.open && scope === "all";
     const sideLabel = t(sideOpen ? "tsearch.sideFulltextClose" : "tsearch.sideFulltext");
     sideBtn.setAttribute("aria-expanded", String(sideOpen));
@@ -154,7 +172,9 @@ duomuApp.register(function* (shared) {
     (0, shared.syncPick)(sessionSelect);
   }
   function renderSessionHits() {
-    return result.hits.map((h, i) => {
+    if (!result.hits.length) return "";
+    const heading = !query() && !hasFilters() ? searchGroupLabelHTML("search.groupRecent") : "";
+    return heading + result.hits.map((h, i) => {
       const title = h.title || currentTarget?.title || model.engineDisplayName(h.kind);
       const when = shared.searchTurnTime(h.at);
       const role = shared.searchRoleLabel(h.role, h.tool_name);
@@ -171,20 +191,43 @@ duomuApp.register(function* (shared) {
     const rowWithFocus = document.activeElement?.closest('[role="option"]');
     const restoreRow = rowWithFocus && list.contains(rowWithFocus);
     const hadMoreFocus = document.activeElement === more;
+    const isBrowse = !query() && !hasFilters();
+    const hasTextQuery = !!effectiveTextQuery();
     list.innerHTML = onAgentScope() ? renderSessionHits() : shared.renderMainSearchHits(result.hits, query());
-    more.hidden = !result.hasMore;
+    const canContinue = !!(result.hasMore || (result.retryable && result.cursor));
+    more.hidden = !canContinue;
+    const moreKey = result.hasMore
+      ? (!hasTextQuery ? "search.loadMoreRecent" : "tsearch.loadMore")
+      : "tsearch.retryIncomplete";
+    more.dataset.i18n = moreKey;
+    more.textContent = t(moreKey);
     more.setAttribute("aria-disabled", String(loading));
     coverage.textContent = result.coverage
-      ? model.formatCoverageSummary(result.coverage, result.total, shared.tx, { omitTotal: true }) : "";
+      ? model.formatCoverageSummary(result.coverage, result.total, shared.tx, { omitTotal: true, totalCapped: result.totalCapped }) : "";
     coverage.hidden = !coverage.textContent;
-    const total = result.totalCapped ? `${result.total}+` : result.total;
-    $("#super-search-meta").textContent = result.total == null || result.error ? "" : result.hasMore
+    const incompleteNodes = !!(result.coverage?.timed_out_machines || result.coverage?.failed_machines);
+    const uncertainCount = !!result.coverage?.count_uncertain;
+    const total = uncertainCount
+      ? `~${result.total}`
+      : (result.totalCapped || incompleteNodes)
+        ? `${result.total}+`
+        : result.total;
+    $("#super-search-meta").textContent = !hasTextQuery || result.total == null || result.error ? "" : canContinue
       ? t("tsearch.countMore", { shown: result.hits.length, total })
       : t("tsearch.count", { n: total });
+    const emptyKey = isBrowse
+      ? (scope === "bookmarks" ? "search.noBookmarks"
+        : scope === "all" ? "search.emptyRecentSessions"
+        : scope === "current" ? "search.emptyRecentCurrent"
+        : "search.emptyRecentMain")
+      : "search.noResults";
     const message = loading ? (onAgentScope() ? "tsearch.loading" : "search.loading")
-      : result.error || (!stale && !result.hits.length ? "search.noResults" : "");
+      : result.error || (!stale && !result.hits.length ? (result.retryable ? "tsearch.partialEmpty" : emptyKey) : "");
+    const isBlank = !loading && !result.error && !!message;
     empty.hidden = !message;
-    empty.innerHTML = message ? `<span>${label(message)}</span>
+    empty.classList.toggle("is-blank", isBlank);
+    const blankIcon = isBlank && isBrowse && scope === "bookmarks" ? ico("bookmark") : "";
+    empty.innerHTML = message ? `${blankIcon}<span>${label(message)}</span>
       ${slow && loading ? `<button type="button" class="btn small ghost" data-search-cancel>${label("tsearch.cancelSearch")}</button>` : ""}
       ${result.error && !loading ? `<button type="button" class="btn small" data-search-refresh>${label("tsearch.refresh")}</button>` : ""}
       ${!loading && !result.error && hasFilters() ? `<button type="button" class="btn small" data-search-reset>${label("tsearch.clearFilters")}</button>` : ""}` : "";
@@ -218,10 +261,10 @@ duomuApp.register(function* (shared) {
     const hit = result.hits[active];
     const target = hit && (onAgentScope() ? hitTarget(hit) : shared.mainSearchPreviewTarget(hit));
     shared.openContextHit(hit, target, {
-      query: hit?.bookmark ? shared.parseBookmarkSearchQuery(query()).cleanQ : query(),
+      query: effectiveTextQuery(hit),
       caseSensitive: criteria.caseSensitive, hits: result.hits, hitIdx: active,
       load: hit && !onAgentScope() ? (before, after, signal) => shared.loadMainSearchPreview(hit, before, after, signal) : null,
-      controller: { refreshSearch: refresh, markStaleGeneration: () => { stale = true; syncUI(); } },
+      controller: { refreshSearch: refresh, markStaleGeneration: () => { stale = true; staleKey = "search.stale"; syncUI(); } },
     });
   }
   function cancelSearch() {
@@ -240,6 +283,7 @@ duomuApp.register(function* (shared) {
       result = { hits: [] };
       active = -1;
       stale = false;
+      staleKey = "search.stale";
     }
     const ctrl = request = new AbortController();
     loading = true;
@@ -254,13 +298,20 @@ duomuApp.register(function* (shared) {
       syncSessions(data.sessions);
       const previous = append ? result.hits : [];
       const keys = new Set(previous.map((hit) => hit.key));
-      result = { ...data, error: data.error ? "search.failed" : "", hits: [...previous, ...data.hits.filter((hit) => !keys.has(hit.key))] };
+      const mergedHits = [...previous, ...data.hits.filter((hit) => !keys.has(hit.key))];
+      const total = data.total == null ? null : Math.max(Number(data.total || 0), mergedHits.length);
+      result = { ...data, total, error: data.error ? "search.failed" : "", hits: mergedHits };
       active = result.hits.length ? Math.max(0, active) : -1;
     } catch (error) {
       if (ctrl.signal.aborted) return;
       stale = error.status === 409;
-      if (stale && currentTarget) currentTarget.generation = "";
-      if (!stale) result.error = error.status === 429 ? "tsearch.rateLimited" : error.status === 503 ? "tsearch.offlineNode" : "tsearch.failed";
+      if (stale) {
+        staleKey = error.code === "search_cursor_expired" ? "search.cursorExpired" : "search.stale";
+        if (currentTarget) currentTarget.generation = "";
+        result = { ...result, hasMore: false, retryable: false, cursor: "" };
+      } else {
+        result.error = error.status === 429 ? "tsearch.rateLimited" : error.status === 503 ? "tsearch.offlineNode" : "tsearch.failed";
+      }
     } finally {
       if (request === ctrl) {
         clearTimeout(slowTimer);
@@ -458,11 +509,18 @@ duomuApp.register(function* (shared) {
     dialog.setAttribute("aria-label", t("search.dialog"));
     const key = isMac ? "⌘F" : "Ctrl+F";
     for (const button of $$("[data-current-search]")) {
-      button.title = t("tsearch.openShortcut", { key });
+      const tip = t("tsearch.openShortcut", { key });
+      if (button.dataset) button.dataset.tip = tip;
+      else button.setAttribute?.("data-tip", tip);
+      button.removeAttribute?.("title");
       button.setAttribute("aria-label", t("tsearch.openTitle"));
     }
-    mainBtn.title = t("collie.searchTitleShortcut", { key: isMac ? "⌘K" : "Ctrl+K" });
+    const mainTip = t("collie.searchTitleShortcut", { key: isMac ? "⌘K" : "Ctrl+K" });
+    if (mainBtn.dataset) mainBtn.dataset.tip = mainTip;
+    else mainBtn.setAttribute?.("data-tip", mainTip);
+    mainBtn.removeAttribute?.("title");
     syncUI();
+    if (dialog.open) renderResults();
   }
   globalThis.DuomuI18n.onChange(syncLabels);
   syncLabels();

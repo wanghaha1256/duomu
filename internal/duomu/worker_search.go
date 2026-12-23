@@ -17,15 +17,70 @@ type WorkerSearchHit struct {
 	PaneID    string    `json:"pane_id,omitempty"`
 	Session   string    `json:"session,omitempty"`
 	HistoryID string    `json:"history_id,omitempty"`
+	Archived  bool      `json:"archived,omitempty"`
 }
 
 type workerSessionKey struct{ machine, kind, session string }
+
+type workerLifecycleMatch struct {
+	id       string
+	title    string
+	ended    time.Time
+	archived bool
+}
 
 func (w *Worker) searchableTask() bool {
 	return w.Conv == "" && (w.Thread == mainThread || w.Thread == "")
 }
 
-func (s *Server) searchWorkerTasks(q string, recentOnly bool) []WorkerSearchHit {
+func (s *Server) lookupWorkerLifecycle(keys []string) map[string]workerLifecycleMatch {
+	out := map[string]workerLifecycleMatch{}
+	if s == nil || s.sup == nil || s.sup.db == nil || len(keys) == 0 {
+		return out
+	}
+	const batchSize = 200
+	for start := 0; start < len(keys); start += batchSize {
+		end := min(len(keys), start+batchSize)
+		batch := keys[start:end]
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, len(batch))
+		for i, k := range batch {
+			args[i] = k
+		}
+		rows, err := s.sup.db.Query(
+			`SELECT key, id, title, stopped, archived, native FROM session_lifecycle WHERE (stopped > 0 OR archived > 0 OR native > 0) AND key IN (`+marks+`)`,
+			args...,
+		)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var key, id, title string
+			var stopped, archived, native int64
+			if rows.Scan(&key, &id, &title, &stopped, &archived, &native) != nil {
+				continue
+			}
+			out[key] = workerLifecycleMatch{
+				id:       id,
+				title:    title,
+				ended:    lifecycleTime(max(stopped, archived, native)),
+				archived: archived > 0 || native > 0,
+			}
+		}
+		rows.Close()
+	}
+	return out
+}
+
+type workerSearchMode int
+
+const (
+	workerSearchQuery      workerSearchMode = iota // explicit query or task_q filter
+	workerSearchBrowse                             // browse=1: active + archived with per-group caps
+	workerSearchLegacyOnly                         // legacy q=""&workers=1 without browse=1: ended tasks only
+)
+
+func (s *Server) searchWorkerTasks(q string, mode workerSearchMode) []WorkerSearchHit {
 	s.sup.mu.Lock()
 	var candidates []Worker
 	for _, worker := range s.sup.st.Workers {
@@ -46,25 +101,63 @@ func (s *Server) searchWorkerTasks(q string, recentOnly bool) []WorkerSearchHit 
 		}
 	}
 
+	// Supplement history.list (capped at 40) with session_lifecycle so older
+	// ended/archived workers remain searchable in main-chat quick search.
+	var missingKeys []string
+	seenMissing := map[string]bool{}
+	for _, w := range candidates {
+		if !w.Ended || w.Session == "" {
+			continue
+		}
+		if bySession[workerSessionKey{w.Machine, kinds[w.Kind], w.Session}] != nil {
+			continue
+		}
+		ek := externalKinds[kinds[w.Kind]]
+		if ek == "" {
+			ek = externalKinds[w.Kind]
+		}
+		if ek == "" {
+			continue
+		}
+		k := sessionKey(w.Machine, ek, w.Session)
+		if !seenMissing[k] {
+			seenMissing[k] = true
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	byLifecycle := s.lookupWorkerLifecycle(missingKeys)
+
 	var terms [][]rune
 	for _, term := range strings.Fields(q) {
 		terms = append(terms, toLowerRunes(term))
 	}
+	useEndedTime := mode == workerSearchBrowse || mode == workerSearchLegacyOnly
 	hits := make([]WorkerSearchHit, 0)
 	for _, w := range candidates {
-		if recentOnly && !w.Ended {
+		if mode == workerSearchLegacyOnly && !w.Ended {
 			continue
 		}
 		hit := WorkerSearchHit{Name: w.Name, Title: w.Name, At: w.CreatedAt, Session: w.Session}
 		switch {
 		case w.Ended:
-			h := bySession[workerSessionKey{w.Machine, kinds[w.Kind], w.Session}]
-			if h == nil || h.Ended.Before(w.CreatedAt) {
-				continue
-			}
-			hit.Title, hit.HistoryID = cmp.Or(h.Title, w.Name), h.ID
-			if recentOnly && !h.Ended.IsZero() {
-				hit.At = h.Ended
+			if h := bySession[workerSessionKey{w.Machine, kinds[w.Kind], w.Session}]; h != nil && !h.Ended.Before(w.CreatedAt) {
+				hit.Title, hit.HistoryID = cmp.Or(h.Title, w.Name), h.ID
+				if useEndedTime && !h.Ended.IsZero() {
+					hit.At = h.Ended
+				}
+			} else {
+				ek := externalKinds[kinds[w.Kind]]
+				if ek == "" {
+					ek = externalKinds[w.Kind]
+				}
+				lc, ok := byLifecycle[sessionKey(w.Machine, ek, w.Session)]
+				if !ok || lc.id == "" || (!lc.ended.IsZero() && lc.ended.Before(w.CreatedAt)) {
+					continue
+				}
+				hit.Title, hit.HistoryID, hit.Archived = cmp.Or(lc.title, w.Name), lc.id, lc.archived
+				if useEndedTime && !lc.ended.IsZero() {
+					hit.At = lc.ended
+				}
 			}
 		case w.PaneID != "":
 			hit.Title, hit.PaneID = cmp.Or(workerSearchTitle(w), w.Name), w.PaneID
@@ -76,12 +169,31 @@ func (s *Server) searchWorkerTasks(q string, recentOnly bool) []WorkerSearchHit 
 			hits = append(hits, hit)
 		}
 	}
-	slices.SortFunc(hits, func(a, b WorkerSearchHit) int {
-		if order := b.At.Compare(a.At); order != 0 {
-			return order
+	sortByRecency := func(list []WorkerSearchHit) {
+		slices.SortFunc(list, func(a, b WorkerSearchHit) int {
+			if order := b.At.Compare(a.At); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.Name, b.Name)
+		})
+	}
+	if mode == workerSearchBrowse {
+		var live, archived []WorkerSearchHit
+		for _, h := range hits {
+			if h.HistoryID != "" {
+				archived = append(archived, h)
+			} else {
+				live = append(live, h)
+			}
 		}
-		return cmp.Compare(a.Name, b.Name)
-	})
+		sortByRecency(live)
+		sortByRecency(archived)
+		perGroup := maxSearchLimit / 2
+		live = live[:min(len(live), perGroup)]
+		archived = archived[:min(len(archived), perGroup)]
+		return append(live, archived...)
+	}
+	sortByRecency(hits)
 	return hits[:min(len(hits), maxSearchLimit)]
 }
 

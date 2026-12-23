@@ -44,8 +44,9 @@ type LauncherAlias struct {
 	// opens (bash at login, aliases only in ~/.zshrc).
 	Via string `json:"via,omitempty"`
 
-	raw    []string          // Args before redaction: only for use on this computer
-	rawEnv map[string]string // what it sets, as written: likewise
+	raw      []string          // Args before redaction: only for use on this computer
+	rawEnv   map[string]string // what it sets, as written: likewise
+	rawShell *aliasShellCtx    // structured pre-launch shell context and word quoting
 }
 
 // aliasReport is what one computer has: its shell, the rc file and the aliases.
@@ -257,8 +258,14 @@ func aliasDefs(shell string, out []byte) ([][2]string, error) {
 // shWord is one word of a command line; op marks an unquoted control
 // operator (; & && | || or a newline).
 type shWord struct {
-	text string
-	op   bool
+	text           string
+	op             bool
+	quotedLead     bool
+	quotedBeforeEq bool // for K=V words: whether any quote/escape appeared before the first unquoted '=' (or '=' itself was quoted/escaped)
+	valQuotedLead  bool // for K=V words: whether the char immediately after first '=' was quoted/escaped
+	literalShell   bool // whether any '$' or '`' appeared single-quoted or escaped (must not be var-expanded)
+	expandShell    bool // whether any unescaped '$' or '`' appeared outside single quotes (shell-expanded)
+	unquotedRedir  bool // whether any unquoted '<' or '>' appeared (redirection or process substitution)
 }
 
 // shellSplit splits a command line the way a POSIX shell does, without
@@ -267,12 +274,49 @@ func shellSplit(s string) ([]shWord, error) {
 	var out []shWord
 	var cur strings.Builder
 	inWord := false
+	quotedLead := false
+	quotedBeforeEq := false
+	seenEq := false
+	afterEq := false
+	valQuotedLead := false
+	literalShell := false
+	expandShell := false
+	unquotedRedir := false
 	flush := func() {
 		if inWord {
-			out = append(out, shWord{text: cur.String()})
+			out = append(out, shWord{
+				text:           cur.String(),
+				quotedLead:     quotedLead,
+				quotedBeforeEq: quotedBeforeEq,
+				valQuotedLead:  valQuotedLead,
+				literalShell:   literalShell,
+				expandShell:    expandShell,
+				unquotedRedir:  unquotedRedir,
+			})
 			cur.Reset()
 			inWord = false
+			quotedLead = false
+			quotedBeforeEq = false
+			seenEq = false
+			afterEq = false
+			valQuotedLead = false
+			literalShell = false
+			expandShell = false
+			unquotedRedir = false
 		}
+	}
+	markQuoted := func() {
+		if !inWord {
+			quotedLead = true
+		}
+		if !seenEq {
+			quotedBeforeEq = true
+		}
+		if afterEq {
+			valQuotedLead = true
+			afterEq = false
+		}
+		inWord = true
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -293,30 +337,43 @@ func shellSplit(s string) ([]shWord, error) {
 			}
 			i--
 		case c == '\\':
-			inWord = true
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+				continue
+			}
+			markQuoted()
 			if i+1 < len(s) {
 				i++
-				if s[i] != '\n' {
-					cur.WriteByte(s[i])
+				if s[i] == '$' || s[i] == '`' {
+					literalShell = true
 				}
+				cur.WriteByte(s[i])
 			}
 		case c == '\'':
-			inWord = true
+			markQuoted()
 			j := strings.IndexByte(s[i+1:], '\'')
 			if j < 0 {
 				return nil, errors.New("unterminated '")
 			}
-			cur.WriteString(s[i+1 : i+1+j])
+			lit := s[i+1 : i+1+j]
+			if strings.ContainsAny(lit, "$`") {
+				literalShell = true
+			}
+			cur.WriteString(lit)
 			i += j + 1
 		case c == '$' && i+1 < len(s) && s[i+1] == '\'':
-			inWord = true
+			markQuoted()
+			before := cur.Len()
 			j, err := ansiQuoted(s, i+2, &cur, false)
 			if err != nil {
 				return nil, err
 			}
+			if strings.ContainsAny(cur.String()[before:], "$`") {
+				literalShell = true
+			}
 			i = j
 		case c == '"':
-			inWord = true
+			markQuoted()
 			j := i + 1
 			for ; j < len(s) && s[j] != '"'; j++ {
 				if s[j] == '\\' && j+1 < len(s) && strings.IndexByte("$`\"\\\n", s[j+1]) >= 0 {
@@ -324,6 +381,11 @@ func shellSplit(s string) ([]shWord, error) {
 					if s[j] == '\n' {
 						continue
 					}
+					if s[j] == '$' || s[j] == '`' {
+						literalShell = true
+					}
+				} else if s[j] == '$' || s[j] == '`' {
+					expandShell = true
 				}
 				cur.WriteByte(s[j])
 			}
@@ -333,6 +395,19 @@ func shellSplit(s string) ([]shWord, error) {
 			i = j
 		default:
 			inWord = true
+			if afterEq {
+				afterEq = false
+			}
+			if c == '=' && !seenEq {
+				seenEq = true
+				afterEq = true
+			}
+			if c == '$' || c == '`' {
+				expandShell = true
+			}
+			if c == '<' || c == '>' {
+				unquotedRedir = true
+			}
 			cur.WriteByte(c)
 		}
 	}

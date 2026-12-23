@@ -137,10 +137,10 @@ test("message and selection compare open isolated RichText previews", { skip: !p
     await dialog.locator(".rich-details summary").click();
     assert.equal(await dialog.locator(".rich-details[open]").count(), 1);
     const requests = await page.evaluate(() => window.promptTestRequests);
-    const preview = requests.find((item) => item.path === "/api/super/aside");
+    const preview = requests.find((item) => item.path === "/api/prompt-preview");
     assert.match(preview.body.question, /多个备选方案/);
     assert.ok(preview.body.quote);
-    assert.deepEqual(preview.body.history, []);
+    assert.equal(preview.body.stream, true);
     assert.equal(requests.filter((item) => item.path === "/api/super/say").length, 0);
     assert.equal(await page.locator("#super-thread .msg").count(), count);
     await dialog.getByRole("button", { name: "关闭" }).click();
@@ -211,7 +211,7 @@ test("R1: RichText preview inherits message styling", { skip: !playwright }, () 
     await page.evaluate(() => {
       const fetchDemo = window.fetch.bind(window);
       window.fetch = (input, init) => {
-        if (input !== "/api/super/aside") return fetchDemo(input, init);
+        if (input !== "/api/prompt-preview") return fetchDemo(input, init);
         return Promise.resolve(Response.json({ reply: [
           "> [!TIP]", "> 优先验证方案 A。", "",
           "```kpi", "已完成 | 1 | 已验证", "```", "",
@@ -237,7 +237,7 @@ test("R1: compare stays on the current hub and preserves the selected text", { s
     await selectMessage(paragraph);
     await action(page, ".chat-quote-bar", "对比方案").click();
     await page.locator("dialog.prompt-result-sheet .rich-table").waitFor();
-    const request = await page.evaluate(() => window.promptTestRequests.find((item) => item.path === "/api/super/aside"));
+    const request = await page.evaluate(() => window.promptTestRequests.find((item) => item.path === "/api/prompt-preview"));
     assert.equal(request.origin, "http://collie-test.local");
     assert.equal(request.body.quote, quote);
   }));
@@ -271,21 +271,38 @@ test("R1: closing or replacing a topic clears its shortcuts from the reply compo
     assert.equal(await dock.count(), 0);
   }));
 
-test("R1: plan and review drafts omit the source message and its protocol marker", { skip: !playwright }, () =>
+test("R1: plan and review drafts attach native quote without leaking protocol marker into textarea", { skip: !playwright }, () =>
   withPage({}, async (page) => {
     const marker = "<!-- duomu:plan.ready -->";
     const plan = await addAssistantEntry(page, "测试方案正文。\n\n" + marker);
     await plan.hover();
     for (const [label, id] of [["按此开工", "start"], ["挑刺复核", "review"]]) {
       await page.fill("#super-input", "已有草稿");
+      await plan.hover();
       await plan.getByRole("button", { name: label }).click();
       const expected = await page.evaluate((id) => window.duomuPromptButtons.instruction(id, "super"), id);
       assert.equal(await page.inputValue("#super-input"), "已有草稿\n\n" + expected);
+      // Native composer reply quote banner (#re-draft) cites the clicked message cleanly without protocol marker!
+      await page.locator("#re-draft:not([hidden])").waitFor();
+      const quoted = await page.locator("#re-draft").innerText();
+      assert.ok(quoted.includes("测试方案正文。"), `expected #re-draft to quote clicked message, got: ${quoted}`);
+      assert.equal(quoted.includes(marker), false, `protocol marker leaked into #re-draft: ${quoted}`);
+      await page.locator("#re-draft button").click();
     }
+    await plan.hover();
     await plan.getByRole("button", { name: "对比方案" }).click();
     await page.locator("dialog.prompt-result-sheet .rich-table").waitFor();
-    const source = await page.evaluate(() => window.promptTestRequests.find((r) => r.path === "/api/super/aside").body.quote);
+    const source = await page.evaluate(() => window.promptTestRequests.find((r) => r.path === "/api/prompt-preview").body.quote);
     assert.equal(source, "测试方案正文。");
+    await page.locator("dialog.prompt-result-sheet").getByRole("button", { name: "关闭" }).click();
+    await page.locator("dialog.prompt-result-sheet").waitFor({ state: "hidden" });
+    // P1-4: hot re-render on language switch must keep "Start from this plan" (plan.ready preserved).
+    await page.evaluate(() => window.DuomuI18n.setLang("en"));
+    await plan.hover();
+    await plan.getByRole("button", { name: "Start from this plan" }).waitFor();
+    await page.evaluate(() => window.DuomuI18n.setLang("zh"));
+    await plan.hover();
+    await plan.getByRole("button", { name: "按此开工" }).waitFor();
   }));
 
 test("R1: PR blockers append only the prompt to the GitHub task draft", { skip: !playwright }, () =>
@@ -466,4 +483,938 @@ test("read-only external previews can carry the result back to main without send
     await page.locator("#super-input").waitFor();
     assert.match(await page.inputValue("#super-input"), /方案 A/);
     assert.equal(await page.evaluate(() => window.promptTestRequests.filter((r) => r.path === "/api/super/say").length), 0);
+  }));
+
+test("extension settings panel manages all 16 defaults, edits, resets, custom buttons, Pro starters, import/export, and preview engine", { skip: !playwright }, () =>
+  withPage({ hash: "#/auto/hooks/ext/prompt-buttons" }, async (page) => {
+    const mount = page.locator("#pb-panel-mount");
+    await mount.locator("[data-pb-defaults-card]").waitFor();
+    assert.equal(await mount.locator("[data-pb-defaults-card] [data-pb-item]").count(), 16);
+    await mount.locator('[data-pb-item="continue"] .pb-row-name', { hasText: "是的，继续" }).waitFor();
+
+    // Toggle built-in "plan" off and verify it vanishes in #super-composer.
+    await mount.locator('[data-pb-toggle="plan"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-pb-toggle="plan"]').checked);
+    await page.evaluate(() => { location.hash = "#/collie"; });
+    await page.locator("#super-composer").waitFor();
+    assert.equal(await action(page, "#super-composer", "拆方案").count(), 0);
+    await action(page, "#super-composer", "总结进展").waitFor();
+
+    // Toggle "plan" back on and verify it returns.
+    await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+    await mount.locator('[data-pb-toggle="plan"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-pb-toggle="plan"]').checked);
+
+    // Edit built-in "plain", verify modified badge, then reset single default.
+    await mount.locator('[data-pb-edit="plain"]').click();
+    const editor = page.locator("dialog.pb-editor-sheet");
+    await editor.waitFor();
+    await editor.locator("#pb-ed-label").fill("极简大白话");
+    await editor.locator("[data-pb-ed-save]").click();
+    await editor.waitFor({ state: "hidden" });
+    await mount.locator('[data-pb-item="plain"] .pb-row-name', { hasText: "极简大白话" }).waitFor();
+    await mount.locator('[data-pb-reset-one="plain"]').click();
+    await mount.locator('[data-pb-item="plain"] .pb-row-name', { hasText: "大白话重讲" }).waitFor();
+
+    // Create a custom button on composer top bar and trigger it in #/collie.
+    await mount.locator("[data-pb-new]").click();
+    await editor.waitFor();
+    await editor.locator("#pb-ed-label").fill("周报提炼");
+    await editor.locator("#pb-ed-prompt").fill("请按已完成、进行中、下周计划整理本周工作摘要。");
+    await editor.locator('[data-pb-ed-icon="zap"]').click();
+    await editor.locator("[data-pb-ed-save]").click();
+    await editor.waitFor({ state: "hidden" });
+    await mount.locator("[data-pb-custom-card] .pb-row-name", { hasText: "周报提炼" }).waitFor();
+
+    await page.evaluate(() => { location.hash = "#/collie"; });
+    const customBtn = action(page, "#super-composer", "周报提炼");
+    await customBtn.waitFor();
+    await customBtn.click();
+    assert.match(await page.inputValue("#super-input"), /整理本周工作摘要/);
+
+    // Return to settings: add a Pro starter, switch preview engine to small-model, test import dialog.
+    await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+    await mount.locator("[data-pb-starters-fold] > summary").click();
+    await mount.locator('[data-pb-add-starter="pro-pr-summary"]').click();
+    await mount.locator('[data-pb-starter="pro-pr-summary"] .pill.ok').waitFor();
+
+    await mount.locator('[data-pb-engine="auto"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-pb-engine="auto"]')?.classList.contains("on"));
+    await mount.locator('.pb-pref-sub .pill').waitFor();
+    assert.equal(await page.evaluate(async () => (await (await fetch("/api/prompt-buttons")).json()).preview_engine), "auto");
+
+    await mount.locator('[data-pb-engine="small-model"]').click();
+    await mount.locator('.pb-pref-sub [data-pb-pref="preview_provider_id"]').waitFor({ state: "attached" });
+    await mount.locator('.pb-pref-sub .pick').first().waitFor();
+    await mount.locator('[data-pb-engine=""]').click();
+    await page.waitForFunction(() => document.querySelector('[data-pb-engine=""]')?.classList.contains("on"));
+    assert.equal(await page.evaluate(async () => (await (await fetch("/api/prompt-buttons")).json()).preview_engine), "");
+
+    // Export and import roundtrip through the UI (reject invalid format/version first, then confirm valid overwrite).
+    const exported = await page.evaluate(async () => (await fetch("/api/prompt-buttons?export=1")).json());
+    await mount.locator("[data-pb-import-open]").click();
+    const impDlg = page.locator("dialog.pb-import-sheet");
+    await impDlg.waitFor();
+    await impDlg.locator("[data-pb-import-text]").fill(JSON.stringify({ format: "wrong", version: 999, items: [] }));
+    await impDlg.locator("[data-pb-import-submit]").click();
+    await impDlg.locator("[data-pb-import-err]").waitFor({ state: "visible" });
+    assert.equal(await mount.locator("[data-pb-custom-card] [data-pb-item]").count(), 2);
+
+    await impDlg.locator("[data-pb-import-text]").fill(JSON.stringify(exported));
+    await impDlg.locator("[data-pb-import-submit]").click();
+    await page.locator("#ask-ok").click();
+    await impDlg.waitFor({ state: "hidden" });
+    assert.equal(await mount.locator("[data-pb-custom-card] [data-pb-item]").count(), 2);
+
+    // P1-3: editing a select parameter preserves a non-first default value (via custom .pick UI).
+    await mount.locator('[data-pb-edit="reply"]').click();
+    await editor.waitFor();
+    await editor.locator('[data-pb-param="语气"] .pick').last().click();
+    await page.locator('.pick-pop [role="option"]', { hasText: "正式礼貌" }).click();
+    await editor.locator("[data-pb-ed-save]").click();
+    await editor.waitFor({ state: "hidden" });
+    await mount.locator('[data-pb-edit="reply"]').click();
+    await editor.waitFor();
+    assert.equal(await editor.locator('select[data-pb-param-def="0"]').inputValue(), "正式礼貌");
+    await editor.locator("[data-pb-ed-reset]").click();
+    await editor.waitFor({ state: "hidden" });
+
+    // P1-2: describe-to-configure generates and adds a custom button.
+    await mount.locator("[data-pb-describe-open]").click();
+    const descDlg = page.locator("dialog.pb-import-sheet:has([data-pb-desc-text])");
+    await descDlg.locator("[data-pb-desc-text]").fill("在代码块顶栏加一个预览按钮检查 SQL 性能");
+    await descDlg.locator("[data-pb-desc-local]").click();
+    await descDlg.locator("[data-pb-desc-preview]").waitFor({ state: "visible" });
+    await descDlg.locator("[data-pb-desc-apply]").click();
+    await descDlg.waitFor({ state: "hidden" });
+    assert.equal(await mount.locator("[data-pb-custom-card] [data-pb-item]").count(), 3);
+  }));
+
+test("R1 fixes: streaming SSE preview, Finder fallback, right-click pause+undo, and inbox chip modes", { skip: !playwright }, async () => {
+  await withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    // P1-1: incremental SSE chunk 1 renders BEFORE chunk 2 is released.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      window.__releaseChunk2 = null;
+      window.fetch = (input, init) => {
+        if (input !== "/api/prompt-preview") return orig(input, init);
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode(`event: meta\ndata: {"engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+            controller.enqueue(enc.encode(`event: chunk\ndata: {"delta":"第一段流式到达"}\n\n`));
+            window.__releaseChunk2 = () => {
+              controller.enqueue(enc.encode(`event: chunk\ndata: {"delta":"\\n\\n第二段完成"}\n\n`));
+              controller.enqueue(enc.encode(`event: done\ndata: {"reply":"第一段流式到达\\n\\n第二段完成","engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+              controller.close();
+            };
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+      };
+    });
+    const msg = page.locator("#super-thread .msg.assistant").last();
+    await msg.hover();
+    await msg.getByRole("button", { name: "对比方案" }).click();
+    const dlg = page.locator("dialog.prompt-result-sheet");
+    await dlg.locator(".sheet-body", { hasText: "第一段流式到达" }).waitFor();
+    assert.equal(await dlg.locator(".sheet-body", { hasText: "第二段完成" }).count(), 0);
+    await page.evaluate(() => window.__releaseChunk2());
+    await dlg.locator(".sheet-body", { hasText: "第二段完成" }).waitFor();
+    await dlg.getByRole("button", { name: "关闭" }).click();
+
+    // P1-3: Finder preview without selection falls back to latest untagged main-chat assistant message.
+    await addAssistantEntry(page, "主会话用于 Finder 回退的最新回复");
+    await page.keyboard.press("Control+.");
+    const finder = page.locator("dialog.prompt-finder-sheet");
+    await finder.waitFor();
+    await finder.locator('[data-finder-run="plain"]').click();
+    await dlg.locator(".sheet-body", { hasText: "第一段流式到达" }).waitFor();
+    await page.evaluate(() => window.__releaseChunk2());
+    await dlg.locator(".sheet-body", { hasText: "第二段完成" }).waitFor();
+    await dlg.getByRole("button", { name: "关闭" }).click();
+
+    // P1-2: right-click composer button -> pause + undo restores it.
+    const planBtn = action(page, "#super-composer", "拆方案");
+    await planBtn.click({ button: "right" });
+    const ctx = page.locator(".prompt-btn-ctx-menu");
+    await ctx.waitFor({ state: "visible" });
+    await ctx.locator('[data-pb-ctx="pause"]').click();
+    await planBtn.waitFor({ state: "hidden" });
+    await page.locator(".toast-act").click();
+    await planBtn.waitFor({ state: "visible" });
+  });
+
+  // P1-6: inbox direct-reply 0 buttons, AI draft leading chip, duomu chip writes draft, extension-off restores original chip.
+  await withPage({ width: 1440, height: 900, hash: "#/auto/inbox" }, async (page) => {
+    await page.addStyleTag({ content: ".demo-badge{display:none!important}" });
+    await page.locator('.inbox-row[data-conv="larkx:oc_5"]').click();
+    await page.locator('.conv-card').waitFor();
+    assert.equal(await page.locator('.conv-dock[data-mode="reply"] [data-prompt-button]').count(), 0);
+    await page.locator('[data-conv-mode="ai"]').click();
+    await page.locator('.conv-quick-row[data-conv-quick-mode="ai"] [data-prompt-button="reply"]').waitFor();
+    await page.locator('[data-conv-mode="collie"]').click();
+    const tasksChip = page.locator('.conv-quick-row[data-conv-quick-mode="duomu"] [data-prompt-button="tasks"]');
+    await tasksChip.waitFor();
+    await tasksChip.click();
+    assert.match(await page.inputValue('.conv-dock[data-mode="collie"] [data-conv-input]'), /一句话核心结论/);
+
+    // Disable extension -> duomu quick row restores original "提取待办" chip without dead extension buttons.
+    await page.evaluate(async () => {
+      await fetch("/api/ext/prompt-buttons", { method: "POST", body: JSON.stringify({ enabled: false }) });
+      document.documentElement.classList.add("prompt-buttons-off");
+    });
+    await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+    await page.locator('#pb-panel-mount').waitFor();
+    await page.evaluate(() => { location.hash = "#/auto/inbox"; });
+    await page.locator('.inbox-row[data-conv="larkx:oc_5"]').click();
+    await page.locator('[data-conv-mode="collie"]').click();
+    assert.equal(await page.locator('.conv-quick-row [data-prompt-button]').count(), 0);
+    await page.locator('.conv-quick-row [data-conv-duomu-quick]', { hasText: "提取待办" }).waitFor();
+  });
+});
+
+test("default continue button appears in main and external composers with hover tooltip and draft insert", { skip: !playwright }, async () => {
+  await withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    const cont = action(page, "#super-composer", "是的，继续");
+    await cont.waitFor();
+    await cont.hover();
+    assert.equal(await cont.getAttribute("data-prompt-tip"), "是的，继续");
+    await capture(page, "continue-main-1440");
+    await cont.click();
+    assert.equal(await page.inputValue("#super-input"), "是的，继续");
+  });
+  await withPage({ width: 1440, height: 900, hash: "#/x/cd-2" }, async (page) => {
+    const cont = action(page, "#x-composer", "是的，继续");
+    await cont.waitFor();
+    await cont.hover();
+    assert.equal(await cont.getAttribute("data-prompt-tip"), "是的，继续");
+    await capture(page, "continue-external-1440");
+    await cont.click();
+    assert.equal(await page.inputValue("#x-input"), "是的，继续");
+  });
+});
+
+test("extension settings layout stays overflow-free across 1440/960/390 in light and dark themes", { skip: !playwright }, async () => {
+  for (const width of [1440, 960, 390]) {
+    const mobile = width === 390;
+    for (const theme of ["light", "dark"]) {
+      await withPage({ width, height: mobile ? 844 : 900, mobile, hash: "#/auto/hooks/ext/prompt-buttons" }, async (page) => {
+        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        const mount = page.locator("#pb-panel-mount");
+        await mount.locator("[data-pb-defaults-card]").waitFor();
+        assert.equal(await mount.locator("[data-pb-defaults-card] [data-pb-item]").count(), 16);
+        const metrics = await page.evaluate(() => {
+          const rowActs = [...document.querySelectorAll(".pb-row-acts")].map((el) => ({
+            cw: el.clientWidth, sw: el.scrollWidth,
+          }));
+          const orderBtn = document.querySelector(".pb-order-btns .icon-btn");
+          return {
+            viewport: innerWidth,
+            docWidth: document.documentElement.scrollWidth,
+            maxActsOverflow: Math.max(0, ...rowActs.map((r) => r.sw - r.cw)),
+            orderBtnHeight: orderBtn ? Math.round(orderBtn.getBoundingClientRect().height) : 0,
+          };
+        });
+        assert.equal(metrics.docWidth, metrics.viewport, `doc overflow at ${width}px ${theme}: ${JSON.stringify(metrics)}`);
+        assert.equal(metrics.maxActsOverflow, 0, `pb-row-acts overflow at ${width}px ${theme}: ${JSON.stringify(metrics)}`);
+        if (!mobile) assert.equal(metrics.orderBtnHeight, 32, `desktop order btn should reuse 32px icon-btn, got ${metrics.orderBtnHeight}`);
+        await capture(page, `pb-settings-${width}-${theme}`);
+        if (width === 390 && theme === "light") {
+          // P1-10: long 59-char title truncates on a single line with ellipsis & zero overflow.
+          await mount.locator("[data-pb-new]").click();
+          const editor = page.locator("dialog.pb-editor-sheet");
+          await editor.locator("#pb-ed-label").fill("Very Long Custom Prompt Button Title That Must Truncate Well");
+          await editor.locator("#pb-ed-prompt").fill("Check long title ellipsis");
+          await editor.locator("[data-pb-ed-save]").click();
+          await editor.waitFor({ state: "hidden" });
+          const longName = mount.locator("[data-pb-custom-card] .pb-row-name").first();
+          const box = await longName.evaluate((el) => ({
+            h: Math.round(el.getBoundingClientRect().height),
+            overflow: getComputedStyle(el).textOverflow,
+            docOverflow: document.documentElement.scrollWidth - innerWidth,
+          }));
+          assert.ok(box.h <= 26, `long title should stay single-line, got height=${box.h}`);
+          assert.equal(box.overflow, "ellipsis");
+          assert.equal(box.docOverflow, 0);
+          await longName.scrollIntoViewIfNeeded();
+          await capture(page, "pb-long-label-390-light");
+        }
+        if (width === 1440 && theme === "light") {
+          await mount.locator('[data-pb-edit="reply"]').click();
+          await page.locator("dialog.pb-editor-sheet").waitFor();
+          await capture(page, "pb-editor-1440-light");
+          await page.locator("dialog.pb-editor-sheet [data-pb-ed-close]").first().click();
+          await mount.locator("[data-pb-starters-fold] > summary").click();
+          await mount.locator('[data-pb-starter="pro-pr-summary"]').scrollIntoViewIfNeeded();
+          await capture(page, "pb-starters-1440-light");
+        }
+      });
+    }
+  }
+});
+
+test("R2 P1-2: truncated SSE stream blocks send/copy and offers retry until done arrives", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      let attempt = 0;
+      window.fetch = (input, init) => {
+        if (input !== "/api/prompt-preview") return orig(input, init);
+        attempt++;
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode(`event: meta\ndata: {"engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+            controller.enqueue(enc.encode(`event: chunk\ndata: {"delta":"半截流式内容"}\n\n`));
+            if (attempt >= 2) {
+              controller.enqueue(enc.encode(`event: chunk\ndata: {"delta":"，完整补齐"}\n\n`));
+              controller.enqueue(enc.encode(`event: done\ndata: {"reply":"半截流式内容，完整补齐","engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+            }
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+      };
+    });
+    const msg = page.locator("#super-thread .msg.assistant").last();
+    await msg.hover();
+    await msg.getByRole("button", { name: "对比方案" }).click();
+    const dlg = page.locator("dialog.prompt-result-sheet");
+    await dlg.locator(".pb-preview-warn").waitFor();
+    assert.equal(await dlg.locator('[data-preview-action="send"]').count(), 0);
+    assert.equal(await dlg.locator('[data-preview-action="copy"]').count(), 0);
+    assert.equal(await dlg.locator('[data-preview-action="draft"]').count(), 0);
+    await dlg.locator('[data-preview-action="retry"]').click();
+    await dlg.locator('[data-preview-action="send"]').waitFor();
+    assert.match(await dlg.locator(".sheet-body").innerText(), /完整补齐/);
+    await dlg.locator('[data-preview-action="close"]').click();
+  }));
+
+test("R2 P1-3: composer buttons support direct drag re-docking, invalid drop no-op, and keyboard move", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    const id = await page.evaluate(async () => {
+      const res = await fetch("/api/prompt-buttons", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "save",
+          item: {
+            enabled: true, label: "左侧停靠项", prompt: "执行测试", icon: "zap",
+            tone: "analysis", mode: "draft", show_label: true, mounts: { dock: "left" },
+          },
+        }),
+      });
+      const cfg = await res.json();
+      window.duomuPromptButtons.applyConfig(cfg);
+      return cfg.items.find((x) => x.label === "左侧停靠项").id;
+    });
+    await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+    await page.locator("#pb-panel-mount").waitFor();
+    await page.evaluate(() => { location.hash = "#/collie"; });
+    const leftBtn = page.locator(`#super-composer .prompt-buttons-left [data-prompt-button="${id}"]`);
+    await leftBtn.waitFor();
+    assert.equal(await leftBtn.getAttribute("draggable"), "true");
+
+    // Invalid drop outside composer zones must NOT write config.
+    const savesBefore = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-buttons" && r.body?.action === "save").length);
+    await page.evaluate((btnId) => {
+      const btn = document.querySelector(`#super-composer [data-prompt-button="${btnId}"]`);
+      const dt = new DataTransfer();
+      btn.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      document.body.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      btn.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
+    }, id);
+    await page.waitForTimeout(100);
+    const savesAfterInvalid = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-buttons" && r.body?.action === "save").length);
+    assert.equal(savesAfterInvalid, savesBefore);
+
+    // Direct drag from left dock to top dock moves the button and saves dock="top".
+    await page.evaluate((btnId) => {
+      const btn = document.querySelector(`#super-composer [data-prompt-button="${btnId}"]`);
+      const topDock = document.querySelector("#super-composer .prompt-buttons-dock");
+      const dt = new DataTransfer();
+      btn.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      topDock.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      topDock.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      btn.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
+    }, id);
+    const topBtn = page.locator(`#super-composer .prompt-buttons-dock [data-prompt-button="${id}"]`);
+    await topBtn.waitFor();
+    assert.equal(await page.evaluate((btnId) => window.duomuPromptButtons.item(btnId)?.mounts?.dock, id), "top");
+
+    // Keyboard Alt+ArrowRight moves to right dock, and Shift+F10 opens accessible move menu.
+    await topBtn.focus();
+    await page.keyboard.press("Alt+ArrowRight");
+    const rightBtn = page.locator(`#super-composer .prompt-buttons-right [data-prompt-button="${id}"]`);
+    await rightBtn.waitFor();
+    await rightBtn.focus();
+    await page.keyboard.press("Shift+F10");
+    await page.locator('.prompt-btn-ctx-menu [data-pb-ctx="move-dock"][data-pb-dock="top"]').click();
+    await topBtn.waitFor();
+  }));
+
+test("R2 P1-4 + R3 P1-3/P1-4: Pro Feishu brief/GIF enforce zero pre-selection, media filtering, identity confirm, and uncertain status", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    await page.evaluate(async () => {
+      await fetch("/api/prompt-buttons", { method: "POST", body: JSON.stringify({ action: "add_starter", starter_id: "pro-team-brief", enabled: true }) });
+      const res = await fetch("/api/prompt-buttons", { method: "POST", body: JSON.stringify({ action: "add_starter", starter_id: "pro-gif-intro", enabled: true }) });
+      window.duomuPromptButtons.applyConfig(await res.json());
+    });
+    const msg = await addAssistantEntry(page, "本轮上线已完成。\n\n<!-- duomu:brief.ready -->");
+    await msg.hover();
+    await msg.getByRole("button", { name: "转团队简报发飞书" }).click();
+    // Optional field dialog appears -> confirm to generate preview
+    await page.locator('dialog[open] [data-action="insert"]').click();
+    const dlg = page.locator("dialog.prompt-result-sheet");
+    await dlg.locator(".pb-lark-panel [data-pb-lark-target]").waitFor({ state: "attached" });
+    assert.equal(await dlg.locator('[data-preview-action="send"]').count(), 0);
+
+    // R3 P1-3: zero pre-selection + send disabled until user explicitly selects a recipient + 12px field label.
+    const initState = await page.evaluate(() => {
+      const sel = document.querySelector("dialog.prompt-result-sheet [data-pb-lark-target]");
+      const btn = document.querySelector('dialog.prompt-result-sheet [data-preview-action="lark-confirm"]');
+      const lab = document.querySelector("dialog.prompt-result-sheet .pb-lark-lab");
+      return {
+        value: sel?.value,
+        disabled: btn?.disabled,
+        options: [...(sel?.options || [])].map((o) => ({ value: o.value, text: o.textContent.trim() })),
+        labFontSize: lab ? parseFloat(getComputedStyle(lab).fontSize) : 0,
+      };
+    });
+    assert.equal(initState.value, "", `expected empty initial recipient, got ${JSON.stringify(initState)}`);
+    assert.equal(initState.disabled, true, "send button must be disabled before selecting recipient");
+    assert.ok(initState.labFontSize >= 11.5 && initState.labFontSize <= 12.5, `expected .pb-lark-lab 12-12.5px, got ${initState.labFontSize}`);
+    assert.ok(initState.options.length >= 3, `expected placeholder + >=2 Feishu options, got ${JSON.stringify(initState.options)}`);
+
+    // Explicitly pick the 2nd real recipient via the custom .pick dropdown.
+    const secondOpt = initState.options[2];
+    await dlg.locator(".pb-lark-row .pick").click();
+    await page.locator('.pick-pop [role="option"]', { hasText: secondOpt.text }).click();
+    assert.equal(await dlg.locator('[data-preview-action="lark-confirm"]').isDisabled(), false);
+
+    // Cancel confirmation -> verify confirmation shows recipient + sender identity, ZERO /api/inbox/reply requests!
+    await dlg.locator('[data-preview-action="lark-confirm"]').click();
+    const askDlg = page.locator("dialog[open]:has(#ask-ok)");
+    await askDlg.waitFor();
+    const askText = await askDlg.innerText();
+    assert.ok(askText.includes(secondOpt.text.split(" (")[0]), `confirm missing recipient: ${askText}`);
+    assert.match(askText, /机器人身份|你本人身份/, `confirm missing sender identity: ${askText}`);
+    await page.locator("[data-ask-cancel]").click();
+    const repliesAfterCancel = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/inbox/reply").length);
+    assert.equal(repliesAfterCancel, 0);
+
+    // Confirm send -> POST /api/inbox/reply targets the EXPLICITLY SELECTED 2nd recipient!
+    await dlg.locator('[data-preview-action="lark-confirm"]').click();
+    await page.locator("#ask-ok").click();
+    await dlg.waitFor({ state: "hidden" });
+    const briefSent = await page.evaluate(() =>
+      window.promptTestRequests.find((r) => r.path === "/api/inbox/reply")?.body);
+    assert.equal(briefSent?.id, secondOpt.value, JSON.stringify(briefSent));
+
+    // R3 P1-3 GIF media filtering + zero pre-selection + confirmed attachment send!
+    await msg.hover();
+    await msg.getByRole("button", { name: "制作四幕介绍动图发飞书" }).click();
+    await page.locator('dialog[open] [data-action="insert"]').click();
+    await dlg.locator(".pb-gif-preview").waitFor();
+    const gifInit = await page.evaluate(() => {
+      const sel = document.querySelector("dialog.prompt-result-sheet [data-pb-lark-target]");
+      const btn = document.querySelector('dialog.prompt-result-sheet [data-preview-action="lark-confirm"]');
+      return {
+        value: sel?.value,
+        disabled: btn?.disabled,
+        options: [...(sel?.options || [])].map((o) => ({ value: o.value, text: o.textContent.trim() })),
+      };
+    });
+    assert.equal(gifInit.value, "", "GIF recipient must start unselected");
+    assert.equal(gifInit.disabled, true, "GIF send must stay disabled until recipient is chosen");
+    // Text-only Feishu chat ("日常同步" has send_media="none" in demo.js) appears for text brief, MUST be excluded for GIF!
+    assert.equal(initState.options.some((o) => /日常同步/.test(o.text)), true, "expected text-only chat 日常同步 in text brief options");
+    assert.equal(gifInit.options.some((o) => /日常同步/.test(o.text)), false, `text-only chat leaked into GIF targets: ${JSON.stringify(gifInit.options)}`);
+    await capture(page, "r4-lark-gif-unselected-1440");
+
+    // Pick the 2nd media-capable Feishu chat explicitly and confirm!
+    const gifSecond = gifInit.options[2];
+    await dlg.locator(".pb-lark-row .pick").click();
+    await page.locator('.pick-pop [role="option"]', { hasText: gifSecond.text }).click();
+    await dlg.locator('[data-preview-action="lark-confirm"]').click();
+    await page.locator("#ask-ok").click();
+    await dlg.waitFor({ state: "hidden" });
+    const gifSent = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/inbox/reply").at(-1)?.body);
+    assert.equal(gifSent?.id, gifSecond.value, JSON.stringify(gifSent));
+    assert.ok(gifSent?.files?.length === 1 && gifSent.files[0].mime === "image/gif", JSON.stringify(gifSent));
+
+    // R3 P1-4: state="uncertain" must NEVER report "已发送" and must lock against re-submit.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      window.__uncertainCalls = 0;
+      window.fetch = (input, init) => {
+        if (input === "/api/inbox/reply") {
+          window.__uncertainCalls++;
+          return Promise.resolve(new Response(JSON.stringify({
+            ok: true, ref: "out-uncertain-1", state: "uncertain", reason: "飞书回执超时，结果待确认",
+          }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        }
+        return orig(input, init);
+      };
+    });
+    await msg.hover();
+    await msg.getByRole("button", { name: "转团队简报发飞书" }).click();
+    await page.locator('dialog[open] [data-action="insert"]').click();
+    await dlg.locator(".pb-lark-row .pick").click();
+    await page.locator('.pick-pop [role="option"]', { hasText: secondOpt.text }).click();
+    await dlg.locator('[data-preview-action="lark-confirm"]').click();
+    await page.locator("#ask-ok").click();
+    await dlg.locator('[data-pb-lark-uncertain="1"]').waitFor();
+    const uncertainState = await page.evaluate(() => ({
+      warn: document.querySelector('[data-pb-lark-uncertain="1"]')?.textContent || "",
+      toast: document.querySelector("#toast")?.textContent || "",
+      sendDisabled: document.querySelector('dialog.prompt-result-sheet [data-preview-action="lark-confirm"]')?.disabled,
+      calls: window.__uncertainCalls,
+    }));
+    assert.match(uncertainState.warn, /飞书回执超时|未确认/);
+    assert.equal(/已发送|已以机器人身份发送/.test(uncertainState.toast), false, `uncertain must never claim sent: ${uncertainState.toast}`);
+    assert.equal(uncertainState.sendDisabled, true, "send button must remain locked after uncertain delivery");
+    assert.equal(uncertainState.calls, 1);
+    await dlg.locator('[data-preview-action="close"]').click();
+  }));
+
+test("R2 P1-6: GitHub issue dock hot-syncs on revision push while preserving draft and focus", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/auto/inbox" }, async (page) => {
+    await page.addStyleTag({ content: ".demo-badge{display:none!important}" });
+    await page.locator('[data-inbox-channel="github"]:visible').first().click();
+    await page.locator('[data-gh-item="example/shop-api/pulls/412"]').click();
+    await page.locator('[data-gh-mode="collie"]').click();
+    const ghInput = page.locator("[data-gh-input]");
+    await ghInput.fill("保留中的 GitHub 草稿");
+    await ghInput.focus();
+    await page.locator('.pb-gh-dock-slot [data-prompt-button="pr"]').waitFor();
+
+    // Disable `pr` remotely and push new revision through SSE/API refresh.
+    await page.evaluate(async () => {
+      await fetch("/api/prompt-buttons", { method: "POST", body: JSON.stringify({ action: "toggle", id: "pr", enabled: false }) });
+    });
+    // Trigger revision notification by pushing an SSE super_state event with higher prompt_buttons_rev.
+    await page.evaluate(() => {
+      const sse = window.promptTestStreams.find((s) => s.path === "/api/events" && s.readyState === 1);
+      if (sse) {
+        sse.emit("message", JSON.stringify({ type: "super", prompt_buttons_rev: 99 }));
+      }
+    });
+    // Wait for pr button to disappear in place without wiping draft or focus!
+    await page.locator('.pb-gh-dock-slot [data-prompt-button="pr"]').waitFor({ state: "detached" });
+    assert.equal(await ghInput.inputValue(), "保留中的 GitHub 草稿");
+    assert.equal(await page.evaluate(() => document.activeElement?.hasAttribute("data-gh-input")), true);
+  }));
+
+test("R2 P1-7 + R3 P1-7: main-session latest-reply and Finder strictly isolate from other topics even when main has zero replies", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    await page.evaluate(async () => {
+      const res = await fetch("/api/prompt-buttons", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "save",
+          item: {
+            enabled: true, label: "复核主会话最新", prompt: "只读核对最新回复", icon: "circle-check",
+            tone: "review", mode: "preview", input_source: "latest",
+            mounts: { dock: "top", session_scope: "main" },
+          },
+        }),
+      });
+      window.duomuPromptButtons.applyConfig(await res.json());
+    });
+    await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+    await page.locator("#pb-panel-mount").waitFor();
+    await page.evaluate(() => { location.hash = "#/collie"; });
+
+    // Case 1 (R3 P1-7): Main timeline has ONLY topic-tagged entries and ZERO untagged main-session replies.
+    await page.evaluate(async () => {
+      const sse = window.promptTestStreams.find((s) => s.path === "/api/events" && s.readyState === 1);
+      const snap = await (await fetch("/api/super")).json();
+      snap.entries = [{
+        id: "e-only-topic-1", role: "collie", kind: "reply", topic: "isolated-topic-x",
+        at: new Date().toISOString(), text: "绝不可泄漏的其它话题正文",
+      }];
+      sse.emit("message", JSON.stringify({ type: "super", ...snap }));
+    });
+    await page.waitForTimeout(120);
+    const prevBefore = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-preview").length);
+    const btn = action(page, "#super-composer", "复核主会话最新");
+    await btn.waitFor();
+    await btn.click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-preview").length), prevBefore,
+      "main-session latest button must NOT leak topic-tagged reply when main has zero untagged replies");
+
+    // Finder on empty main session must also refuse to leak the topic-tagged reply!
+    await page.keyboard.press("Control+.");
+    const finder = page.locator("dialog.prompt-finder-sheet");
+    await finder.waitFor();
+    await finder.locator('[data-finder-run="plain"]').click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-preview").length), prevBefore,
+      "Finder must NOT leak topic-tagged reply when main has zero untagged replies");
+
+    // Case 2: Once main session has its own untagged reply, even a newer topic reply cannot shadow it.
+    await addAssistantEntry(page, "主会话最新回复正文");
+    await page.evaluate(() => {
+      const state = window.promptTestStreams.find((s) => s.path === "/api/events" && s.readyState === 1);
+      if (!state) throw new Error("missing /api/events stream");
+      const topicEntry = {
+        id: "e-topic-newer-999", role: "collie", kind: "reply", topic: "other-topic",
+        at: new Date(Date.now() + 5000).toISOString(), text: "其他话题更晚回复正文",
+      };
+      fetch("/api/super").then((r) => r.json()).then((snap) => {
+        snap.entries = [...(snap.entries || []), topicEntry];
+        state.emit("message", JSON.stringify({ type: "super", ...snap }));
+      });
+    });
+    await page.waitForTimeout(150);
+    await btn.click();
+    await page.locator("dialog.prompt-result-sheet [data-preview-action=copy]").waitFor();
+    const quote = await page.evaluate(() =>
+      window.promptTestRequests.filter((r) => r.path === "/api/prompt-preview").at(-1)?.body?.quote);
+    assert.equal(quote, "主会话最新回复正文");
+    await page.locator("dialog.prompt-result-sheet [data-preview-action=close]").click();
+  }));
+
+test("R2 P1-8: 7 labelled left/right side-dock buttons preserve editable textarea width on 390px and 960px", { skip: !playwright }, async () => {
+  for (const { width, height, mobile, minTa, shot } of [
+    { width: 390, height: 844, mobile: true, minTa: 200, shot: "r3-side-docks-390-light" },
+    { width: 960, height: 900, mobile: false, minTa: 240, shot: "r3-side-docks-960-light" },
+  ]) {
+    await withPage({ width, height, mobile, hash: "#/collie" }, async (page) => {
+      await page.evaluate(async () => {
+        for (let i = 1; i <= 4; i++) {
+          await fetch("/api/prompt-buttons", {
+            method: "POST",
+            body: JSON.stringify({
+              action: "save",
+              item: {
+                enabled: true, label: `左侧按钮${i}号`, prompt: `左侧动作 ${i}`, icon: "zap",
+                tone: "analysis", mode: "draft", show_label: true, mounts: { dock: "left" },
+              },
+            }),
+          });
+        }
+        let lastCfg;
+        for (let i = 1; i <= 3; i++) {
+          const r = await fetch("/api/prompt-buttons", {
+            method: "POST",
+            body: JSON.stringify({
+              action: "save",
+              item: {
+                enabled: true, label: `右侧按钮${i}号`, prompt: `右侧动作 ${i}`, icon: "pencil",
+                tone: "language", mode: "draft", show_label: true, mounts: { dock: "right" },
+              },
+            }),
+          });
+          lastCfg = await r.json();
+        }
+        window.duomuPromptButtons.applyConfig(lastCfg);
+      });
+      await page.evaluate(() => { location.hash = "#/auto/hooks/ext/prompt-buttons"; });
+      await page.locator("#pb-panel-mount").waitFor();
+      await page.evaluate(() => { location.hash = "#/collie"; });
+      await page.locator("#super-composer [data-prompt-button]").first().waitFor();
+
+      const metrics = await page.evaluate(() => {
+        const cbox = document.querySelector("#super-composer .cbox");
+        const wrap = document.querySelector("#super-composer .pb-input-side-wrap");
+        const ta = document.querySelector("#super-input");
+        const btns = [...document.querySelectorAll("#super-composer [data-prompt-button]")];
+        const maxRight = Math.max(0, ...btns.map((b) => Math.round(b.getBoundingClientRect().right)));
+        return {
+          viewport: innerWidth,
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+          cboxOverflow: cbox ? cbox.scrollWidth - cbox.clientWidth : 0,
+          wrapOverflow: wrap ? wrap.scrollWidth - wrap.clientWidth : 0,
+          taWidth: ta ? Math.round(ta.getBoundingClientRect().width) : 0,
+          maxBtnRight: maxRight,
+          visibleCount: btns.length,
+          hasOverflowFinder: !!document.querySelector("#super-composer [data-pb-overflow-finder]"),
+        };
+      });
+      assert.equal(metrics.docOverflow, 0, JSON.stringify(metrics));
+      assert.equal(metrics.cboxOverflow, 0, JSON.stringify(metrics));
+      assert.equal(metrics.wrapOverflow, 0, JSON.stringify(metrics));
+      assert.ok(metrics.taWidth >= minTa, `textarea squeezed at ${width}px: ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.maxBtnRight <= width, `button pushed outside viewport at ${width}px: ${JSON.stringify(metrics)}`);
+      await capture(page, shot);
+      if (mobile) {
+        assert.equal(metrics.hasOverflowFinder, true, `expected +N overflow Finder button on 390px: ${JSON.stringify(metrics)}`);
+        await page.locator("#super-composer [data-pb-overflow-finder]").click();
+        await page.locator("dialog.prompt-finder-sheet[open]").waitFor();
+        await page.locator("dialog.prompt-finder-sheet [data-finder-close]").click();
+      }
+    });
+  }
+});
+
+test("User #t75265: review quotes earlier message natively, waiting UX streams with cancel, and msg-acts UI matches native icons", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/collie" }, async (page) => {
+    await page.locator("#super-thread .msg.assistant").first().waitFor();
+    await page.evaluate(async () => {
+      const snapshot = await (await fetch("/api/super")).json();
+      const source = window.promptTestStreams.find((stream) => stream.path === "/api/events" && stream.readyState === 1);
+      const now = Date.now();
+      source.emit("super", {
+        ...snapshot,
+        pending: [],
+        entries: [
+          ...snapshot.entries,
+          { id: "e90011", role: "collie", at: new Date(now).toISOString(), text: "第一条待挑刺的历史结论" },
+          { id: "e90012", role: "collie", at: new Date(now + 1000).toISOString(), text: "第二条较新的无关结论" },
+        ],
+      });
+    });
+    const earlier = page.locator('#super-thread .msg[data-id="e90011"]');
+    await earlier.waitFor();
+
+    // 1. Clicking "挑刺复核" on an earlier message natively quotes THAT exact earlier message in #re-draft.
+    await earlier.hover();
+    const reviewBtn = earlier.locator('[data-prompt-button="review"]');
+    await reviewBtn.waitFor();
+    await reviewBtn.hover();
+
+    // 2. UI consistency: identical footprint, neutral --bg-2 hover backdrop, data-tip without native title, surface tooltip.
+    const uiMetrics = await page.evaluate(() => {
+      const say = [...document.querySelectorAll("#super-thread .say")].at(-2);
+      const nativeBtn = say.querySelector(".msg-acts > button");
+      const pbBtn = say.querySelector('.msg-acts [data-prompt-button="review"]');
+      const nr = nativeBtn.getBoundingClientRect();
+      const pr = pbBtn.getBoundingClientRect();
+      const afterBg = getComputedStyle(pbBtn, "::after").backgroundColor;
+      return {
+        nw: Math.round(nr.width), nh: Math.round(nr.height),
+        pw: Math.round(pr.width), ph: Math.round(pr.height),
+        pbHasTitle: pbBtn.hasAttribute("title"),
+        pbDataTip: pbBtn.getAttribute("data-tip"),
+        afterBg,
+      };
+    });
+    assert.equal(uiMetrics.pw, uiMetrics.nw, JSON.stringify(uiMetrics));
+    assert.equal(uiMetrics.ph, uiMetrics.nh, JSON.stringify(uiMetrics));
+    assert.equal(uiMetrics.pbHasTitle, false, `must not set native title when data-tip is used: ${JSON.stringify(uiMetrics)}`);
+    assert.equal(uiMetrics.pbDataTip, "挑刺复核");
+    assert.notEqual(uiMetrics.afterBg, "rgb(17, 17, 17)", `tooltip must use surface style, not black: ${JSON.stringify(uiMetrics)}`);
+
+    await reviewBtn.click();
+    await page.locator("#re-draft:not([hidden])").waitFor();
+    const reDraftText = await page.locator("#re-draft").innerText();
+    assert.ok(reDraftText.includes("第一条待挑刺的历史结论"), `expected earlier message quoted, got: ${reDraftText}`);
+    assert.equal(reDraftText.includes("第二条较新的无关结论"), false, `quoted wrong message: ${reDraftText}`);
+    await page.locator("#re-draft button").click();
+
+    // 3. Waiting UX: immediate spinner + elapsed timer + model meta + cancelable before first chunk, then live streaming status.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      window.__releaseFirst = null;
+      window.__releaseEnd = null;
+      window.fetch = (input, init) => {
+        if (input !== "/api/prompt-preview") return orig(input, init);
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode(`event: meta\ndata: {"engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+            window.__releaseFirst = () => {
+              controller.enqueue(enc.encode(`event: chunk\ndata: {"delta":"首字立即到达"}\n\n`));
+            };
+            window.__releaseEnd = () => {
+              controller.enqueue(enc.encode(`event: done\ndata: {"reply":"首字立即到达","engine":"small-model","model":"mini-fast","fallback":false}\n\n`));
+              controller.close();
+            };
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
+      };
+    });
+    await earlier.hover();
+    await earlier.locator('[data-prompt-button="plain"]').click();
+    const dlg = page.locator("dialog.prompt-result-sheet[open]");
+    await dlg.locator(".pb-preview-loading .pb-spin").waitFor();
+    await dlg.locator(".prompt-result-meta", { hasText: "mini-fast" }).waitFor();
+    const cancelBtnH = await dlg.locator('[data-preview-action="close"]').last().evaluate((el) => Math.round(el.getBoundingClientRect().height));
+    assert.ok(cancelBtnH >= 32 && cancelBtnH <= 36, `expected standard sheet .btn height ~34px, got ${cancelBtnH}`);
+
+    await page.evaluate(() => window.__releaseFirst());
+    await dlg.locator(".pb-stream-status").waitFor();
+    await dlg.locator(".sheet-body", { hasText: "首字立即到达" }).waitFor();
+    await page.evaluate(() => window.__releaseEnd());
+    await dlg.locator('[data-preview-action="copy"]').waitFor();
+    await dlg.locator('[data-preview-action="close"]').first().click();
+  }));
+
+test("R5 P1-3 & P2-1: 390px auto-select status fits inside card and obeys backend active_engine/fallback_reason", { skip: !playwright }, () =>
+  withPage({ width: 390, height: 844, hash: "#/auto/hooks/ext/prompt-buttons" }, async (page) => {
+    await page.locator("[data-pb-prefs-card]").waitFor();
+    // Case A (P1-3): Small Model ready -> select "自动优选" at 390px and assert zero horizontal clipping inside card.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      let mode = "";
+      let readyMode = true;
+      window.__setMockReady = (v) => { readyMode = v; };
+      window.fetch = async (input, init) => {
+        if (input === "/api/prompt-buttons") {
+          const res = await orig(input, init);
+          const data = await res.json();
+          if (init?.method === "POST" && init?.body) {
+            const b = JSON.parse(init.body);
+            if (b.action === "set_prefs" && typeof b.preview_engine === "string") mode = b.preview_engine;
+          }
+          const provider = readyMode
+            ? { id: "p-ready", name: "MiniMax", default_model: "mini-fast", models: ["mini-fast"], has_api_key: true }
+            : { id: "p-nomodel", name: "EmptyProvider", default_model: "", models: [], has_api_key: true };
+          const active = (mode === "auto" || mode === "small-model") && readyMode ? "small-model" : "router";
+          const fallback = (mode === "auto" || mode === "small-model") && !readyMode ? "small_model_unconfigured" : "";
+          data.preview_engine = mode;
+          data.preview_status = {
+            small_model_enabled: true,
+            active_engine: active,
+            fallback_reason: fallback,
+            providers: [provider],
+          };
+          return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return orig(input, init);
+      };
+    });
+
+    await page.locator('[data-pb-engine="auto"]').click();
+    await page.locator('[data-pb-engine="auto"].on').waitFor();
+    const readyBounds = await page.evaluate(() => {
+      const card = document.querySelector("[data-pb-prefs-card]");
+      const sub = card.querySelector(".pb-pref-sub");
+      const cr = card.getBoundingClientRect();
+      const children = [...sub.children].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { tag: el.tagName, cls: el.className, text: el.textContent.trim(), width: Math.round(r.width), right: Math.round(r.right), cardRight: Math.round(cr.right), overflow: Math.round(r.right - cr.right) };
+      });
+      return { cardW: Math.round(cr.width), docOverflow: document.documentElement.scrollWidth - window.innerWidth, children };
+    });
+    assert.equal(readyBounds.docOverflow, 0, JSON.stringify(readyBounds));
+    for (const c of readyBounds.children) {
+      assert.ok(c.overflow <= 1, `P1-3 FAIL: element clipped past 390px card right edge: ${JSON.stringify(c)}`);
+    }
+
+    // Case B (P2-1): Provider has API key ONLY (no default_model and empty models[]) -> backend reports router + small_model_unconfigured.
+    await page.evaluate(() => window.__setMockReady(false));
+    await page.locator('[data-pb-engine=""]').click();
+    await page.locator('[data-pb-engine=""].on').waitFor();
+    await page.locator('[data-pb-engine="auto"]').click();
+    await page.locator('[data-pb-engine="auto"].on').waitFor();
+    const unconf = await page.evaluate(() => {
+      const card = document.querySelector("[data-pb-prefs-card]");
+      const sub = card.querySelector(".pb-pref-sub");
+      const cr = card.getBoundingClientRect();
+      return {
+        text: sub.innerText.trim(),
+        hasOkPill: !!sub.querySelector(".pill.ok"),
+        hasGoLink: !!sub.querySelector('a[href="#/auto/hooks/ext/small-model"]'),
+        maxOverflow: Math.max(0, ...[...sub.children].map((el) => Math.round(el.getBoundingClientRect().right - cr.right))),
+      };
+    });
+    assert.equal(unconf.hasOkPill, false, `P2-1 FAIL: must not show ok pill when backend active_engine=router: ${JSON.stringify(unconf)}`);
+    assert.equal(/已检测到可用小模型|小模型可用/.test(unconf.text), false, `P2-1 FAIL: misleading ready copy: ${JSON.stringify(unconf)}`);
+    assert.equal(unconf.hasGoLink, true, `P2-1 FAIL: expected link to small-model config: ${JSON.stringify(unconf)}`);
+    assert.ok(unconf.maxOverflow <= 1, `P1-3 FAIL: unconfigured auto status clipped at 390px: ${JSON.stringify(unconf)}`);
+
+    // Case C (R6 P2): Provider has key + saved explicit preview_model, empty default_model & models[] ->
+    // backend reports active_engine="small-model", fallback_reason="". UI MUST trust server state, not claim fallback.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      let mode = "";
+      window.fetch = async (input, init) => {
+        if (input === "/api/prompt-buttons") {
+          const res = await orig(input, init);
+          const data = await res.json();
+          if (init?.method === "POST" && init?.body) {
+            const b = JSON.parse(init.body);
+            if (b.action === "set_prefs" && typeof b.preview_engine === "string") mode = b.preview_engine;
+          }
+          data.preview_engine = mode;
+          data.preview_provider_id = "p-saved";
+          data.preview_model = "explicit-saved-model";
+          data.preview_status = {
+            small_model_enabled: true,
+            active_engine: mode === "auto" || mode === "small-model" ? "small-model" : "router",
+            fallback_reason: "",
+            providers: [{ id: "p-saved", name: "SavedProvider", default_model: "", models: [], has_api_key: true }],
+          };
+          return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return orig(input, init);
+      };
+    });
+    await page.locator('[data-pb-engine=""]').click();
+    await page.locator('[data-pb-engine=""].on').waitFor();
+    await page.locator('[data-pb-engine="auto"]').click();
+    await page.locator('[data-pb-engine="auto"].on').waitFor();
+    const savedExplicit = await page.evaluate(() => {
+      const sub = document.querySelector("[data-pb-prefs-card] .pb-pref-sub");
+      return {
+        text: sub?.innerText?.trim() || "",
+        pillText: sub?.querySelector(".pill")?.textContent?.trim() || "",
+        hasOkPill: !!sub?.querySelector(".pill.ok"),
+        hasGoLink: !!sub?.querySelector('a[href="#/auto/hooks/ext/small-model"]'),
+      };
+    });
+    assert.equal(savedExplicit.hasOkPill, true, `R6 P2 FAIL: expected ok pill when backend active_engine=small-model: ${JSON.stringify(savedExplicit)}`);
+    assert.equal(savedExplicit.pillText, "小模型可用", `R6 P2 FAIL: pill must report ready, not fallback: ${JSON.stringify(savedExplicit)}`);
+    assert.equal(savedExplicit.hasGoLink, false, `R6 P2 FAIL: must not show fallback config link when backend active_engine=small-model: ${JSON.stringify(savedExplicit)}`);
+    assert.equal(/尚未配置/.test(savedExplicit.text), false, `R6 P2 FAIL: falsely reported unconfigured: ${JSON.stringify(savedExplicit)}`);
+
+    // Case D (R7 P2): Provider model list updated to non-empty [replacement-model] and no longer contains saved-model.
+    // Backend picks replacement-model; UI MUST NOT append stale saved-model as selected and must reflect replacement-model / fallback.
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window);
+      let mode = "";
+      window.fetch = async (input, init) => {
+        if (input === "/api/prompt-buttons") {
+          const res = await orig(input, init);
+          const data = await res.json();
+          if (init?.method === "POST" && init?.body) {
+            const b = JSON.parse(init.body);
+            if (b.action === "set_prefs" && typeof b.preview_engine === "string") mode = b.preview_engine;
+          }
+          data.preview_engine = mode;
+          data.preview_provider_id = "p-replaced";
+          data.preview_model = "saved-model";
+          data.preview_status = {
+            small_model_enabled: true,
+            active_engine: mode === "auto" || mode === "small-model" ? "small-model" : "router",
+            fallback_reason: "",
+            providers: [{ id: "p-replaced", name: "ReplacedProvider", default_model: "replacement-model", models: ["replacement-model"], has_api_key: true }],
+          };
+          return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return orig(input, init);
+      };
+    });
+    await page.locator('[data-pb-engine="small-model"]').click();
+    await page.locator('[data-pb-engine="small-model"].on').waitFor();
+    const staleModelView = await page.evaluate(() => {
+      const card = document.querySelector("[data-pb-prefs-card]");
+      const sub = card.querySelector(".pb-pref-sub");
+      const cr = card.getBoundingClientRect();
+      const sel = sub?.querySelector('select[data-pb-pref="preview_model"]');
+      const options = sel ? [...sel.options].map((o) => o.value) : [];
+      const note = sub?.querySelector(".pb-pref-note")?.textContent?.trim() || "";
+      return {
+        selectedValue: sel ? sel.value : null,
+        options,
+        note,
+        maxOverflow: Math.max(0, ...[...(sub?.children || [])].map((el) => Math.round(el.getBoundingClientRect().right - cr.right))),
+      };
+    });
+    assert.equal(staleModelView.options.includes("saved-model"), false, `R7 P2 FAIL: stale removed model must not appear as selectable option: ${JSON.stringify(staleModelView)}`);
+    assert.equal(staleModelView.selectedValue, "replacement-model", `R7 P2 FAIL: UI must select effective replacement-model: ${JSON.stringify(staleModelView)}`);
+    assert.ok(staleModelView.note.includes("saved-model") && staleModelView.note.includes("replacement-model"), `R7 P2 FAIL: expected fallback explanation note: ${JSON.stringify(staleModelView)}`);
+    assert.ok(staleModelView.maxOverflow <= 1, `R7 P2 FAIL: stale model note clipped at 390px: ${JSON.stringify(staleModelView)}`);
   }));

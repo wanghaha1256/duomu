@@ -1,7 +1,9 @@
 package duomu
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -319,6 +321,406 @@ func (sm *smallModelHost) callProtocol(ctx context.Context, call smallModelCall)
 		return "", &smallModelCallError{message: scrubSmallModelSecrets(err.Error(), apiKey, proxyURL), failure: failure}
 	}
 	return text, nil
+}
+
+// callProtocolStream invokes the small-model upstream with streaming enabled
+// and delivers text deltas incrementally via onDelta. If onDelta returns a
+// non-nil error (e.g. downstream SSE client disconnected) or ctx is cancelled,
+// reading stops immediately.
+func (sm *smallModelHost) callProtocolStream(ctx context.Context, call smallModelCall, onDelta func(string) error) (reply string, retErr error) {
+	proto, baseURL, proxyURL, machine := call.proto, call.baseURL, call.proxyURL, call.machine
+	apiKey, model, sysPrompt, userPrompt, maxTokens := call.apiKey, call.model, call.sysPrompt, call.userPrompt, call.maxTokens
+	defer func() {
+		if retErr == nil || errors.Is(retErr, context.Canceled) || errors.Is(retErr, context.DeadlineExceeded) {
+			return
+		}
+		var callErr *smallModelCallError
+		if errors.As(retErr, &callErr) {
+			cp := *callErr
+			cp.message = scrubSmallModelSecrets(cp.message, apiKey, proxyURL)
+			retErr = &cp
+			return
+		}
+		if errors.Is(retErr, errSmallModelTruncated) {
+			msg := strings.TrimPrefix(retErr.Error(), errSmallModelTruncated.Error()+": ")
+			retErr = fmt.Errorf("%w: %s", errSmallModelTruncated, scrubSmallModelSecrets(msg, apiKey, proxyURL))
+			return
+		}
+		retErr = errors.New(scrubSmallModelSecrets(retErr.Error(), apiKey, proxyURL))
+	}()
+	endpoint, err := smallModelEndpointURL(baseURL, proto)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(model) == "" {
+		return "", errors.New("模型名称不能为空")
+	}
+	if maxTokens <= 0 {
+		maxTokens = 160
+	}
+
+	var payload map[string]any
+	switch proto {
+	case smallModelProtoOpenAIChat:
+		payload = map[string]any{
+			"model": model,
+			"messages": []map[string]string{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": userPrompt},
+			},
+			"max_tokens": maxTokens,
+			"stream":     true,
+		}
+	case smallModelProtoOpenAIResponses:
+		payload = map[string]any{
+			"model":             model,
+			"instructions":      sysPrompt,
+			"input":             userPrompt,
+			"max_output_tokens": maxTokens,
+			"stream":            true,
+		}
+	case smallModelProtoAnthropicMessages:
+		payload = map[string]any{
+			"model":      model,
+			"system":     sysPrompt,
+			"messages":   []map[string]string{{"role": "user", "content": userPrompt}},
+			"max_tokens": maxTokens,
+			"stream":     true,
+		}
+	default:
+		return "", fmt.Errorf("不支持的协议类型 %q", proto)
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", errors.New(scrubSmallModelSecrets(err.Error(), apiKey, proxyURL))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if proto == smallModelProtoAnthropicMessages {
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
+		}
+	} else if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := sm.doHTTP(req, proxyURL, machine)
+	if err != nil {
+		return "", smallModelTransportError(err, apiKey, proxyURL)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, smallModelMaxRespBytes))
+		upstream := &smallModelCallError{
+			message: fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode), httpStatus: resp.StatusCode,
+		}
+		snippet := strings.TrimSpace(clip(scrubSmallModelSecrets(string(raw), apiKey, proxyURL), 240))
+		if snippet != "" {
+			upstream.message += ": " + snippet
+		}
+		return "", upstream
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "text/event-stream") {
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, smallModelMaxRespBytes))
+		if rerr != nil {
+			return "", smallModelTransportError(rerr, apiKey, proxyURL)
+		}
+		text, perr := parseSmallModelReply(proto, raw, call.responseDetails)
+		if perr != nil {
+			return "", &smallModelCallError{message: scrubSmallModelSecrets(perr.Error(), apiKey, proxyURL), failure: smallModelCallInvalidReply}
+		}
+		if text != "" && onDelta != nil {
+			if werr := onDelta(text); werr != nil {
+				return text, werr
+			}
+		}
+		return text, nil
+	}
+
+	reader := bufio.NewReaderSize(io.LimitReader(resp.Body, smallModelMaxRespBytes), 16*1024)
+	var full strings.Builder
+	var eventName string
+	var dataLines []string
+	var completed bool
+	var streamErr error
+	var streamState smallModelStreamState
+
+	dispatch := func() error {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return nil
+		}
+		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		evName := eventName
+		eventName = ""
+		dataLines = nil
+		if data == "" {
+			return nil
+		}
+		if data == "[DONE]" {
+			if proto == smallModelProtoOpenAIChat {
+				if err := streamState.finishError(proto); err != nil {
+					streamErr = err
+					return streamErr
+				}
+				completed = true
+			}
+			return nil
+		}
+		delta, done, perr := parseSmallModelStreamEvent(proto, evName, []byte(data), &streamState)
+		if delta != "" {
+			full.WriteString(delta)
+			if onDelta != nil {
+				if werr := onDelta(delta); werr != nil {
+					return werr
+				}
+			}
+		}
+		if perr != nil {
+			cause := error(nil)
+			msg := perr.Error()
+			if errors.Is(perr, errSmallModelTruncated) {
+				cause = errSmallModelTruncated
+				msg = strings.TrimPrefix(msg, errSmallModelTruncated.Error()+": ")
+			}
+			streamErr = &smallModelCallError{
+				message: scrubSmallModelSecrets(msg, apiKey, proxyURL),
+				failure: smallModelCallInvalidReply,
+				cause:   cause,
+			}
+			return streamErr
+		}
+		if done {
+			completed = true
+		}
+		return nil
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return full.String(), ctx.Err()
+		}
+		line, rerr := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if err := dispatch(); err != nil {
+					return full.String(), err
+				}
+				if completed {
+					break
+				}
+			} else if strings.HasPrefix(trimmed, "event:") {
+				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			} else if strings.HasPrefix(trimmed, "data:") {
+				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				if err := dispatch(); err != nil {
+					return full.String(), err
+				}
+				break
+			}
+			return full.String(), smallModelTransportError(rerr, apiKey, proxyURL)
+		}
+	}
+	if streamErr != nil {
+		return full.String(), streamErr
+	}
+	if !completed {
+		if err := streamState.finishError(proto); err != nil {
+			return full.String(), err
+		}
+		return full.String(), &smallModelCallError{message: "流式响应未收到结束信号（已中断）", failure: smallModelCallInvalidReply}
+	}
+	text := strings.TrimSpace(full.String())
+	if text == "" {
+		return "", &smallModelCallError{message: "流式响应未返回有效文本", failure: smallModelCallInvalidReply}
+	}
+	return text, nil
+}
+
+var errSmallModelTruncated = errors.New("model_response_truncated")
+
+type smallModelStreamState struct {
+	finishReason string
+	stopReason   string
+}
+
+func smallModelTruncationErr(reason string) error {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	switch r {
+	case "length", "max_tokens", "max_output_tokens", "model_context_window_exceeded":
+		return fmt.Errorf("%w: 生成未完成（达到长度上限被截断），请重试或缩短输入后继续", errSmallModelTruncated)
+	case "content_filter", "refusal":
+		return fmt.Errorf("%w: 生成未完成（内容触发安全策略被截断）", errSmallModelTruncated)
+	case "incomplete", "cancelled", "canceled", "failed", "pause_turn", "tool_calls", "tool_use", "function_call":
+		return fmt.Errorf("%w: 生成未完成（模型异常中止：%s）", errSmallModelTruncated, r)
+	default:
+		return fmt.Errorf("%w: 生成未完成（模型异常中止）", errSmallModelTruncated)
+	}
+}
+
+func (st *smallModelStreamState) finishError(proto string) error {
+	switch proto {
+	case smallModelProtoOpenAIChat:
+		if st.finishReason != "" && st.finishReason != "stop" {
+			return &smallModelCallError{
+				message: strings.TrimPrefix(smallModelTruncationErr(st.finishReason).Error(), errSmallModelTruncated.Error()+": "),
+				failure: smallModelCallInvalidReply,
+				cause:   errSmallModelTruncated,
+			}
+		}
+	case smallModelProtoAnthropicMessages:
+		if st.stopReason != "" && st.stopReason != "end_turn" && st.stopReason != "stop_sequence" {
+			return &smallModelCallError{
+				message: strings.TrimPrefix(smallModelTruncationErr(st.stopReason).Error(), errSmallModelTruncated.Error()+": "),
+				failure: smallModelCallInvalidReply,
+				cause:   errSmallModelTruncated,
+			}
+		}
+	}
+	return nil
+}
+
+func parseSmallModelStreamEvent(proto, eventName string, raw []byte, state *smallModelStreamState) (delta string, done bool, err error) {
+	if state == nil {
+		state = &smallModelStreamState{}
+	}
+	switch proto {
+	case smallModelProtoOpenAIChat:
+		var ev struct {
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(raw, &ev) != nil {
+			return "", false, nil
+		}
+		if ev.Error != nil && strings.TrimSpace(ev.Error.Message) != "" {
+			return "", false, errors.New(strings.TrimSpace(ev.Error.Message))
+		}
+		if len(ev.Choices) > 0 {
+			ch := ev.Choices[0]
+			reason := strings.TrimSpace(ch.FinishReason)
+			if reason != "" {
+				state.finishReason = reason
+				if reason == "stop" {
+					return ch.Delta.Content, true, nil
+				}
+				return ch.Delta.Content, false, smallModelTruncationErr(reason)
+			}
+			return ch.Delta.Content, false, nil
+		}
+	case smallModelProtoOpenAIResponses:
+		var ev struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Response *struct {
+				Status string `json:"status"`
+				Error  *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(raw, &ev) != nil {
+			return "", false, nil
+		}
+		t := cmp.Or(ev.Type, eventName)
+		switch t {
+		case "response.output_text.delta":
+			return ev.Delta, false, nil
+		case "response.completed":
+			if ev.Response != nil {
+				if ev.Response.IncompleteDetails != nil && strings.TrimSpace(ev.Response.IncompleteDetails.Reason) != "" {
+					return "", false, smallModelTruncationErr(strings.TrimSpace(ev.Response.IncompleteDetails.Reason))
+				}
+				if ev.Response.Status != "" && ev.Response.Status != "completed" {
+					return "", false, smallModelTruncationErr(ev.Response.Status)
+				}
+			}
+			return "", true, nil
+		case "response.incomplete":
+			reason := ""
+			if ev.Response != nil && ev.Response.IncompleteDetails != nil {
+				reason = strings.TrimSpace(ev.Response.IncompleteDetails.Reason)
+			}
+			if reason == "" {
+				reason = "incomplete"
+			}
+			return "", false, smallModelTruncationErr(reason)
+		case "response.failed", "error":
+			msg := ""
+			if ev.Error != nil {
+				msg = ev.Error.Message
+			}
+			if msg == "" && ev.Response != nil && ev.Response.Error != nil {
+				msg = ev.Response.Error.Message
+			}
+			return "", false, errors.New(cmp.Or(strings.TrimSpace(msg), "模型流式响应失败"))
+		}
+	case smallModelProtoAnthropicMessages:
+		var ev struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type       string `json:"type"`
+				Text       string `json:"text"`
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &ev) != nil {
+			return "", false, nil
+		}
+		t := cmp.Or(ev.Type, eventName)
+		switch t {
+		case "content_block_delta":
+			if ev.Delta.Type == "text_delta" {
+				return ev.Delta.Text, false, nil
+			}
+		case "message_delta":
+			if reason := strings.TrimSpace(ev.Delta.StopReason); reason != "" {
+				state.stopReason = reason
+			}
+		case "message_stop":
+			if state.stopReason != "" && state.stopReason != "end_turn" && state.stopReason != "stop_sequence" {
+				return "", false, smallModelTruncationErr(state.stopReason)
+			}
+			return "", true, nil
+		case "error":
+			msg := ""
+			if ev.Error != nil {
+				msg = ev.Error.Message
+			}
+			return "", false, errors.New(cmp.Or(strings.TrimSpace(msg), "Anthropic 流式响应失败"))
+		}
+	}
+	return "", false, nil
 }
 
 func parseSmallModelReply(proto string, raw []byte, details *smallModelResponseDetails) (string, error) {

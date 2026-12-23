@@ -147,7 +147,7 @@
     function md(src, { session = false, rich = false, copyCode = session, shareBlocks = false, sourceLines = false, relativeFiles = false, fileImage = null, cwd = "", workers = [], stream = "", streamId = "" } = {}) {
       rich = rich && !externalContent ? window.duomuRichContent : null;
       const source = String(src || "");
-      const text = shareBlocks ? (window.duomuPromptButtons?.stripPlanMarker(source) ?? source) : source;
+      const text = shareBlocks ? (window.duomuPromptButtons?.stripAllMarkers?.(source) ?? window.duomuPromptButtons?.stripPlanMarker?.(source) ?? source) : source;
       if ((sourceLines || fileImage) && !session) return mdRender(text, { rich, relativeFiles, sourceLines, fileImage, copyCode, shareBlocks });
       const opts = { session, rich, relativeFiles, copyCode, shareBlocks, cwd, workers };
       const lang = globalThis.DuomuI18n?.getLang?.() || "zh";
@@ -227,7 +227,7 @@
           const shareButton = shareBlocks ? `<button type="button" class="md-code-share" data-share-block="code" data-i18n-title="shareCard.codeModalTitle" data-i18n-aria="shareCard.codeModalTitle" aria-label="${esc(shareLabel)}" title="${esc(shareLabel)}">${shareIcon}<span data-i18n="shareCard.blockExport">${tx("shareCard.blockExport", "出图")}</span></button>` : "";
           const copyButton = copyCode ? `<button type="button" class="md-code-copy" aria-label="${esc(tx("md.copyCodeAria", "复制代码"))}">${window.duomuIcons?.svg("copy") || ""}<span>${tx("common.copy", "复制")}</span></button>` : "";
           const { stats, body } = rich ? rich.codeBlock(raw, lang?.id, codePre) : { stats: "", body: codePre(raw) };
-          blocks.push(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${esc(label)}</span>${stats}<span class="md-code-acts">${shareButton}${copyButton}${shareBlocks ? window.duomuPromptButtons?.buttons(["code"], "code") || "" : ""}</span></div>${body}</div>`);
+          blocks.push(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${esc(label)}</span>${stats}<span class="md-code-acts" title="">${shareButton}${copyButton}${shareBlocks ? window.duomuPromptButtons?.buttons(window.duomuPromptButtons.codeActions?.() ?? ["code"], "code") || "" : ""}</span></div>${body}</div>`);
         } else blocks.push(codePre(raw));
         return `\u0000${blocks.length - 1}\u0000`;
       };
@@ -496,10 +496,20 @@
         }
         return n;
       });
+      let detailsDepth = 0;
       for (let li = 0; li < lines.length; li++) {
         const line = lines[li], n = source[li];
         let m;
-        if (details?.has(li)) { flushPara(); flushList(); out.push(details.get(li)); continue; }
+        if (details?.has(li)) {
+          flushPara(); flushList();
+          const chunk = details.get(li);
+          if (chunk) {
+            out.push(chunk);
+            detailsDepth += (chunk.match(/<details\b/gi) || []).length;
+            detailsDepth = Math.max(0, detailsDepth - (chunk.match(/<\/details>/gi) || []).length);
+          }
+          continue;
+        }
         if (line.includes("|") && li + 1 < lines.length && isSep(lines[li + 1]) && lines[li + 1].includes("|")) {
           flushPara(); flushList();
           const head = tableCells(line), start = li;
@@ -526,7 +536,7 @@
           };
           const body = rows.map((row, i) => `<tr${attrs(rowSources[i])}>${head.map((_, k) => td("td", row[k] || "", k)).join("")}</tr>`).join("");
           const table = `<table><thead><tr${attrs(n)}>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>${body}</tbody></table>`;
-          out.push(rich ? rich.table(table, head.length, lines.slice(start, li + 1).map(unesc).join("\n"), shareBlocks)
+          out.push(rich ? rich.table(table, head.length, lines.slice(start, li + 1).map(unesc).join("\n"), shareBlocks && detailsDepth === 0)
             : `<div class="md-table" tabindex="0" role="region" aria-label="${esc(tx("md.dataTable", "数据表格"))}">${table}</div>`);
           continue;
         }

@@ -15,8 +15,43 @@
   const clampPct = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : null);
   const CHEV_SVG = `<svg class="hs-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
   const CHECK_SVG = `<svg class="hs-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>`;
+  const safeIconUrl = (u) => typeof u === "string"
+    && (/^\/api\/ext\/[A-Za-z0-9._%-]+\/icon(?:\?[A-Za-z0-9=&._%-]*)?$/.test(u)
+      || /^ext-icons\/[A-Za-z0-9._-]+\.(?:svg|png|webp)$/.test(u));
 
-  function renderIcon(key, opts, cls) {
+  function visualLen(s) {
+    let n = 0;
+    for (const ch of String(s || "")) n += ch.charCodeAt(0) > 0x2e7f ? 1.7 : 1;
+    return n;
+  }
+
+  function isWideMeter(it) {
+    return visualLen(lq(it.label || "")) > 10.5 || visualLen(lq(it.value || "")) > 9.5;
+  }
+
+  function isDesktopWideMeter(it) {
+    const vLen = visualLen(lq(it.value || ""));
+    if (vLen > 24) return true;
+    if (!it.sub) return false;
+    return visualLen(lq(it.label || "")) + vLen > 28;
+  }
+
+  function isLongSub(it) {
+    return visualLen(lq(it.sub || "")) > 24;
+  }
+
+  function renderMeterValue(raw, showSub) {
+    const val = lq(raw);
+    if (!showSub) return esc(val);
+    const m = val.match(/^(.+?)\s+(\([^)]+\))$/);
+    if (!m) return esc(val);
+    return `${esc(m[1])} <span class="hs-val-detail">${esc(m[2])}</span>`;
+  }
+
+  function renderIcon(key, opts, cls, iconUrl) {
+    if (safeIconUrl(iconUrl)) {
+      return `<span class="${cls}" aria-hidden="true"><img class="src-logo" src="${esc(iconUrl)}" alt=""></span>`;
+    }
     if (!key || !opts || !opts.icons || !opts.icons[key]) return "";
     return `<span class="${cls}" aria-hidden="true">${opts.icons[key]}</span>`;
   }
@@ -33,13 +68,21 @@
     const pct = clampPct(it.percent);
     const tip = it.tooltip ? ` title="${esc(lq(it.tooltip))}"` : "";
     const bar = pct !== null ? `<span class="hs-bar" aria-hidden="true"><span class="hs-fill" style="width:${pct}%"></span></span>` : "";
-    const ico = renderIcon(it.icon, opts, "hs-item-ico");
-    return `<span class="hs-item${toneCls(it.tone)}${accentCls(it.accent)}"${tip}>`
+    const ico = renderIcon(it.icon, opts, "hs-item-ico", it.icon_url);
+    const wide = showSub
+      ? (isDesktopWideMeter(it) ? " is-wide is-wide-desktop" : isWideMeter(it) ? " is-wide" : "")
+      : "";
+    const longSub = showSub && isLongSub(it) ? " is-long-sub" : "";
+    const labText = it.label ? lq(it.label) : "";
+    const subText = showSub && it.sub ? lq(it.sub) : "";
+    const labTip = showSub && !tip && visualLen(labText) > 12 ? ` title="${esc(labText)}"` : "";
+    const subTip = showSub && !tip && visualLen(subText) > 22 ? ` title="${esc(subText)}"` : "";
+    return `<span class="hs-item${toneCls(it.tone)}${accentCls(it.accent)}${wide}${longSub}"${tip}>`
       + ico
-      + (it.label ? `<span class="hs-lab">${esc(lq(it.label))}</span>` : "")
+      + (labText ? `<span class="hs-lab"${labTip}>${esc(labText)}</span>` : "")
       + bar
-      + (it.value ? `<span class="hs-val">${esc(lq(it.value))}</span>` : "")
-      + (showSub && it.sub ? `<span class="hs-isub">${esc(lq(it.sub))}</span>` : "")
+      + (it.value ? `<span class="hs-val">${renderMeterValue(it.value, showSub)}</span>` : "")
+      + (subText ? `<span class="hs-isub"${subTip}>${esc(subText)}</span>` : "")
       + `</span>`;
   }
 
@@ -60,22 +103,33 @@
       ? r.badges.filter((b) => b && b.text)
       : r.badge ? [{ text: r.badge, tone: "" }] : [];
     if (!list.length) return "";
-    return list.map((b) => `<span class="hs-badge${toneCls(b.tone)}">${esc(lq(b.text))}</span>`).join("");
+    return list.map((b) => {
+      const txt = lq(b.text);
+      const tip = visualLen(txt) > 16 ? ` title="${esc(txt)}"` : "";
+      return `<span class="hs-badge${toneCls(b.tone)}"${tip}>${esc(txt)}</span>`;
+    }).join("");
   }
 
-  function renderRow(r, slotId, foldKey, opts) {
-    const folded = Array.isArray(r.folded_rows) && r.folded_rows.length ? r.folded_rows : null;
-    if (folded) {
-      const expanded = Object.prototype.hasOwnProperty.call(opts.expandedFolds || {}, foldKey)
-        ? !!opts.expandedFolds[foldKey] : !!r.expanded;
-      const head = `<button type="button" class="hs-fold-row${expanded ? " is-expanded" : ""}" data-hs-fold-row="${esc(foldKey)}" aria-expanded="${expanded}">`
-        + `<span class="hs-fold-row-l">${CHEV_SVG}<span class="hs-healthy-dot" aria-hidden="true"></span><span class="hs-fold-row-t">${esc(lq(r.label))}</span>${r.detail ? `<span class="hs-fold-row-d">${esc(lq(r.detail))}</span>` : ""}</span>`
-        + `<span class="hs-fold-row-a">${expanded ? tx("common.collapse", "收起") : tx("common.expand", "展开")}</span>`
-        + `</button>`;
-      const children = expanded
-        ? `<div class="hs-fold-children">${folded.map((c, idx) => renderRow(c, slotId, `${foldKey}.${idx}`, opts)).join("")}</div>`
-        : "";
-      return `<div class="hs-fold-group" data-hs-key="${esc(foldKey)}">${head}${children}</div>`;
+  function renderFoldBlock(fold, slotId, foldKey, opts, secKey, isCard) {
+    const folded = Array.isArray(fold?.folded_rows) && fold.folded_rows.length ? fold.folded_rows : null;
+    if (!folded) return "";
+    const expanded = Object.prototype.hasOwnProperty.call(opts.expandedFolds || {}, foldKey)
+      ? !!opts.expandedFolds[foldKey] : !!fold.expanded;
+    const btnCls = `hs-fold-row${isCard ? " hs-card-fold-btn" : ""}${expanded ? " is-expanded" : ""}`;
+    const dot = isCard ? "" : `<span class="hs-healthy-dot" aria-hidden="true"></span>`;
+    const head = `<button type="button" class="${btnCls}" data-hs-fold-row="${esc(foldKey)}" aria-expanded="${expanded}">`
+      + `<span class="hs-fold-row-l">${CHEV_SVG}${dot}<span class="hs-fold-row-t">${esc(lq(fold.label))}</span>${fold.detail ? `<span class="hs-fold-row-d">${esc(lq(fold.detail))}</span>` : ""}</span>`
+      + `<span class="hs-fold-row-a">${expanded ? tx("common.collapse", "收起") : tx("common.expand", "展开")}</span>`
+      + `</button>`;
+    const children = expanded
+      ? `<div class="hs-fold-children">${folded.map((c, idx) => renderRow(c, slotId, `${foldKey}.${idx}`, opts, secKey)).join("")}</div>`
+      : "";
+    return `<div class="${isCard ? "hs-card-fold" : "hs-fold-group"}" data-hs-key="${esc(foldKey)}">${head}${children}</div>`;
+  }
+
+  function renderRow(r, slotId, foldKey, opts, secKey = "") {
+    if (Array.isArray(r.folded_rows) && r.folded_rows.length) {
+      return renderFoldBlock(r, slotId, foldKey, opts, secKey, false);
     }
     const right = r.metric
       ? `<span class="hs-row-metric">${renderItem(r.metric, false, opts)}</span>`
@@ -85,7 +139,7 @@
       ? `<span class="hs-sel-tag">${CHECK_SVG}<span>${tx("hs.topbar", "顶栏")}</span></span>`
       : "";
     const badges = renderBadges(r);
-    const ico = renderIcon(r.icon, opts, "hs-row-ico");
+    const ico = renderIcon(r.icon, opts, "hs-row-ico", r.icon_url);
     const rLabel = lq(r.label);
     const rSub = r.sublabel ? lq(r.sublabel) : "";
     const titleBlock = `<span class="hs-row-id">`
@@ -97,7 +151,15 @@
       ? `<div class="hs-meters">${r.meters.map((m) => renderItem(m, true, opts)).join("")}</div>`
       : "";
     const det = r.detail ? `<div class="hs-row-d${toneCls(r.tone)}">${esc(lq(r.detail))}</div>` : "";
-    const cls = `hs-row${r.current ? " is-cur" : ""}${r.selected ? " is-selected" : ""}${clickable ? " is-action" : ""}${accentCls(r.accent)}`;
+    const cardFoldKey = r.fold ? (r.fold.key ? `${secKey}:${r.fold.key}` : `${foldKey}:fold`) : "";
+    const cardFold = r.fold ? renderFoldBlock(r.fold, slotId, cardFoldKey, opts, secKey, true) : "";
+    const cls = `hs-row${r.current ? " is-cur" : ""}${r.selected ? " is-selected" : ""}${clickable ? " is-action" : ""}${cardFold ? " has-fold" : ""}${accentCls(r.accent)}`;
+    if (cardFold) {
+      const mainAttrs = clickable
+        ? ` role="button" tabindex="0" aria-pressed="${!!r.selected}"${actionAttrs(slotId, r.action)}`
+        : "";
+      return `<div class="${cls}" data-hs-key="${esc(foldKey)}"><div class="hs-row-main${clickable ? " is-action" : ""}"${mainAttrs}>${top}${meters}${det}</div>${cardFold}</div>`;
+    }
     if (clickable) {
       return `<div class="${cls}" data-hs-key="${esc(foldKey)}" role="button" tabindex="0" aria-pressed="${!!r.selected}"${actionAttrs(slotId, r.action)}>${top}${meters}${det}</div>`;
     }
@@ -141,7 +203,7 @@
     }
     const rows = collapsed
       ? ""
-      : `<div class="hs-rows">${(sec.rows || []).map((r, rIdx) => renderRow(r, slotId, `${secKey}:${r.key || rIdx}`, opts)).join("")}</div>`;
+      : `<div class="hs-rows">${(sec.rows || []).map((r, rIdx) => renderRow(r, slotId, `${secKey}:${r.key || rIdx}`, opts, secKey)).join("")}</div>`;
     return `<div class="hs-sec${collapsed ? " is-collapsed" : ""}" data-hs-sec-box="${esc(secKey)}">${head}${rows}</div>`;
   }
 

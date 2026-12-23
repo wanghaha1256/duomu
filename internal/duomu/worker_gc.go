@@ -393,7 +393,7 @@ func (sp *Super) hibernateWorker(ctx context.Context, c workerGCCandidate, now t
 		return false
 	}
 	if snapshot.Session != "" && snapshot.Session != w.Session {
-		w.setSession(snapshot.Session)
+		sp.setWorkerSessionLocked(w, snapshot.Session)
 	}
 	w.stopping = false
 	w.markEnded(now)
@@ -415,7 +415,10 @@ func (sp *Super) hibernateWorker(ctx context.Context, c workerGCCandidate, now t
 	delete(sp.workerReportState, c.name)
 	sp.clearWorkerHardeningStateLocked(c.name)
 	for _, th := range sp.st.Threads {
-		th.Subscribers = remove(th.Subscribers, c.name)
+		sp.removeSubscriberLocked(th, c.name)
+	}
+	if sp.workerContentSearchExcludedLocked(w) {
+		sp.markWorkerSearchExcludedLocked(w)
 	}
 	sp.changed()
 	finalCopy := *w

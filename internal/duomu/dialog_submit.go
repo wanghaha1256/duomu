@@ -34,45 +34,76 @@ type dialogSubmissions struct {
 }
 
 type dialogSubmission struct {
-	busy bool
-	sig  string
-	at   time.Time
+	busy   bool
+	redraw map[string]time.Time
 }
 
 // The agent may still show a submitted dialog until the next terminal redraw.
 const dialogRedraw = 2 * time.Second
 
-func (s *Server) submitDialog(ctx context.Context, pane string, selection dialogSelection, olderNode bool) (dialogPick, error) {
-	g := &s.dialogs
+// claim serializes submissions on a pane. Each signature keeps its own
+// redraw window, including when a later request has an uncertain outcome.
+func (g *dialogSubmissions) claim(pane, skipSig string) (map[string]time.Time, func(string), error) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
 	for id, d := range g.panes {
-		if !d.busy && time.Since(d.at) >= dialogRedraw {
+		if d.busy {
+			continue
+		}
+		for sig, until := range d.redraw {
+			if !now.Before(until) {
+				delete(d.redraw, sig)
+			}
+		}
+		if len(d.redraw) == 0 {
 			delete(g.panes, id)
 		}
 	}
-	last := g.panes[pane]
-	if last.busy {
-		g.mu.Unlock()
-		return dialogPick{}, errDialogApplying
+	d := g.panes[pane]
+	if d.busy {
+		return nil, nil, errDialogApplying
+	}
+	if _, guarded := d.redraw[skipSig]; guarded {
+		return nil, nil, errNotAsking
 	}
 	if g.panes == nil {
 		g.panes = map[string]dialogSubmission{}
 	}
-	g.panes[pane] = dialogSubmission{busy: true}
-	g.mu.Unlock()
+	d.busy = true
+	g.panes[pane] = d
 
-	defer func() {
+	// The claimant can read redraw until release. Other claims skip busy panes.
+	return d.redraw, func(submittedSig string) {
 		g.mu.Lock()
-		if last.sig == "" {
+		defer g.mu.Unlock()
+		if !d.busy {
+			return
+		}
+		d.busy = false
+		if submittedSig != "" {
+			if d.redraw == nil {
+				d.redraw = make(map[string]time.Time)
+			}
+			d.redraw[submittedSig] = time.Now().Add(dialogRedraw)
+		}
+		if len(d.redraw) == 0 {
 			delete(g.panes, pane)
 		} else {
-			g.panes[pane] = last
+			g.panes[pane] = d
 		}
-		g.mu.Unlock()
-	}()
+	}, nil
+}
+
+func (s *Server) submitDialog(ctx context.Context, pane string, selection dialogSelection, olderNode bool) (dialogPick, error) {
+	redraw, release, err := s.dialogs.claim(pane, "")
+	if err != nil {
+		return dialogPick{}, err
+	}
+	submittedSig := ""
+	defer func() { release(submittedSig) }()
 
 	var screen string
-	var err error
 	if selection.NoUnfold {
 		var res ReadResult
 		res, err = s.herdr.Read(ctx, pane, "detection", "text", 0)
@@ -88,7 +119,6 @@ func (s *Server) submitDialog(ctx context.Context, pane string, selection dialog
 	}
 	a, asking := visibleApproval(screen)
 	if !asking {
-		last = dialogSubmission{}
 		return dialogPick{}, errNotAsking
 	}
 	sig := askSig(a)
@@ -96,7 +126,7 @@ func (s *Server) submitDialog(ctx context.Context, pane string, selection dialog
 	if !matches && olderNode {
 		matches = selection.Sig == approvalSignature(a, false)
 	}
-	if last.sig == sig || !matches {
+	if _, guarded := redraw[sig]; guarded || !matches {
 		return dialogPick{}, errNotAsking
 	}
 	if s.sup != nil {
@@ -132,7 +162,7 @@ func (s *Server) submitDialog(ctx context.Context, pane string, selection dialog
 	}
 	// If the response is lost after writing, the same screen may still be visible.
 	err = s.herdr.chooseDialog(ctx, pane, c)
-	last = dialogSubmission{sig: sig, at: time.Now()}
+	submittedSig = sig
 	if err != nil {
 		return dialogPick{}, rollbackFamily(err)
 	}
@@ -169,42 +199,86 @@ func (d dialogSelection) pick(a Approval) (Choice, bool) {
 func (s *Server) submitPaneDialog(ctx context.Context, pane string, selection dialogSelection) (dialogPick, error) {
 	local, machine := split(pane)
 	if machine != "" && selection.beforeSend == nil && !selection.forceHub {
-		client, err := s.herdr.Client(machine)
-		if err != nil {
-			return dialogPick{}, err
-		}
-		var out dialogPick
-		path := "/api/panes/" + url.PathEscape(local) + "/decide"
-		err = nodeJSONWithStatusError(ctx, client, http.MethodPost, path, selection, &out, func(resp *http.Response) error {
-			if resp.StatusCode == http.StatusConflict {
-				var body struct {
-					Choices    []string
-					Applying   bool
-					NeedsHuman bool `json:"needs_human"`
-				}
-				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-					return err
-				}
-				if body.Applying {
-					return errDialogApplying
-				}
-				if body.NeedsHuman {
-					return errDialogNeedsHuman
-				}
-				if len(body.Choices) != 0 {
-					return noChoiceError{body.Choices}
-				}
-				return errNotAsking
-			}
-			return &nodeStatusError{Code: resp.StatusCode, msg: strings.TrimSpace(nodeErrorBody(resp, 512))}
-		})
-		var status *nodeStatusError
-		if !errors.As(err, &status) || status.Code != http.StatusNotFound {
-			return out, err
-		}
-		return s.submitDialog(ctx, pane, selection, true)
+		return s.submitRemotePaneDialog(ctx, pane, local, machine, selection)
 	}
 	return s.submitDialog(ctx, pane, selection, false)
+}
+
+func (s *Server) submitRemotePaneDialog(ctx context.Context, pane, local, machine string, selection dialogSelection) (dialogPick, error) {
+	client, err := s.herdr.Client(machine)
+	if err != nil {
+		return dialogPick{}, err
+	}
+	_, release, err := s.dialogs.claim(pane, selection.Sig)
+	if err != nil {
+		return dialogPick{}, err
+	}
+	submittedSig := ""
+	defer func() { release(submittedSig) }()
+
+	var out dialogPick
+	path := "/api/panes/" + url.PathEscape(local) + "/decide"
+	err = nodeJSONWithStatusError(ctx, client, http.MethodPost, path, selection, &out, func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusConflict {
+			var body struct {
+				Choices    []string
+				Applying   bool
+				NeedsHuman bool `json:"needs_human"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				return err
+			}
+			if body.Applying {
+				return errDialogApplying
+			}
+			if body.NeedsHuman {
+				return errDialogNeedsHuman
+			}
+			if len(body.Choices) != 0 {
+				return noChoiceError{body.Choices}
+			}
+			return errNotAsking
+		}
+		return &nodeStatusError{Code: resp.StatusCode, msg: strings.TrimSpace(nodeErrorBody(resp, 512))}
+	})
+	var status *nodeStatusError
+	if errors.As(err, &status) && status.Code == http.StatusNotFound {
+		// Older node without /decide: release our hub-side reservation before
+		// falling back to submitDialog, which claims the same pane slot itself.
+		release("")
+		return s.submitDialog(ctx, pane, selection, true)
+	}
+	if err == nil {
+		sig := out.Sig
+		if sig == "" {
+			sig = selection.Sig
+		}
+		submittedSig = sig
+		return out, nil
+	}
+	// If the remote outcome is uncertain (e.g. transport error or 5xx after the
+	// node may have sent keys), keep the redraw guard for selection.Sig so auto
+	// failover does not immediately fire Esc over an in-progress human choice.
+	if selection.Sig != "" && isUncertainDialogSubmitErr(err) {
+		submittedSig = selection.Sig
+	}
+	return out, err
+}
+
+func isUncertainDialogSubmitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var none noChoiceError
+	if errors.Is(err, errDialogApplying) || errors.Is(err, errDialogNeedsHuman) ||
+		errors.Is(err, errNotAsking) || errors.As(err, &none) {
+		return false
+	}
+	var status *nodeStatusError
+	if errors.As(err, &status) && status.Code >= 400 && status.Code < 500 {
+		return false
+	}
+	return true
 }
 
 // paneDecide is only available inside the node's tunnel.

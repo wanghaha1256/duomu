@@ -38,6 +38,7 @@ type Message struct {
 	// steps before it can fold away once the turn is done.
 	TurnMS      int64          `json:"turn_ms,omitempty"`
 	TurnDone    bool           `json:"turn_done,omitempty"`
+	Phase       string         `json:"phase,omitempty"` // codex message phase (e.g. "commentary", "final_answer")
 	ToolFiles   []*TurnFile    `json:"tool_files,omitempty"`
 	ToolFailure string         `json:"tool_failure,omitempty"`
 	ToolAt      int64          `json:"tool_at,omitempty"`
@@ -496,6 +497,7 @@ func (t *transcript) codexLine(line []byte) bool {
 		Payload struct {
 			Type       string          `json:"type"`
 			Role       string          `json:"role"`
+			Phase      string          `json:"phase"`
 			Content    json.RawMessage `json:"content"`
 			Name       string          `json:"name"`
 			Arguments  json.RawMessage `json:"arguments"`
@@ -546,7 +548,11 @@ func (t *transcript) codexLine(line []byte) bool {
 		if e.Metadata.CompactionOutput {
 			kind = "compaction"
 		}
-		t.add(&Message{Kind: kind, Text: strings.Join(parts, "\n\n"), LoggedAt: timestampMillis(e.Timestamp), compact: e.Metadata.CompactionOutput})
+		phase := ""
+		if kind == "assistant" {
+			phase = p.Phase
+		}
+		t.add(&Message{Kind: kind, Text: strings.Join(parts, "\n\n"), Phase: phase, LoggedAt: timestampMillis(e.Timestamp), compact: e.Metadata.CompactionOutput})
 		return true
 	case "function_call", "custom_tool_call", "local_shell_call":
 		args := p.Arguments
@@ -892,7 +898,15 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	}
 	switch kind {
 	case "claude":
-		return claudeSessionLog(claudeRoot(s.home), value), format
+		if p := claudeSessionLog(claudeRoot(s.home), value); p != "" {
+			return p, format
+		}
+		for _, root := range s.claudeAliasRoots() {
+			if p := claudeSessionLog(root, value); p != "" {
+				return p, format
+			}
+		}
+		return "", format
 	case "codex":
 		return codexSessionLogInRoots(s.codexRoots(), value), format
 	case "agy":
@@ -1711,15 +1725,33 @@ func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 		Agent agentDetail `json:"agent"`
 	}
 	trigger := r.URL.Query().Get("trigger")
+	wantOutcome := r.URL.Query().Get("outcome") == "1"
+	reqSession := strings.TrimSpace(r.URL.Query().Get("session"))
 	screen := trigger == "" && r.URL.Query().Get("screen") != "0" && !s.privateWorkbenchPane(id)
 	var cwd string
 	knownPublic := false
 	if s.herdr.Call(r.Context(), "agent.get", map[string]any{"target": id}, &info) == nil {
 		cwd = deref(info.Agent.Cwd)
-		if info.Agent.Session == nil {
-			if sess := strings.TrimSpace(r.URL.Query().Get("session")); sess != "" {
-				info.Agent.Session = &agentSession{Kind: "id", Value: sess}
+		actualSession := ""
+		if info.Agent.Session != nil {
+			actualSession = strings.TrimSpace(info.Agent.Session.Value)
+		}
+		if wantOutcome && reqSession != "" {
+			if actualSession != "" && actualSession != reqSession {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":   "session_mismatch",
+					"pane":    id,
+					"session": actualSession,
+				})
+				return
 			}
+			if info.Agent.Session == nil {
+				info.Agent.Session = &agentSession{Kind: "id", Value: reqSession}
+				actualSession = reqSession
+			}
+		} else if info.Agent.Session == nil && reqSession != "" {
+			info.Agent.Session = &agentSession{Kind: "id", Value: reqSession}
+			actualSession = reqSession
 		}
 		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
 			loadErr := tr.load(r.Context(), nil, false)
@@ -1733,16 +1765,41 @@ func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			text, noReply := "", false
+			toolErr := false
 			if trigger != "" {
 				text, noReply = tr.replyStateForTrigger(trigger)
 			} else {
 				page, _ := tr.publicPage()
 				text = latestAssistant(page.Messages)
+				if loadErr == nil {
+					toolErr = transcriptLastTurnToolError(page.Messages)
+				}
 			}
 			if text != "" {
 				out := map[string]any{"text": text}
 				if trigger != "" {
 					out["trigger"] = trigger
+				}
+				if toolErr {
+					out["last_turn_tool_error"] = true
+				}
+				if wantOutcome {
+					out["pane"] = id
+					if actualSession != "" {
+						out["session"] = actualSession
+					}
+				}
+				writeJSON(w, 200, out)
+				return
+			}
+			if wantOutcome && loadErr == nil {
+				out := map[string]any{
+					"has_transcript":       true,
+					"last_turn_tool_error": toolErr,
+					"pane":                 id,
+				}
+				if actualSession != "" {
+					out["session"] = actualSession
 				}
 				writeJSON(w, 200, out)
 				return

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 // Side chat about a selected passage: one question to the Router's model CLI.
@@ -39,11 +41,12 @@ const nodeAsidePath = "/api/aside"
 // asideRun is one question for the Router's CLI, launched the way the Router
 // was: through its alias when it has one.
 type asideRun struct {
-	Kind   string `json:"kind"`
-	Alias  string `json:"alias,omitempty"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
-	Prompt string `json:"prompt"`
+	Kind    string `json:"kind"`
+	Alias   string `json:"alias,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Prompt  string `json:"prompt"`
+	Preview bool   `json:"preview,omitempty"`
 }
 
 type asideRequest struct {
@@ -83,6 +86,24 @@ func (s *Server) superAside(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "请检查选文和问题长度")
 		return
 	}
+	if a.Preview {
+		reply, model, engine, fallback, statusCode, errCode, errMsg := s.executePromptPreview(r.Context(), a, prompt)
+		if errMsg != "" {
+			resp := map[string]string{"error": errMsg}
+			if errCode != "" {
+				resp["code"] = errCode
+			}
+			writeJSON(w, statusCode, resp)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		out := map[string]any{"reply": reply, "model": model, "engine": engine}
+		if fallback {
+			out["fallback"] = true
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), asideTimeout)
 	defer cancel()
 	// Match the running Router, including a model switch pending a restart.
@@ -119,6 +140,7 @@ var asideCodexOff = []string{
 	"shell_tool", "unified_exec", "unified_exec_tty", "view_image", "image_generation",
 	"multi_agent", "multi_agent_v2", "apps", "hooks", "plugins", "skill_search", "skill_mcp_dependency_install",
 	"browser_use", "browser_use_external", "in_app_browser", "computer_use", "tool_suggest", "sleep_tool", "code_mode_host",
+	"goals", "collaboration_modes", "default_mode_request_user_input", "guardian_approval",
 }
 
 func asideSupports(bin string) bool {
@@ -203,7 +225,11 @@ func (s *Server) runAside(ctx context.Context, run asideRun) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		keep, via = asideAliasArgs(bin, a.launchArgs(), s.home), a.Via
+		keep, _, err = asideAliasArgs(bin, a.launchArgs(), s.home)
+		if err != nil {
+			return "", err
+		}
+		via = a.Via
 		for k, v := range a.rawEnv {
 			if !strings.HasPrefix(k, "DUOMU_") && !strings.HasPrefix(k, "COLLIE_") {
 				aliasEnv[k] = expandTilde(v, s.home)
@@ -217,83 +243,121 @@ func (s *Server) runAside(ctx context.Context, run asideRun) (string, error) {
 		if e != "" || (bin == "agy" && !agyTakesEffort(m)) {
 			run.Effort = ""
 		}
-	} else if bin == "codex" && run.Model == "" {
-		// The isolated process skips the user config, so carry its default model.
+	} else if bin == "codex" {
+		// The isolated process skips the user config, so carry its default model
+		// and any custom model_provider definition needed to reach the API.
 		file := filepath.Join(cmp.Or(os.Getenv("CODEX_HOME"), codexRoot(s.home)), "config.toml")
-		run.Model = codexConfigModel(file, readCodexConfig(file).value("", "profile"))
-		model = run.Model
+		if run.Model == "" {
+			run.Model = codexConfigModel(file, readCodexConfig(file).value("", "profile"))
+			model = run.Model
+		}
+		keep = append(keep, codexConfigProviderArgs(file)...)
+	} else if bin == "claude" {
+		maps.Copy(aliasEnv, claudeSettingsSafeEnv(s.home))
 	}
 	_, pinnedEffort := launchFlags(bin, keep)
 	_, variantEffort := agySplit(model)
 	selected := cmp.Or(pinnedEffort, run.Effort)
-	if (model != "" || selected != "") && (bin != "agy" || (variantEffort == "" && agyTakesEffort(model))) {
+	otherConfig := selected == "" && ((bin == "codex" && aliasEnv["CODEX_HOME"] != "") ||
+		(bin == "claude" && (aliasEnv["CLAUDE_CONFIG_DIR"] != "" || aliasEnv["CLAUDE_CODE_EFFORT_LEVEL"] != "")))
+	resolveAside := !otherConfig && ((bin == "codex") ||
+		(bin == "claude" && (model != "" || selected != "")) ||
+		(bin == "agy" && (model != "" || selected != "") && variantEffort == "" && agyTakesEffort(model)))
+	if resolveAside {
 		info := s.modelsOn(ctx, "", bin)
-		if selected != "" || info.DefaultEffort != "" {
-			effort, err := resolveModelEffort(info, model, selected, false)
-			if err != nil {
-				return "", err
-			}
-			if pinnedEffort == "" || effort != pinnedEffort {
-				if bin != "codex" && pinnedEffort != "" {
-					keep = withoutEffortFlag(keep)
+		if info != nil && (bin == "codex" || bin == "claude") {
+			// Isolated codex (--ignore-user-config) and claude (--setting-sources "")
+			// do not inherit user config defaults; resolve against what the command
+			// will actually run.
+			cp := *info
+			cp.DefaultEffort = ""
+			if bin == "codex" {
+				cp.Default = info.catalogDefault
+			} else {
+				cp.Default = ""
+				cp.Models = slices.Clone(info.Models)
+				for i := range cp.Models {
+					cp.Models[i].DefaultEffort = ""
 				}
-				run.Effort = effort
 			}
+			info = &cp
 		}
-	}
-	dir, err := os.MkdirTemp("", "duomu-aside-*")
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			log.Printf("aside cleanup: %v", err)
-		}
-	}()
-	out := filepath.Join(dir, "reply.txt")
-	args := asideArgs(routerView{Kind: run.Kind, Model: run.Model, Effort: run.Effort}, out)
-	if bin == "codex" {
-		args = append(append([]string{args[0]}, keep...), args[1:]...) // after `exec`
-	} else {
-		args = append(keep, args...)
-	}
-	cmd, err := s.asideCommand(ctx, path, args, aliasEnv, via)
-	if err != nil {
-		return "", err
-	}
-	cmd.Dir = dir
-	prompt := asidePreamble + run.Prompt
-	cmd.Stdin = strings.NewReader(prompt)
-	if bin == "agy" {
-		cmd.Stdin, err = agyAsideInput(prompt)
+		effort, err := resolveModelEffort(info, model, selected, false)
 		if err != nil {
 			return "", err
 		}
-		cmd.Env = setEnvKV(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-	}
-	// A session of its own: an interactive shell holding no terminal can't
-	// be stopped by job control, and the group dies together on cancel.
-	cmd.SysProcAttr = extSysProcAttr()
-	cmd.SysProcAttr.Setpgid, cmd.SysProcAttr.Setsid = false, true
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = asideKillGrace
-	var stderr cappedBuf
-	cmd.Stderr = &stderr
-	data, err := cmd.Output()
-	if bin == "agy" {
-		return agyAsideOutput(ctx, data, stderr.String(), err)
-	}
-	if err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return "", fmt.Errorf("%w: %s", err, clip(oneLine(msg), 240))
+		if pinnedEffort == "" || effort != pinnedEffort {
+			if bin != "codex" && pinnedEffort != "" {
+				keep = withoutEffortFlag(keep)
+			}
+			run.Effort = effort
 		}
-		return "", err
 	}
-	if bin == "codex" {
-		data, err = os.ReadFile(out)
-		return string(data), err
+	execOnce := func() (string, error) {
+		dir, err := os.MkdirTemp("", "duomu-aside-*")
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Printf("aside cleanup: %v", err)
+			}
+		}()
+		out := filepath.Join(dir, "reply.txt")
+		args := asideArgs(routerView{Kind: run.Kind, Model: run.Model, Effort: run.Effort}, out)
+		if bin == "codex" {
+			args = append(append([]string{args[0]}, keep...), args[1:]...) // after `exec`
+		} else {
+			args = append(keep, args...)
+		}
+		cmd, err := s.asideCommand(ctx, path, args, aliasEnv, via)
+		if err != nil {
+			return "", err
+		}
+		cmd.Dir = dir
+		prompt := asidePreamble + run.Prompt
+		cmd.Stdin = strings.NewReader(prompt)
+		if bin == "agy" {
+			cmd.Stdin, err = agyAsideInput(prompt)
+			if err != nil {
+				return "", err
+			}
+			cmd.Env = setEnvKV(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+			isoHome, ierr := prepareIsolatedAgyHome(s.home, dir)
+			if ierr != nil {
+				return "", fmt.Errorf("isolate agy home: %w", ierr)
+			}
+			applyIsolatedAgyHome(cmd, isoHome)
+		}
+		// A session of its own: an interactive shell holding no terminal can't
+		// be stopped by job control, and the group dies together on cancel.
+		cmd.SysProcAttr = extSysProcAttr()
+		cmd.SysProcAttr.Setpgid, cmd.SysProcAttr.Setsid = false, true
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = asideKillGrace
+		var stderr cappedBuf
+		cmd.Stderr = &stderr
+		data, err := cmd.Output()
+		if bin == "agy" {
+			return agyAsideOutput(ctx, data, stderr.String(), err)
+		}
+		if err != nil {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				return "", fmt.Errorf("%w: %s", err, clip(oneLine(msg), 240))
+			}
+			return "", err
+		}
+		if bin == "codex" {
+			data, err = os.ReadFile(out)
+			return string(data), err
+		}
+		return claudeAsideReply(data)
 	}
-	return claudeAsideReply(data)
+	reply, err := execOnce()
+	if bin == "agy" && err != nil && ctx.Err() == nil && isAgyConversationStartRace(err) {
+		return execOnce()
+	}
+	return reply, err
 }
 
 // asideCommand runs path with args and the alias's variables. A value that
@@ -336,7 +400,7 @@ func (s *Server) asideCommand(ctx context.Context, path string, args []string, a
 // and, for codex, model settings such as the provider. Everything else — a
 // sandbox, tools, settings, MCP, plugins, permissions — would undo the side
 // chat's isolation, so it goes, together with any words that follow it.
-func asideAliasArgs(bin string, raw []string, home string) []string {
+func asideAliasArgs(bin string, raw []string, home string) ([]string, string, error) {
 	keepFlags := []string{"--model", "--effort", "--fallback-model"}
 	switch bin {
 	case "agy":
@@ -345,11 +409,33 @@ func asideAliasArgs(bin string, raw []string, home string) []string {
 		keepFlags = []string{"-m", "--model", "-c", "--config"}
 	}
 	var out []string
+	var profile string
 	for i := 0; i < len(raw); i++ {
-		flag, val, inline := strings.Cut(raw[i], "=")
-		if bin == "codex" && strings.HasPrefix(flag, "-m") && !strings.HasPrefix(flag, "--") && len(flag) > 2 && !inline {
-			out = append(out, raw[i]) // -mgpt-5
-			continue
+		arg := raw[i]
+		flag, val, inline := strings.Cut(arg, "=")
+		if bin == "codex" {
+			if flag != "-p" && strings.HasPrefix(flag, "-p") {
+				flag, val, inline = "-p", arg[2:], true
+			}
+			if flag == "-p" || flag == "--profile" {
+				if profile != "" {
+					return nil, "", fmt.Errorf("Codex profile 参数重复")
+				}
+				if !inline && i+1 < len(raw) && !strings.HasPrefix(raw[i+1], "-") {
+					i++
+					val = raw[i]
+				}
+				if !routerProbeConfigKey.MatchString(val) {
+					return nil, "", fmt.Errorf("Codex profile 名称 %q 无效", val)
+				}
+				profile = val
+				out = append(out, flag, val)
+				continue
+			}
+			if strings.HasPrefix(flag, "-m") && len(flag) > 2 && !inline {
+				out = append(out, arg) // -mgpt-5
+				continue
+			}
 		}
 		if !slices.Contains(keepFlags, flag) {
 			for i+1 < len(raw) && !strings.HasPrefix(raw[i+1], "-") {
@@ -361,6 +447,9 @@ func asideAliasArgs(bin string, raw []string, home string) []string {
 			if i+1 >= len(raw) {
 				break
 			}
+			if bin == "codex" && (strings.HasPrefix(raw[i+1], "-p") || raw[i+1] == "--profile" || strings.HasPrefix(raw[i+1], "--profile=")) {
+				return nil, "", fmt.Errorf("Codex 参数 %s 缺少值，无法解析 profile", flag)
+			}
 			i++
 			val = raw[i]
 		}
@@ -369,7 +458,7 @@ func asideAliasArgs(bin string, raw []string, home string) []string {
 		}
 		out = append(out, flag, expandTilde(val, home))
 	}
-	return out
+	return out, profile, nil
 }
 
 // claudeAsideReply reads the answer from claude's JSON result: the last line
@@ -390,4 +479,83 @@ func claudeAsideReply(out []byte) (string, error) {
 		return res.Result, nil
 	}
 	return "", fmt.Errorf("claude gave no result")
+}
+
+// codexConfigProviderArgs extracts custom model_provider settings from Codex's
+// config.toml so isolated `codex exec --ignore-user-config` invocations still
+// reach custom endpoints without inheriting tools, MCP servers, or hooks.
+func codexConfigProviderArgs(file string) []string {
+	raw, err := os.ReadFile(file)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var cfg map[string]any
+	if toml.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	provider, _ := cfg["model_provider"].(string)
+	provider = strings.TrimSpace(provider)
+	if provider == "" || provider == "openai" {
+		return nil
+	}
+	var args []string
+	args = append(args, "-c", fmt.Sprintf("model_provider=%q", provider))
+	if cat, ok := cfg["model_catalog_json"].(string); ok && strings.TrimSpace(cat) != "" {
+		args = append(args, "-c", fmt.Sprintf("model_catalog_json=%q", strings.TrimSpace(cat)))
+	}
+	if providers, ok := cfg["model_providers"].(map[string]any); ok {
+		if pdef, ok := providers[provider].(map[string]any); ok {
+			for _, k := range slices.Sorted(maps.Keys(pdef)) {
+				switch v := pdef[k].(type) {
+				case string:
+					args = append(args, "-c", fmt.Sprintf("model_providers.%s.%s=%q", provider, k, v))
+				case bool:
+					args = append(args, "-c", fmt.Sprintf("model_providers.%s.%s=%t", provider, k, v))
+				case int64:
+					args = append(args, "-c", fmt.Sprintf("model_providers.%s.%s=%d", provider, k, v))
+				case float64:
+					args = append(args, "-c", fmt.Sprintf("model_providers.%s.%s=%g", provider, k, v))
+				}
+			}
+		}
+	}
+	return args
+}
+
+// claudeSettingsSafeEnv reads only API/model transport environment variables
+// from ~/.claude/settings.json when launching Claude without a Duomu alias and
+// with `--setting-sources ""`, keeping hooks, tools, and MCP servers disabled.
+func claudeSettingsSafeEnv(home string) map[string]string {
+	raw, err := os.ReadFile(filepath.Join(claudeRoot(home), "settings.json"))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var doc struct {
+		Env map[string]string `json:"env"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Env) == 0 {
+		return nil
+	}
+	allowed := map[string]bool{
+		"ANTHROPIC_BASE_URL":             true,
+		"ANTHROPIC_AUTH_TOKEN":           true,
+		"ANTHROPIC_API_KEY":              true,
+		"ANTHROPIC_MODEL":                true,
+		"ANTHROPIC_SMALL_FAST_MODEL":     true,
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":  true,
+		"ANTHROPIC_DEFAULT_SONNET_MODEL": true,
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":   true,
+		"API_TIMEOUT_MS":                 true,
+	}
+	out := map[string]string{}
+	for k, v := range doc.Env {
+		if !allowed[k] || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if _, exists := os.LookupEnv(k); exists {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }

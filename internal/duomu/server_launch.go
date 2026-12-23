@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,22 +38,119 @@ func isResumeLaunch(kind string, args []string) bool {
 	}
 	switch kinds[kind] {
 	case "claude":
-		for _, a := range args {
-			if a == "--resume" || a == "-r" || a == "--continue" || a == "-c" ||
-				strings.HasPrefix(a, "--resume=") {
-				return true
-			}
-		}
+		return claudeIsResume(args)
 	case "codex":
-		return args[0] == "resume" || args[0] == "fork"
+		sub := codexSubcommand(args)
+		return sub == "resume" || sub == "fork"
 	case "agy":
-		for _, a := range args {
-			if a == "--conversation" || strings.HasPrefix(a, "--conversation=") {
-				return true
+		return agyIsResume(args)
+	}
+	return false
+}
+
+func parseFlagBool(v string) bool {
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	return err == nil && b
+}
+
+// claudeIsResume reports whether Claude CLI args contain an active resume or
+// continue flag, skipping values consumed by other options and stopping at "--".
+func claudeIsResume(args []string) bool {
+	resumed, cont := false, false
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--" {
+			break
+		}
+		if !strings.HasPrefix(w, "-") {
+			continue
+		}
+		name, val, hasEq := strings.Cut(w, "=")
+		switch name {
+		case "--resume", "-r":
+			resumed = true
+			if !hasEq && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case "--continue", "-c":
+			if hasEq {
+				cont = parseFlagBool(val)
+			} else {
+				cont = true
+			}
+		default:
+			if !hasEq && slices.Contains(claudeValueFlags, name) {
+				i++
 			}
 		}
 	}
-	return false
+	return resumed || cont
+}
+
+// agyIsResume parses AGY CLI flags using Go flag semantics: flag parsing stops
+// at "--" or the first non-flag positional argument, value-taking flags consume
+// the next token, and boolean --continue/-c honors explicit =true/=false values.
+func agyIsResume(args []string) bool {
+	var convID string
+	cont := false
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--" || !strings.HasPrefix(w, "-") || w == "-" {
+			break
+		}
+		trimmed := strings.TrimPrefix(w, "--")
+		if trimmed == w {
+			trimmed = strings.TrimPrefix(w, "-")
+		}
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		switch name {
+		case "conversation", "resume", "r":
+			if hasEq {
+				convID = val
+			} else if i+1 < len(args) {
+				i++
+				convID = args[i]
+			}
+		case "continue", "c":
+			if hasEq {
+				cont = parseFlagBool(val)
+			} else {
+				cont = true
+			}
+		case "add-dir", "agent", "effort", "hub-port", "i", "prompt-interactive",
+			"input-format", "json-schema", "log-file", "mode", "model",
+			"output-format", "p", "print", "prompt", "print-timeout", "project",
+			"settings":
+			if !hasEq {
+				i++
+			}
+		}
+	}
+	return cont || convID != ""
+}
+
+// codexSubcommand returns the first positional subcommand in Codex CLI args,
+// skipping top-level flags and their values. Anything after "--" is a prompt.
+func codexSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if w == "--" {
+			return ""
+		}
+		if !strings.HasPrefix(w, "-") {
+			return w
+		}
+		if strings.Contains(w, "=") {
+			continue
+		}
+		switch w {
+		case "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+			"-i", "--image", "-m", "--model", "--local-provider", "-p", "--profile",
+			"-s", "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval":
+			i++
+		}
+	}
+	return ""
 }
 
 var kinds = map[string]string{

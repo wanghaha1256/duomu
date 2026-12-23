@@ -424,18 +424,73 @@ func (in incomingMsg) triggerRequest(m *ExtManifest, conv InboxConv, request str
 	return request, request != "" || in.hasAttachments() || len(in.Unsupported) > 0
 }
 
-// ours: a message Collie itself sent there, by its id, its text (the last
-// day), or the footer's fixed start as its last line.
+const (
+	outboxEchoTextWindow = 5 * time.Minute
+	outboxEchoClockSkew  = 15 * time.Second
+)
+
+// ours: a message Collie itself sent there, by its confirmed message id, by
+// matching text of an outbox item that has actually been attempted and is still
+// plausibly producing an echo (never a failed, expired, or unattempted pending
+// send, nor a send already confirmed with a different message id), or by the
+// footer's fixed start as its last line.
 func (h *extHost) ours(conv, id, text, footer string) (bool, error) {
+	return h.oursAt(conv, id, text, footer, time.Time{})
+}
+
+func (h *extHost) oursAt(conv, id, text, footer string, msgAt time.Time) (bool, error) {
 	norm := oneLine(text)
-	outs, err := h.store.recentOuts(conv, time.Now().Add(-24*time.Hour))
+	refNow := time.Now()
+	since := refNow.Add(-24 * time.Hour)
+	if !msgAt.IsZero() && msgAt.Add(-24*time.Hour).Before(since) {
+		since = msgAt.Add(-24 * time.Hour)
+	}
+	outs, err := h.store.recentOuts(conv, since)
 	if err != nil {
 		return false, err
 	}
+	checkAt := msgAt
+	if checkAt.IsZero() {
+		checkAt = refNow
+	}
 	for _, o := range outs {
-		if o.MessageID == id || oneLine(o.Text) == norm {
+		if id != "" && o.MessageID != "" && o.MessageID == id {
 			return true, nil
 		}
+		if o.State == extproto.DeliveryFailed || o.State == extproto.DeliveryExpired {
+			continue
+		}
+		if id != "" && o.MessageID != "" && o.MessageID != id {
+			continue
+		}
+		if norm == "" || oneLine(o.Text) != norm {
+			continue
+		}
+		// Pending rows require an active connector send, including the interval
+		// before its receipt is persisted. Older settled rows lack AttemptAt.
+		refStart := o.AttemptAt
+		if o.State == outPending {
+			started, inFlight := h.sendAttempts.Load(o.Ref)
+			if !inFlight {
+				continue
+			}
+			refStart = started.(time.Time)
+		} else if refStart.IsZero() {
+			refStart = o.At
+			if !o.DoneAt.IsZero() && (refStart.IsZero() || o.DoneAt.Before(refStart)) {
+				refStart = o.DoneAt
+			}
+		}
+		refEnd := refStart
+		if o.DoneAt.After(refEnd) {
+			refEnd = o.DoneAt
+		}
+		if !refStart.IsZero() {
+			if checkAt.Before(refStart.Add(-outboxEchoClockSkew)) || checkAt.After(refEnd.Add(outboxEchoTextWindow)) {
+				continue
+			}
+		}
+		return true, nil
 	}
 	return endsInFooter(text, footer), nil
 }

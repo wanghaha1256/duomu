@@ -64,10 +64,14 @@ type Trigger struct {
 	// WatchOriginSource, WatchOriginThread, WatchOriginMsgID, and WatchOriginSender
 	// record the originating external channel/thread/message when a watch or
 	// early-wake timer carries external content.
-	WatchOriginSource string              `json:"watch_origin_source,omitempty"`
-	WatchOriginThread string              `json:"watch_origin_thread,omitempty"`
-	WatchOriginMsgID  string              `json:"watch_origin_msg_id,omitempty"`
-	WatchOriginSender string              `json:"watch_origin_sender,omitempty"`
+	WatchOriginSource   string              `json:"watch_origin_source,omitempty"`
+	WatchOriginThread   string              `json:"watch_origin_thread,omitempty"`
+	WatchOriginChatKind string              `json:"watch_origin_chat_kind,omitempty"`
+	WatchOriginMsgID    string              `json:"watch_origin_msg_id,omitempty"`
+	WatchOriginRootID   string              `json:"watch_origin_root_id,omitempty"`
+	WatchOriginTopic    string              `json:"watch_origin_topic,omitempty"`
+	WatchOriginAt       time.Time           `json:"watch_origin_at,omitzero"`
+	WatchOriginSender   string              `json:"watch_origin_sender,omitempty"`
 	DraftRequest      *draftRequestAnchor `json:"draft_request,omitempty"`
 	// LarkRequestTrigger is the original request copied onto a worker report.
 	LarkRequestTrigger string   `json:"lark_request_trigger,omitempty"`
@@ -85,14 +89,18 @@ type Trigger struct {
 	Key            string    `json:"key,omitempty"` // idempotency key
 	Ref            string    `json:"ref,omitempty"` // related object id (worker, timer…)
 	// Watch / message trigger attribution metadata.
-	WatchRuleID     string `json:"watch_rule_id,omitempty"`
-	WatchMsgKey     string `json:"watch_msg_key,omitempty"`
-	WatchReplyMode  string `json:"watch_reply_mode,omitempty"`
-	WatchNoAIFooter bool   `json:"watch_no_ai_footer,omitempty"`
+	WatchRuleID     string               `json:"watch_rule_id,omitempty"`
+	WatchMsgKey     string               `json:"watch_msg_key,omitempty"`
+	WatchReplyMode  string               `json:"watch_reply_mode,omitempty"`
+	WatchNoAIFooter bool                 `json:"watch_no_ai_footer,omitempty"`
+	WatchPrompt     *watchPromptSnapshot `json:"watch_prompt,omitempty"`
 	// WatchBatchID groups the individual message references carried by one
 	// merged wake. WatchMsgKey remains the latest/default reply anchor.
 	WatchBatchID   string             `json:"watch_batch_id,omitempty"`
 	WatchBatchMsgs []WatchBatchMsgRef `json:"watch_batch_msgs,omitempty"`
+	// WatchDeliveryGroup identifies one coalesced Router watch delivery turn
+	// whose member triggers share a single one-reply-per-turn boundary.
+	WatchDeliveryGroup string `json:"watch_delivery_group,omitempty"`
 	// PendingWorking records an owed extension "working" hint that has not been
 	// sent yet. It is durable so a held wake released after a restart still sends
 	// the hint once the connector is ready; the single flusher clears it only when
@@ -101,15 +109,31 @@ type Trigger struct {
 }
 
 // WatchBatchMsgRef identifies one source message inside a merged watch wake.
-// The full source text stays in Trigger.Text and the durable batch item.
+// Structured per-item fields allow partial pruning and compact delivery
+// rendering to rebuild prompts, sender/thread anchors, and media sets directly
+// without brittle free-text parsing.
 type WatchBatchMsgRef struct {
-	MsgKey     string    `json:"msg_key"`
-	MsgID      string    `json:"msg_id,omitempty"`
-	Sender     string    `json:"sender,omitempty"`
-	SenderName string    `json:"sender_name,omitempty"`
-	Thread     string    `json:"thread,omitempty"`
-	InboxHref  string    `json:"inbox_href,omitempty"`
-	At         time.Time `json:"at,omitzero"`
+	MsgKey           string              `json:"msg_key"`
+	MsgID            string              `json:"msg_id,omitempty"`
+	RootID           string              `json:"root_id,omitempty"`
+	Topic            string              `json:"topic,omitempty"`
+	Channel          string              `json:"channel,omitempty"`
+	Chat             string              `json:"chat,omitempty"`
+	ChatName         string              `json:"chat_name,omitempty"`
+	ChatKind         string              `json:"chat_kind,omitempty"`
+	Sender           string              `json:"sender,omitempty"`
+	SenderName       string              `json:"sender_name,omitempty"`
+	Thread           string              `json:"thread,omitempty"`
+	InboxHref        string              `json:"inbox_href,omitempty"`
+	Summary          string              `json:"summary,omitempty"`
+	Quote            string              `json:"quote,omitempty"`
+	Body             string              `json:"body,omitempty"`
+	Unsupported      []string            `json:"unsupported,omitempty"`
+	Images           []string            `json:"images,omitempty"`
+	Files            []string            `json:"files,omitempty"`
+	MediaRefs        []extproto.MediaRef `json:"media_refs,omitempty"`
+	MediaUnavailable bool                `json:"media_unavailable,omitempty"`
+	At               time.Time           `json:"at,omitzero"`
 }
 
 func (t *Trigger) watchBatchMessage(msgKey string) (WatchBatchMsgRef, bool) {
@@ -128,6 +152,25 @@ func (t *Trigger) watchBatchMessage(msgKey string) (WatchBatchMsgRef, bool) {
 func (t *Trigger) watchBatchHasMsgKey(msgKey string) bool {
 	_, ok := t.watchBatchMessage(msgKey)
 	return ok
+}
+
+func (t *Trigger) watchLatestMsgAt() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	var latest time.Time
+	for _, item := range t.WatchBatchMsgs {
+		if item.At.After(latest) {
+			latest = item.At
+		}
+	}
+	if !latest.IsZero() {
+		return latest
+	}
+	if !t.WatchOriginAt.IsZero() {
+		return t.WatchOriginAt
+	}
+	return t.At
 }
 
 func (t *Trigger) effectiveExtSource() string {
@@ -151,12 +194,13 @@ func (t *Trigger) effectiveExtThread() string {
 }
 
 type deliveryAttempt struct {
-	Pane         string            `json:"pane"`
-	At           time.Time         `json:"at"`
-	SessionStart bool              `json:"session_start,omitempty"`
-	TailGen      uint64            `json:"tail_gen,omitempty"`
-	ReadBack     *deliveryReadBack `json:"read_back,omitempty"`
-	Baseline     *deliveryBaseline `json:"baseline,omitempty"`
+	Pane                  string            `json:"pane"`
+	At                    time.Time         `json:"at"`
+	SessionStart          bool              `json:"session_start,omitempty"`
+	TailGen               uint64            `json:"tail_gen,omitempty"`
+	NewWatchDeliveryGroup bool              `json:"new_watch_delivery_group,omitempty"`
+	ReadBack              *deliveryReadBack `json:"read_back,omitempty"`
+	Baseline              *deliveryBaseline `json:"baseline,omitempty"`
 }
 
 // deliveryBaseline records the pre-submit terminal and log state for a retry

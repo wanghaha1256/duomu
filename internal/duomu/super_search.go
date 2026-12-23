@@ -1,14 +1,17 @@
 package duomu
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -284,6 +287,217 @@ type searchQueryPlan struct {
 	loose     bool
 }
 
+const browseEntriesThreadSQL = `SELECT data, n FROM entries
+	WHERE thread = ?
+	  AND n < ?
+	  AND json_valid(data)
+	  AND data->>'role' IN ('user', 'collie')
+	  AND COALESCE(json_extract(data, '$.removed'), 0) = 0
+	ORDER BY n DESC
+	LIMIT ?`
+
+func encodeBrowseCursor(beforeN int64) string {
+	if beforeN <= 0 {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte("n:" + strconv.FormatInt(beforeN, 10)))
+}
+
+func decodeBrowseCursor(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return math.MaxInt64
+	}
+	if b, err := base64.RawURLEncoding.DecodeString(raw); err == nil {
+		if s := strings.TrimPrefix(string(b), "n:"); s != string(b) {
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return math.MaxInt64
+}
+
+type browseEntryItem struct {
+	entry *Entry
+	n     int64
+}
+
+func browseThreadMatch(entryThread, wantThread string) bool {
+	if wantThread == mainThread {
+		return entryThread == mainThread || entryThread == ""
+	}
+	return entryThread == wantThread
+}
+
+// BrowseChat returns recent indexable messages in one conversation thread,
+// newest first, via reverse index seeks on partial index
+// entries_search_thread_n(thread, n) merged with in-memory entries (skipping
+// timeline events and removed rows without full-table scan, temp B-tree, or COUNT(*)).
+func (sp *Super) BrowseChat(thread string, limit int, cursor string) (SearchResult, error) {
+	rawThread := strings.TrimSpace(thread)
+	if rawThread == "" {
+		rawThread = mainThread
+	}
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	} else if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+	out := SearchResult{Results: []SearchHit{}, Scope: searchScopeChat}
+	if sp == nil || sp.db == nil {
+		return out, nil
+	}
+	beforeN := decodeBrowseCursor(cursor)
+	memByID := sp.searchMemEntries()
+	memItems := make([]browseEntryItem, 0, len(memByID))
+	for _, e := range memByID {
+		if e == nil || e.ID == "" || !browseThreadMatch(e.Thread, rawThread) {
+			continue
+		}
+		n := idNum(e.ID)
+		if n <= 0 || n >= beforeN {
+			continue
+		}
+		memItems = append(memItems, browseEntryItem{entry: e, n: n})
+	}
+	slices.SortFunc(memItems, func(a, b browseEntryItem) int {
+		if order := cmp.Compare(b.n, a.n); order != 0 {
+			return order
+		}
+		return cmp.Compare(b.entry.ID, a.entry.ID)
+	})
+	memIdx := 0
+
+	type dbArm struct {
+		thread string
+		before int64
+		buf    []browseEntryItem
+		idx    int
+		done   bool
+	}
+	armThreads := []string{rawThread}
+	if rawThread == mainThread {
+		armThreads = append(armThreads, "")
+	}
+	arms := make([]dbArm, len(armThreads))
+	for i, th := range armThreads {
+		arms[i] = dbArm{thread: th, before: beforeN}
+	}
+	batchSize := max(limit*2, 16)
+	refill := func(arm *dbArm) error {
+		if arm.done || arm.idx < len(arm.buf) {
+			return nil
+		}
+		rows, err := sp.db.Query(browseEntriesThreadSQL, arm.thread, arm.before, batchSize)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		arm.buf = arm.buf[:0]
+		arm.idx = 0
+		var lastN int64
+		count := 0
+		for rows.Next() {
+			var raw string
+			var n int64
+			if err := rows.Scan(&raw, &n); err != nil {
+				return err
+			}
+			count++
+			lastN = n
+			var e Entry
+			if json.Unmarshal([]byte(raw), &e) == nil && e.ID != "" {
+				arm.buf = append(arm.buf, browseEntryItem{entry: &e, n: n})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if count < batchSize || lastN <= 1 {
+			arm.done = true
+		} else {
+			arm.before = lastN
+		}
+		return nil
+	}
+
+	seen := make(map[string]bool, limit+1)
+	collected := make([]browseEntryItem, 0, limit+1)
+	target := limit + 1
+	for len(collected) < target {
+		bestSource := -1 // -2 = mem, >=0 = db arm index
+		var best browseEntryItem
+		if memIdx < len(memItems) {
+			bestSource = -2
+			best = memItems[memIdx]
+		}
+		for i := range arms {
+			if err := refill(&arms[i]); err != nil {
+				return out, fmt.Errorf("browse entries: %w", err)
+			}
+			if arms[i].idx >= len(arms[i].buf) {
+				continue
+			}
+			cand := arms[i].buf[arms[i].idx]
+			if bestSource == -1 || cand.n > best.n || (cand.n == best.n && cand.entry.ID > best.entry.ID) {
+				bestSource = i
+				best = cand
+			}
+		}
+		if bestSource == -1 {
+			break
+		}
+		if bestSource == -2 {
+			memIdx++
+		} else {
+			arms[bestSource].idx++
+		}
+		if seen[best.entry.ID] {
+			continue
+		}
+		seen[best.entry.ID] = true
+		e := best.entry
+		if mem := memByID[e.ID]; mem != nil {
+			e = mem
+		}
+		if !searchEntryIndexable(e) || !browseThreadMatch(e.Thread, rawThread) {
+			continue
+		}
+		collected = append(collected, browseEntryItem{entry: e, n: best.n})
+	}
+
+	hasMore := false
+	if len(collected) > limit {
+		hasMore = true
+		collected = collected[:limit]
+	}
+	hits := make([]SearchHit, 0, len(collected))
+	for _, item := range collected {
+		e := item.entry
+		hits = append(hits, SearchHit{
+			ID:      e.ID,
+			Role:    e.Role,
+			At:      e.At,
+			Snippet: entrySearchSnippet(e, nil),
+			Topic:   strings.TrimSpace(e.Topic),
+			Kind:    searchKindEntry,
+			Title:   strings.TrimSpace(e.Topic),
+			Thread:  e.Thread,
+		})
+	}
+	out.Results = hits
+	out.Total = len(hits)
+	out.HasMore = hasMore
+	if hasMore && len(collected) > 0 {
+		out.NextCursor = encodeBrowseCursor(collected[len(collected)-1].n)
+	}
+	return out, nil
+}
+
 // SearchScoped runs one FTS5 query over search_docs. scope=chat (or empty)
 // queries one conversation thread newest-first; scope=all/worker/topic/memory/file
 // rank by BM25 + recency + boost. An explicit non-empty thread under scope=all
@@ -332,6 +546,7 @@ func (sp *Super) SearchScoped(thread, query string, limit int, scope, cursor str
 			filterArgs = append(filterArgs, rawThread)
 		}
 	case searchScopeAll:
+		where = append(where, "d.kind IN ('entry','worker','topic','memory','dream','file')")
 		where = append(where, "(d.kind != 'entry' OR json_extract(d.route_json,'$.role') IN ('user','collie'))")
 		if rawThread != "" {
 			if rawThread == mainThread {
@@ -615,8 +830,12 @@ func (sp *Super) suppressedQuoteEntryDocs(plan searchQueryPlan, terms [][]rune, 
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	parentMatched := map[string]bool{}
-	var suppressed map[string]bool
+	type quoteCheck struct {
+		docID    string
+		parentID string
+	}
+	var checks []quoteCheck
+	parentIDs := map[string]bool{}
 	for docID := range candidates {
 		id := strings.TrimPrefix(docID, "entry:")
 		e := sp.searchLoadEntry(id, mem)
@@ -624,44 +843,87 @@ func (sp *Super) suppressedQuoteEntryDocs(plan searchQueryPlan, terms [][]rune, 
 			continue
 		}
 		parentID := e.Re.Entry
-		ok, checked := parentMatched[parentID]
-		if !checked {
-			parent := sp.searchLoadEntry(parentID, mem)
-			ok = searchEntryIndexable(parent) && entrySelfMatches(parent, terms)
-			if ok {
-				matched, err := sp.searchDocMatches(plan, "entry:"+parentID)
-				if err != nil {
-					return nil, err
-				}
-				ok = matched
-			}
-			parentMatched[parentID] = ok
+		checks = append(checks, quoteCheck{docID: docID, parentID: parentID})
+		parentIDs[parentID] = true
+	}
+	if len(checks) == 0 {
+		return nil, nil
+	}
+	// Pre-filter parents that self-match in memory/DB, then batch-verify FTS
+	// matches in chunks of 400 to avoid O(N) individual FTS queries on common terms.
+	var toQuery []string
+	for parentID := range parentIDs {
+		parent := sp.searchLoadEntry(parentID, mem)
+		if searchEntryIndexable(parent) && entrySelfMatches(parent, terms) {
+			toQuery = append(toQuery, "entry:"+parentID)
 		}
-		if ok {
+	}
+	parentMatched := map[string]bool{}
+	const batchSize = 400
+	for start := 0; start < len(toQuery); start += batchSize {
+		end := min(len(toQuery), start+batchSize)
+		chunk := toQuery[start:end]
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		qParent := `SELECT d.doc_id ` + plan.fromWhere + ` AND d.doc_id IN (` + marks + `)`
+		args := make([]any, 0, len(plan.args)+len(chunk))
+		args = append(args, plan.args...)
+		for _, docID := range chunk {
+			args = append(args, docID)
+		}
+		pRows, err := sp.db.Query(qParent, args...)
+		if err != nil {
+			return nil, err
+		}
+		for pRows.Next() {
+			var docID string
+			if err := pRows.Scan(&docID); err != nil {
+				pRows.Close()
+				return nil, err
+			}
+			parentMatched[strings.TrimPrefix(docID, "entry:")] = true
+		}
+		if err := pRows.Err(); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		pRows.Close()
+	}
+	var suppressed map[string]bool
+	for _, c := range checks {
+		if parentMatched[c.parentID] {
 			if suppressed == nil {
 				suppressed = map[string]bool{}
 			}
-			suppressed[docID] = true
+			suppressed[c.docID] = true
 		}
 	}
 	return suppressed, nil
 }
 
-func (sp *Super) searchCount(query string, args []any) (int, error) {
-	return sp.searchCountContext(context.Background(), query, args)
+func searchRecencyBonus(nowMS, ts int64) float64 {
+	if ts <= 0 || nowMS <= 0 {
+		return 0
+	}
+	ratio := float64(nowMS-ts) / float64(searchRecencyWindowMS)
+	if ratio < 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	return searchRecencyWeight * (1.0 - ratio)
 }
 
-func (sp *Super) searchCountContext(ctx context.Context, query string, args []any) (int, error) {
+func searchCountDB(ctx context.Context, db *sql.DB, query string, args []any) (int, error) {
 	var n int
-	if err := sp.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 		return 0, err
 	}
 	return n, nil
 }
 
-func (sp *Super) searchExistsContext(ctx context.Context, query string, args []any) (bool, error) {
+func searchExistsDB(ctx context.Context, db *sql.DB, query string, args []any) (bool, error) {
 	var one int
-	err := sp.db.QueryRowContext(ctx, query, args...).Scan(&one)
+	err := db.QueryRowContext(ctx, query, args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -671,21 +933,17 @@ func (sp *Super) searchExistsContext(ctx context.Context, query string, args []a
 	return true, nil
 }
 
-func (sp *Super) searchRows(query string, args []any) ([]searchRawRow, error) {
-	return sp.searchRowsContext(context.Background(), query, args)
-}
-
-func (sp *Super) searchRowsContext(ctx context.Context, query string, args []any) ([]searchRawRow, error) {
+func searchRowsDB(ctx context.Context, db *sql.DB, query string, args []any) ([]searchRawRow, error) {
 	var out []searchRawRow
-	err := sp.scanSearchRowsContext(ctx, query, args, func(r searchRawRow) (bool, error) {
+	err := scanSearchRowsDB(ctx, db, query, args, func(r searchRawRow) (bool, error) {
 		out = append(out, r)
 		return true, nil
 	})
 	return out, err
 }
 
-func (sp *Super) scanSearchRowsContext(ctx context.Context, query string, args []any, fn func(searchRawRow) (bool, error)) error {
-	rows, err := sp.db.QueryContext(ctx, query, args...)
+func scanSearchRowsDB(ctx context.Context, db *sql.DB, query string, args []any, fn func(searchRawRow) (bool, error)) error {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -710,6 +968,30 @@ func (sp *Super) scanSearchRowsContext(ctx context.Context, query string, args [
 		return err
 	}
 	return rows.Err()
+}
+
+func (sp *Super) searchCount(query string, args []any) (int, error) {
+	return searchCountDB(context.Background(), sp.db, query, args)
+}
+
+func (sp *Super) searchCountContext(ctx context.Context, query string, args []any) (int, error) {
+	return searchCountDB(ctx, sp.db, query, args)
+}
+
+func (sp *Super) searchExistsContext(ctx context.Context, query string, args []any) (bool, error) {
+	return searchExistsDB(ctx, sp.db, query, args)
+}
+
+func (sp *Super) searchRows(query string, args []any) ([]searchRawRow, error) {
+	return searchRowsDB(context.Background(), sp.db, query, args)
+}
+
+func (sp *Super) searchRowsContext(ctx context.Context, query string, args []any) ([]searchRawRow, error) {
+	return searchRowsDB(ctx, sp.db, query, args)
+}
+
+func (sp *Super) scanSearchRowsContext(ctx context.Context, query string, args []any, fn func(searchRawRow) (bool, error)) error {
+	return scanSearchRowsDB(ctx, sp.db, query, args, fn)
 }
 
 func (sp *Super) searchMemEntries() map[string]*Entry {
@@ -738,6 +1020,9 @@ func (sp *Super) searchLoadEntry(id string, mem map[string]*Entry) *Entry {
 
 func entrySearchSnippet(e *Entry, terms [][]rune) string {
 	clean := cleanSearchText(e, false)
+	if len(terms) == 0 {
+		return clipSearchRunes(oneLine(clean), searchSnippetRunes)
+	}
 	if snip, ok := matchTermsSnippet(clean, terms); ok {
 		return snip
 	}
@@ -831,6 +1116,9 @@ func termsBigramMatch(text string, terms [][]rune) bool {
 
 func bodySearchSnippet(body string, terms [][]rune) string {
 	clean := oneLine(body)
+	if len(terms) == 0 {
+		return clipSearchRunes(clean, searchSnippetRunes)
+	}
 	if snip, ok := matchTermsSnippet(clean, terms); ok {
 		return snip
 	}
@@ -957,17 +1245,175 @@ func (s *Server) authorizeSuperSearch(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
+func isExternalOrDraftThread(thread string) bool {
+	return strings.HasPrefix(thread, extThreadPrefix) || strings.HasPrefix(thread, draftThreadPrefix)
+}
+
+func isExternalOrDraftTrigger(t *Trigger) bool {
+	if t == nil {
+		return false
+	}
+	if isExternalOrDraftThread(t.Thread) || isExternalOrDraftThread(t.WatchOriginThread) {
+		return true
+	}
+	return strings.HasPrefix(t.Source, extThreadPrefix) ||
+		strings.HasPrefix(t.WatchOriginSource, extThreadPrefix) ||
+		t.Source == inboxDraftSource || t.Source == inboxDraftResultSource ||
+		t.LarkRequestTrigger != "" || t.LarkRequest != nil || t.DraftRequest != nil
+}
+
+func workerInherentlySearchExcluded(w *Worker) bool {
+	if w == nil {
+		return false
+	}
+	if w.SearchExcluded || w.Restricted || w.Conv != "" || w.LarkRequestTrigger != "" || w.DraftTrigger != "" {
+		return true
+	}
+	return isExternalOrDraftThread(w.Thread)
+}
+
+func workerSearchSessionKeys(w *Worker) []string {
+	if w == nil {
+		return nil
+	}
+	var sessions []string
+	if w.Session != "" {
+		sessions = append(sessions, w.Session)
+	}
+	if w.StopSession != "" && w.StopSession != w.Session {
+		sessions = append(sessions, w.StopSession)
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+	kindsList := []string{"claude", "codex", "agy"}
+	if kind := externalKinds[w.Kind]; kind != "" {
+		kindsList = []string{kind}
+	}
+	keys := make([]string, 0, len(sessions)*len(kindsList))
+	for _, sess := range sessions {
+		for _, k := range kindsList {
+			keys = append(keys, sessionKey(w.Machine, k, sess))
+		}
+	}
+	return keys
+}
+
+func (sp *Super) publishExcludedSessionKeysLocked(keys []string) {
+	if sp == nil || sp.st == nil || len(keys) == 0 {
+		return
+	}
+	if sp.st.ExcludedSessions == nil {
+		sp.st.ExcludedSessions = map[string]bool{}
+	}
+	for _, k := range keys {
+		if k != "" {
+			sp.st.ExcludedSessions[k] = true
+		}
+	}
+}
+
+func (sp *Super) recordExcludedSessionKeysLocked(keys []string) {
+	if sp == nil || sp.st == nil || len(keys) == 0 {
+		return
+	}
+	if sp.st.pendingExcludedSessions == nil {
+		sp.st.pendingExcludedSessions = map[string]bool{}
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		sp.st.pendingExcludedSessions[k] = true
+		if sp.db == nil {
+			if sp.st.ExcludedSessions == nil {
+				sp.st.ExcludedSessions = map[string]bool{}
+			}
+			sp.st.ExcludedSessions[k] = true
+		}
+	}
+}
+
+func (sp *Super) setWorkerSessionLocked(w *Worker, session string) {
+	if w == nil {
+		return
+	}
+	excluded := sp != nil && sp.workerContentSearchExcludedLocked(w)
+	if excluded {
+		if !w.SearchExcluded {
+			w.SearchExcluded = true
+		}
+		sp.recordExcludedSessionKeysLocked(workerSearchSessionKeys(w))
+	}
+	w.setSession(session)
+	if excluded {
+		sp.recordExcludedSessionKeysLocked(workerSearchSessionKeys(w))
+	}
+}
+
+func (sp *Super) markWorkerSearchExcludedLocked(w *Worker) bool {
+	if w == nil {
+		return false
+	}
+	changed := false
+	if !w.SearchExcluded {
+		w.SearchExcluded = true
+		changed = true
+	}
+	if keys := workerSearchSessionKeys(w); len(keys) > 0 {
+		sp.recordExcludedSessionKeysLocked(keys)
+	}
+	return changed
+}
+
+func (sp *Super) sessionSearchExcludedLocked(machine, kind, session string) bool {
+	if sp == nil || sp.st == nil || session == "" || (len(sp.st.ExcludedSessions) == 0 && len(sp.st.pendingExcludedSessions) == 0) {
+		return false
+	}
+	hasKey := func(k string) bool {
+		return sp.st.ExcludedSessions[k] || sp.st.pendingExcludedSessions[k]
+	}
+	if k := externalKinds[kind]; k != "" {
+		return hasKey(sessionKey(machine, k, session))
+	}
+	for _, k := range []string{"claude", "codex", "agy"} {
+		if hasKey(sessionKey(machine, k, session)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sp *Super) sessionIDSearchExcludedLocked(sessionID string) bool {
+	return sp.sessionSearchExcludedLocked("", "", sessionID)
+}
+
+// workerContentSearchExcludedLocked reports whether a worker's session content
+// belongs to a restricted, external, or draft context that must be excluded
+// from private session search results. Unlike workerSearchBlockedLocked (which
+// also denies ended workers from calling search APIs), ordinary ended workers
+// remain searchable.
+func (sp *Super) workerContentSearchExcludedLocked(w *Worker) bool {
+	if w == nil {
+		return false
+	}
+	if workerInherentlySearchExcluded(w) {
+		return true
+	}
+	if w.Session != "" && sp.sessionSearchExcludedLocked(w.Machine, w.Kind, w.Session) {
+		return true
+	}
+	if w.StopSession != "" && w.StopSession != w.Session && sp.sessionSearchExcludedLocked(w.Machine, w.Kind, w.StopSession) {
+		return true
+	}
+	return sp.workerOnExternalLocked(w, false)
+}
+
 func (sp *Super) workerSearchBlockedLocked(w *Worker) bool {
 	if w == nil || w.Ended {
 		return true
 	}
-	if w.Restricted || w.Conv != "" || w.LarkRequestTrigger != "" || w.DraftTrigger != "" {
-		return true
-	}
-	if strings.HasPrefix(w.Thread, extThreadPrefix) || strings.HasPrefix(w.Thread, draftThreadPrefix) {
-		return true
-	}
-	return sp.workerOnExternalLocked(w, false)
+	return sp.workerContentSearchExcludedLocked(w)
 }
 
 func (sp *Super) routerSearchBlockedLocked() bool {

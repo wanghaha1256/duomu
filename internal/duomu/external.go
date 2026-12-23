@@ -244,12 +244,20 @@ func transcriptSourceModTime(path, format string) time.Time {
 // never pile up blocked discoveries. gen is the invalidation generation: a
 // refresh that lost a forgetExternal() while scanning must not publish its
 // stale snapshot over the invalidation.
+type externalCacheEntry struct {
+	at   time.Time
+	list []*External
+}
+
 var externalCache struct {
 	sync.Mutex
-	at    time.Time
-	list  []*External
-	gen   uint64
-	ready chan struct{}
+	// Legacy/direct test-seeding fields (never written by externalSessions itself).
+	at        time.Time
+	list      []*External
+	byHome    map[string]externalCacheEntry
+	gen       uint64
+	ready     chan struct{}
+	readyHome string
 }
 
 const externalCacheTTL = 4 * time.Second
@@ -260,6 +268,8 @@ var listExternalProcs = listProcs
 func forgetExternal() {
 	externalCache.Lock()
 	externalCache.at = time.Time{}
+	externalCache.list = nil
+	clear(externalCache.byHome)
 	externalCache.gen++
 	externalCache.Unlock()
 }
@@ -286,10 +296,25 @@ func (s *Server) externalSessions() []*External {
 		externalCache.Unlock()
 		return list
 	}
+	if ent, ok := externalCache.byHome[s.home]; ok && time.Since(ent.at) < externalCacheTTL && ent.list != nil {
+		list := ent.list
+		externalCache.Unlock()
+		return list
+	}
 	ready := externalCache.ready
+	if ready != nil && externalCache.readyHome != s.home {
+		externalCache.Unlock()
+		list, ok := s.discoverExternalSessions()
+		if !ok {
+			return []*External{}
+		}
+		sortSessions(list)
+		return list
+	}
 	if ready == nil {
 		ready = make(chan struct{})
 		externalCache.ready = ready
+		externalCache.readyHome = s.home
 		gen := externalCache.gen
 		externalCache.Unlock()
 
@@ -301,11 +326,14 @@ func (s *Server) externalSessions() []*External {
 		defer func() {
 			externalCache.Lock()
 			if ok && externalCache.gen == gen {
-				externalCache.at = time.Now()
-				externalCache.list = list
+				if externalCache.byHome == nil {
+					externalCache.byHome = map[string]externalCacheEntry{}
+				}
+				externalCache.byHome[s.home] = externalCacheEntry{at: time.Now(), list: list}
 			}
 			if externalCache.ready == ready {
 				externalCache.ready = nil
+				externalCache.readyHome = ""
 			}
 			close(ready)
 			externalCache.Unlock()
@@ -313,7 +341,10 @@ func (s *Server) externalSessions() []*External {
 		list, ok = s.discoverExternalSessions()
 		if ok {
 			externalCache.Lock()
-			previous := externalCache.list
+			var previous []*External
+			if ent, exists := externalCache.byHome[s.home]; exists {
+				previous = ent.list
+			}
 			externalCache.Unlock()
 			stabilizeProcessStarts(list, previous)
 			sortSessions(list)
@@ -581,6 +612,11 @@ func (s *Server) externalByID(id string) *External {
 func (s *Server) viewableByID(id string) *External {
 	externalCache.Lock()
 	cached, at := externalCache.list, externalCache.at
+	if cached == nil {
+		if ent, ok := externalCache.byHome[s.home]; ok {
+			cached, at = ent.list, ent.at
+		}
+	}
 	externalCache.Unlock()
 	if time.Since(at) < time.Minute {
 		for _, e := range cached {

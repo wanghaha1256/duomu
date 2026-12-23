@@ -45,7 +45,10 @@ func (sp *Super) retireBotAgentLocked(w *Worker) {
 		w.Status = "gone"
 	}
 	if th := sp.st.Threads[w.Thread]; th != nil {
-		th.Subscribers = remove(th.Subscribers, w.Name)
+		sp.removeSubscriberLocked(th, w.Name)
+	}
+	if sp.workerContentSearchExcludedLocked(w) {
+		sp.markWorkerSearchExcludedLocked(w)
 	}
 	sp.changed()
 }
@@ -89,7 +92,7 @@ func (sp *Super) finishBotAgentRetirements(ctx context.Context, answered map[str
 			log.Printf("retire worker %s: %v", w.Name, err)
 		} else if _, ok := sp.workerMatchesGenerationLocked(snapshot.Name, w, createdAt); ok && w.WorkspaceID == snapshot.WorkspaceID && w.PaneID == snapshot.PaneID {
 			if w.Session == "" && session != "" {
-				w.setSession(session)
+				sp.setWorkerSessionLocked(w, session)
 			}
 			if tailText != "" {
 				if key, ok := terminalTailKey(w.Machine, w.Kind, w.Session); ok {

@@ -2,7 +2,9 @@ package duomu
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/TaoSama/duomu/internal/extproto"
@@ -87,8 +89,11 @@ func pruneTerminalWatchBatches(db *sql.DB, cutoffMs int64) error {
 		watchBatchStatusCollecting, cutoffMs); err != nil {
 		return err
 	}
-	_, err := db.Exec(`DELETE FROM ext_watch_batches WHERE status<>? AND updated_at<?`,
-		watchBatchStatusCollecting, cutoffMs)
+	if _, err := db.Exec(`DELETE FROM ext_watch_batches WHERE status<>? AND updated_at<?`,
+		watchBatchStatusCollecting, cutoffMs); err != nil {
+		return err
+	}
+	_, err := db.Exec(`DELETE FROM ext_self_replies WHERE at<?`, cutoffMs)
 	return err
 }
 
@@ -110,26 +115,86 @@ type watchQuotaError string
 
 func (e watchQuotaError) Error() string { return string(e) }
 
-// watchReplyRefused reports a reply refused by the one-reply-per-batch rule
-// or the rule's reply quota.
+// watchReplyRefused reports a reply refused by the one-reply-per-batch rule,
+// a stale draft after the human already replied, or the rule's reply quota.
 func watchReplyRefused(err error) bool {
 	var quota watchQuotaError
-	return errors.Is(err, errWatchBatchReplied) || errors.Is(err, errWatchReplyApproved) || errors.As(err, &quota)
+	return errors.Is(err, errWatchBatchReplied) || errors.Is(err, errWatchReplyApproved) ||
+		errors.Is(err, errWatchSelfReplied) || errors.As(err, &quota)
 }
+
+// SQLite requires the original partial-index predicate alongside comparisons
+// on the CASE expression. Keep these fragments shared with the schema.
+const (
+	watchTriggerGroupValue = `json_extract(data, '$.watch_delivery_group')`
+	watchEntryBatchValue   = `json_extract(data, '$.inbox_reminder.watch_batch_id')`
+	watchEntryGroupValue   = `json_extract(data, '$.inbox_reminder.watch_delivery_group')`
+	watchTriggerGroupExpr  = `CASE WHEN json_valid(data) THEN ` + watchTriggerGroupValue + ` END`
+	watchEntryBatchExpr    = `CASE WHEN json_valid(data) THEN ` + watchEntryBatchValue + ` END`
+	watchEntryGroupExpr    = `CASE WHEN json_valid(data) THEN ` + watchEntryGroupValue + ` END`
+	watchEntryNotRemoved   = ` AND COALESCE(json_extract(data, '$.removed'), 0) = 0`
+	watchTriggerGroupWhere = `json_valid(data) AND ` + watchTriggerGroupValue + ` IS NOT NULL`
+	watchEntryBatchWhere   = `json_valid(data) AND ` + watchEntryBatchValue + ` IS NOT NULL` + watchEntryNotRemoved
+	watchEntryGroupWhere   = `json_valid(data) AND ` + watchEntryGroupValue + ` IS NOT NULL` + watchEntryNotRemoved
+)
 
 type singleRowQuerier interface {
 	QueryRow(string, ...any) *sql.Row
 }
 
-// watchBatchRepliedLocked refuses a second reply to one merged batch. The
-// reply already given is either a draft entry or an outbox send that has not
-// failed; both are checked under sp.mu in the step that records the new
-// reply, so no separate claim can outlive a crash.
-func (sp *Super) watchBatchRepliedLocked(q singleRowQuerier, batchID string) error {
+type sqlQuerier interface {
+	singleRowQuerier
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func (sp *Super) watchDeliveryGroupTriggersLocked(q sqlQuerier, groupID string) ([]*Trigger, error) {
+	if q == nil || groupID == "" {
+		return nil, nil
+	}
+	rows, err := q.Query(`SELECT data FROM triggers
+		WHERE `+watchTriggerGroupWhere+` AND `+watchTriggerGroupExpr+` = ?`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Trigger
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var t Trigger
+		if err := json.Unmarshal([]byte(raw), &t); err != nil {
+			continue
+		}
+		out = append(out, &t)
+	}
+	return out, rows.Err()
+}
+
+// watchBatchRepliedLocked refuses a second reply to one merged batch. Both
+// in-memory entries and persisted SQLite entries/outbox rows are checked under
+// sp.mu (and inside the write transaction) so the one-reply boundary holds even
+// after older drafts age out of the in-memory entry window.
+func (sp *Super) watchBatchRepliedLocked(q sqlQuerier, batchID string) error {
+	if batchID == "" {
+		return nil
+	}
 	for _, e := range sp.st.Entries {
-		if e.InboxReminder != nil && e.InboxReminder.WatchBatchID == batchID {
+		if e != nil && !e.Removed && e.InboxReminder != nil && e.InboxReminder.WatchBatchID == batchID {
 			return errWatchBatchReplied
 		}
+	}
+	if q == nil {
+		return nil
+	}
+	var drafted int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM entries
+		WHERE `+watchEntryBatchWhere+` AND `+watchEntryBatchExpr+` = ?`, batchID).Scan(&drafted); err != nil {
+		return err
+	}
+	if drafted > 0 {
+		return errWatchBatchReplied
 	}
 	var sent int
 	if err := q.QueryRow(`SELECT COUNT(*) FROM ext_outbox o JOIN ext_watch_batches b ON b.trigger_id = o.data->>'trigger'
@@ -143,26 +208,142 @@ func (sp *Super) watchBatchRepliedLocked(q singleRowQuerier, batchID string) err
 	return nil
 }
 
-// watchReplyBatchLocked returns the merged batch a send answers, if any. It
-// may read SQLite, so call it before opening the send's transaction.
+// watchDeliveryGroupRepliedLocked enforces one reply (draft or direct send)
+// across all member triggers of a coalesced Router watch delivery turn,
+// checking both in-memory state and persisted SQLite entries/triggers/outbox so
+// historical drafts past the 600-entry memory window still block duplicates.
+func (sp *Super) watchDeliveryGroupRepliedLocked(q sqlQuerier, groupID string) error {
+	if groupID == "" {
+		return nil
+	}
+	memberIDs := map[string]bool{}
+	memberBatches := map[string]bool{}
+	for _, t := range sp.st.Triggers {
+		if t != nil && t.WatchDeliveryGroup == groupID {
+			memberIDs[t.ID] = true
+			if t.WatchBatchID != "" {
+				memberBatches[t.WatchBatchID] = true
+			}
+		}
+	}
+	if q != nil {
+		rows, err := q.Query(`SELECT id, COALESCE(json_extract(data, '$.watch_batch_id'), '') FROM triggers
+			WHERE `+watchTriggerGroupWhere+` AND `+watchTriggerGroupExpr+` = ?`, groupID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, bid string
+			if err := rows.Scan(&id, &bid); err != nil {
+				rows.Close()
+				return err
+			}
+			if id != "" {
+				memberIDs[id] = true
+			}
+			if bid != "" {
+				memberBatches[bid] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	for _, e := range sp.st.Entries {
+		if e == nil || e.Removed || e.InboxReminder == nil {
+			continue
+		}
+		if e.InboxReminder.WatchDeliveryGroup == groupID ||
+			(e.InboxReminder.WatchBatchID != "" && memberBatches[e.InboxReminder.WatchBatchID]) {
+			return errWatchBatchReplied
+		}
+	}
+	if q == nil {
+		return nil
+	}
+	var drafted int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM entries
+		WHERE `+watchEntryGroupWhere+` AND `+watchEntryGroupExpr+` = ?`, groupID).Scan(&drafted); err != nil {
+		return err
+	}
+	if drafted > 0 {
+		return errWatchBatchReplied
+	}
+	if len(memberBatches) > 0 {
+		bids := make([]any, 0, len(memberBatches))
+		for bid := range memberBatches {
+			bids = append(bids, bid)
+		}
+		if err := q.QueryRow(`SELECT COUNT(*) FROM entries
+			WHERE `+watchEntryBatchWhere+` AND `+watchEntryBatchExpr+` IN (?`+strings.Repeat(",?", len(bids)-1)+`)`, bids...).Scan(&drafted); err != nil {
+			return err
+		}
+		if drafted > 0 {
+			return errWatchBatchReplied
+		}
+	}
+	var sent int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM ext_outbox
+		WHERE COALESCE(json_extract(data, '$.watch_delivery_group'), '') = ?
+		  AND state NOT IN (?, ?)`,
+		groupID, extproto.DeliveryFailed, extproto.DeliveryExpired).Scan(&sent); err != nil {
+		return err
+	}
+	if sent > 0 {
+		return errWatchBatchReplied
+	}
+	if len(memberIDs) > 0 {
+		ids := make([]any, 0, len(memberIDs)+2)
+		for id := range memberIDs {
+			ids = append(ids, id)
+		}
+		ids = append(ids, extproto.DeliveryFailed, extproto.DeliveryExpired)
+		if err := q.QueryRow(`SELECT COUNT(*) FROM ext_outbox
+			WHERE data->>'trigger' IN (?`+strings.Repeat(",?", len(memberIDs)-1)+`)
+			  AND state NOT IN (?, ?)`, ids...).Scan(&sent); err != nil {
+			return err
+		}
+		if sent > 0 {
+			return errWatchBatchReplied
+		}
+	}
+	return nil
+}
+
+// watchReplyBatchLocked returns the merged batch or coalesced watch trigger a
+// send answers, if any. It may read SQLite, so call it before opening the
+// send's transaction.
 func (sp *Super) watchReplyBatchLocked(o *OutboxItem) (*Trigger, error) {
 	if o.Trigger == "" {
 		return nil, nil
 	}
 	t, err := sp.deliveryTriggerLocked(o.Trigger)
-	if err != nil || t == nil || t.WatchBatchID == "" {
+	if err != nil || t == nil || (t.WatchBatchID == "" && t.WatchDeliveryGroup == "") {
 		return nil, err
 	}
 	return t, nil
 }
 
-// checkWatchReplyTx enforces the batch, approval and quota limits in the
-// transaction that persists the send, so concurrent replies cannot both pass.
-// A quota refusal is written to the hit ledger in the same transaction; the
-// caller commits it without the send.
+// checkWatchReplyTx enforces the batch, coalesced delivery group, approval and
+// quota limits in the transaction that persists the send, so concurrent replies
+// cannot both pass. A quota refusal is written to the hit ledger in the same
+// transaction; the caller commits it without the send.
 func (sp *Super) checkWatchReplyTx(tx *sql.Tx, o *OutboxItem, batch *Trigger) error {
-	if batch != nil {
+	if batch != nil && batch.WatchBatchID != "" {
 		if err := sp.watchBatchRepliedLocked(tx, batch.WatchBatchID); err != nil {
+			return err
+		}
+	}
+	groupID := o.WatchDeliveryGroup
+	if groupID == "" && batch != nil {
+		groupID = batch.WatchDeliveryGroup
+	}
+	if groupID != "" && o.WatchReplyKind != watchReplyKindApproved {
+		if err := sp.watchDeliveryGroupRepliedLocked(tx, groupID); err != nil {
 			return err
 		}
 	}

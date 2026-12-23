@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at
 CREATE INDEX IF NOT EXISTS triggers_status ON triggers(status);
 CREATE INDEX IF NOT EXISTS triggers_thread ON triggers(thread, n);
 CREATE INDEX IF NOT EXISTS idx_triggers_status_source_at ON triggers(status, source, at);
+CREATE INDEX IF NOT EXISTS triggers_watch_delivery_group ON triggers(` + watchTriggerGroupExpr + `)
+    WHERE ` + watchTriggerGroupWhere + `;
 CREATE TABLE IF NOT EXISTS threads  (id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
@@ -59,8 +61,16 @@ CREATE INDEX IF NOT EXISTS entries_conv_n ON entries(n)
       AND COALESCE(json_extract(data, '$.removed'), 0) = 0
       AND thread != 'workbench:asks'
       AND trim(COALESCE(data->>'text', '')) != '';
+CREATE INDEX IF NOT EXISTS entries_search_thread_n ON entries(thread, n)
+    WHERE json_valid(data)
+      AND data->>'role' IN ('user', 'collie')
+      AND COALESCE(json_extract(data, '$.removed'), 0) = 0;
 CREATE INDEX IF NOT EXISTS entries_auto_pick_receipts ON entries(data->>'$.auto_pick.receipt_seq')
     WHERE ` + autoPickFiredWhere + ` AND data->>'$.auto_pick.receipt_seq' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS entries_watch_batch ON entries(` + watchEntryBatchExpr + `)
+    WHERE ` + watchEntryBatchWhere + `;
+CREATE INDEX IF NOT EXISTS entries_watch_delivery_group ON entries(` + watchEntryGroupExpr + `)
+    WHERE ` + watchEntryGroupWhere + `;
 CREATE TABLE IF NOT EXISTS task_followups (path TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, device TEXT NOT NULL, data TEXT NOT NULL);
@@ -127,6 +137,31 @@ CREATE TABLE IF NOT EXISTS terminal_tails (
     reason      TEXT NOT NULL DEFAULT '',
     lines       INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS search_session_refs (
+    id          TEXT PRIMARY KEY,
+    session_key TEXT NOT NULL,
+    machine     TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT '',
+    session     TEXT NOT NULL DEFAULT '',
+    title       TEXT NOT NULL DEFAULT '',
+    cwd         TEXT NOT NULL DEFAULT '',
+    archived    INTEGER NOT NULL DEFAULT 0,
+    last_msg_at INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS search_session_refs_key ON search_session_refs(session_key);
+CREATE TABLE IF NOT EXISTS search_session_delete_outbox (
+    session_key TEXT PRIMARY KEY,
+    machine     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    session     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS search_session_delete_outbox_machine ON search_session_delete_outbox(machine);
+CREATE TABLE IF NOT EXISTS search_session_excluded (
+    session_key TEXT PRIMARY KEY,
+    created_at  INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS lark_perm_requests (
     canonical  TEXT PRIMARY KEY,
     perm       TEXT NOT NULL,
@@ -170,9 +205,15 @@ CREATE TABLE IF NOT EXISTS search_session_state (
     last_msg_at    INTEGER NOT NULL DEFAULT 0,
     updated_at     INTEGER NOT NULL DEFAULT 0,
     pending_tools  TEXT NOT NULL DEFAULT '',
-    indexed_eof    INTEGER NOT NULL DEFAULT 0
+    indexed_eof    INTEGER NOT NULL DEFAULT 0,
+    archived       INTEGER NOT NULL DEFAULT 0,
+    turn_id_ver    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS search_session_state_updated ON search_session_state(updated_at);
+CREATE TABLE IF NOT EXISTS search_session_deleted (
+    session_key TEXT PRIMARY KEY,
+    deleted_at  INTEGER NOT NULL DEFAULT 0
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     doc_id UNINDEXED,
     kind UNINDEXED,
@@ -230,6 +271,9 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if _, err := purgeRemoteSessionSearchDocs(db); err != nil {
+		log.Printf("search: deferred remote session index purge during openDB (will retry in background): %v", err)
+	}
 	if err := migrateExtWatchHits(db); err != nil {
 		db.Close()
 		return nil, err
@@ -268,7 +312,55 @@ func migrateSearchSessionState(db *sql.DB) error {
 			return err
 		}
 	}
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('search_session_state') WHERE name='archived'`).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		if _, err := db.Exec(`ALTER TABLE search_session_state ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('search_session_state') WHERE name='turn_id_ver'`).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		if _, err := db.Exec(`ALTER TABLE search_session_state ADD COLUMN turn_id_ver INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// purgeRemoteSessionSearchDocs removes any pre-existing remote-machine
+// transcript bodies and FTS5 entries from the Hub's herd.db so transcript text
+// stays strictly on the machine that owns the session (data-stays-local).
+// It returns (true, nil) if remote rows were found and purged, (false, nil) if
+// already clean, or (false, err) with the transaction rolled back so callers
+// can retry without blocking startup.
+func purgeRemoteSessionSearchDocs(db *sql.DB) (bool, error) {
+	var hasRemote int
+	if err := db.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM search_session_state WHERE machine != ''
+		UNION ALL
+		SELECT 1 FROM search_docs WHERE kind = 'session_turn' AND COALESCE(json_extract(route_json, '$.machine'), '') != ''
+	)`).Scan(&hasRemote); err != nil {
+		return false, err
+	}
+	if hasRemote == 0 {
+		return false, nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := deleteRemoteSessionSearchDocsTx(tx); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func migratePaneSeen(db *sql.DB) error {
@@ -788,7 +880,390 @@ func loadState(db *sql.DB) (*State, error) {
 	if st.ManagedWorktrees, err = loadManagedWorktrees(db); err != nil {
 		return nil, err
 	}
+	if err := loadSearchExcludedSessions(db, st, kv); err != nil {
+		log.Printf("search excluded backfill: %v", err)
+	}
 	return st, nil
+}
+
+const searchExcludedBackfillKVKey = "search_excluded_backfill_v1"
+
+func writeSearchExcludedSessionKeysTx(tx *sql.Tx, keys []string, nowMS int64) error {
+	if tx == nil || len(keys) == 0 {
+		return nil
+	}
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO search_session_excluded(session_key, created_at) VALUES(?, ?)`, k, nowMS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// externalTriggerEventMeta returns the authoritative delivery/report time,
+// pane, machine, and delivery status for associating an external/draft trigger
+// with a worker generation during upgrade backfill.
+func externalTriggerEventMeta(t *Trigger, target string, fromReport bool) (eventAt time.Time, pane string, machine string, hasMachine bool, delivered bool) {
+	if t == nil {
+		return time.Time{}, "", "", false, false
+	}
+	if fromReport {
+		return t.At, "", "", false, !t.At.IsZero()
+	}
+	att, hasAttempt := t.Deliveries[target]
+	if hasAttempt {
+		if att.Pane != "" {
+			pane = att.Pane
+			machine = machineOf(att.Pane)
+			hasMachine = true
+			delivered = true
+		}
+		if att.ReadBack != nil && att.ReadBack.Submitted != nil && !att.ReadBack.Submitted.IsZero() {
+			eventAt = *att.ReadBack.Submitted
+			delivered = true
+		} else if !att.At.IsZero() {
+			eventAt = att.At
+			delivered = true
+		}
+	}
+	if r := t.Receipt; r != nil && r.Target == target {
+		if pane == "" && r.PaneID != "" {
+			pane = r.PaneID
+		}
+		if !hasMachine && (r.Machine != "" || r.PaneID != "") {
+			if r.Machine != "" {
+				machine = r.Machine
+				hasMachine = true
+			} else if r.PaneID != "" {
+				machine = machineOf(r.PaneID)
+				hasMachine = true
+			}
+		}
+		if eventAt.IsZero() {
+			// Confirmation and settlement can arrive after the session stops.
+			for _, ts := range []*time.Time{r.Submitted, r.Started} {
+				if ts != nil && !ts.IsZero() {
+					eventAt = *ts
+					break
+				}
+			}
+		}
+		if r.Confirmed != nil || r.Submitted != nil || r.Started != nil || r.PaneID != "" {
+			delivered = true
+		}
+	}
+	if eventAt.IsZero() && !t.FirstDeliveryAttemptAt.IsZero() {
+		eventAt = t.FirstDeliveryAttemptAt
+		delivered = true
+	}
+	if eventAt.IsZero() {
+		eventAt = t.At
+	}
+	if !delivered && t.Status == "delivered" {
+		delivered = true
+	}
+	if t.Status == "ignored" && !hasAttempt && t.FirstDeliveryAttemptAt.IsZero() {
+		delivered = false
+	}
+	return eventAt, pane, machine, hasMachine, delivered
+}
+
+// externalTriggerMatchesWorkerGeneration reports whether an external/draft
+// trigger can be attributed to the specific worker instance w (rather than an
+// earlier generation that happened to share the same worker name).
+func externalTriggerMatchesWorkerGeneration(t *Trigger, target string, w *Worker, fromReport bool) bool {
+	if t == nil || w == nil {
+		return false
+	}
+	eventAt, pane, machine, hasMachine, delivered := externalTriggerEventMeta(t, target, fromReport)
+	if !delivered {
+		return false
+	}
+	if hasMachine && machine != w.Machine {
+		return false
+	}
+	if pane != "" && w.PaneID != "" && pane != w.PaneID {
+		return false
+	}
+	if !w.CreatedAt.IsZero() {
+		if eventAt.IsZero() {
+			return pane != "" && w.PaneID != "" && pane == w.PaneID
+		}
+		if eventAt.Before(w.CreatedAt) {
+			return false
+		}
+	} else if eventAt.IsZero() {
+		return false
+	}
+	if !w.EndedAt.IsZero() && !eventAt.IsZero() && eventAt.After(w.EndedAt.Add(time.Minute)) {
+		return false
+	}
+	return true
+}
+
+// resolveHistoricalLifecycleKeyForExternalTrigger attempts to resolve an
+// unambiguous historical owned session in session_lifecycle for an older
+// generation of target whose worker row has been replaced or removed.
+func resolveHistoricalLifecycleKeyForExternalTrigger(db *sql.DB, history map[string]*Ended, target string, eventAt time.Time, machine string, hasMachine bool, currentWorker *Worker) string {
+	if len(history) == 0 || eventAt.IsZero() {
+		return ""
+	}
+	rows, err := db.Query(`SELECT key, machine, stopped FROM session_lifecycle WHERE owned = 1 AND name = ? AND stopped >= ?`,
+		target, eventAt.UnixMilli())
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+
+	currentKeys := map[string]bool{}
+	var upperBoundMS int64
+	if currentWorker != nil {
+		for _, k := range workerSearchSessionKeys(currentWorker) {
+			currentKeys[k] = true
+		}
+		if !currentWorker.CreatedAt.IsZero() {
+			upperBoundMS = currentWorker.CreatedAt.UnixMilli()
+		}
+	}
+
+	var matched string
+	for rows.Next() {
+		var key, rowMachine string
+		var stopped int64
+		if rows.Scan(&key, &rowMachine, &stopped) != nil || key == "" {
+			continue
+		}
+		if hasMachine && rowMachine != machine {
+			continue
+		}
+		if upperBoundMS > 0 && stopped > upperBoundMS {
+			continue
+		}
+		if currentKeys[key] {
+			continue
+		}
+		// A stop time alone cannot establish that the session existed at delivery.
+		ended := history[key]
+		if ended == nil || ended.Name != target || ended.WorkerCreatedAt.IsZero() || eventAt.Before(ended.WorkerCreatedAt) {
+			continue
+		}
+		if matched != "" && matched != key {
+			return "" // ambiguous across multiple older generations
+		}
+		matched = key
+	}
+	return matched
+}
+
+func externalSubscribedWorkers(st *State) map[string]bool {
+	if st == nil || len(st.Threads) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for id, th := range st.Threads {
+		if th == nil || !isExternalOrDraftThread(id) || len(th.Subscribers) == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		for _, sub := range th.Subscribers {
+			if sub != "" {
+				out[sub] = true
+			}
+		}
+	}
+	return out
+}
+
+// loadSearchExcludedSessions loads durable session-level search exclusions and,
+// on upgrade from older DBs (before searchExcludedBackfillKVKey is recorded),
+// backfills SearchExcluded and search_session_excluded from live external
+// subscriptions, inherent worker flags, and generation-matched historical
+// external/draft triggers. Errors are non-fatal so Hub startup is never blocked.
+func loadSearchExcludedSessions(db *sql.DB, st *State, kv map[string]string) error {
+	if st.ExcludedSessions == nil {
+		st.ExcludedSessions = map[string]bool{}
+	}
+	persisted := map[string]bool{}
+	if rows, err := db.Query(`SELECT session_key FROM search_session_excluded`); err == nil {
+		for rows.Next() {
+			var k string
+			if rows.Scan(&k) == nil && k != "" {
+				st.ExcludedSessions[k] = true
+				persisted[k] = true
+			}
+		}
+		rows.Close()
+	} else {
+		return err
+	}
+
+	dirtyWorkers := map[string]*Worker{}
+	newKeys := map[string]bool{}
+	recordKey := func(k string) {
+		if k == "" {
+			return
+		}
+		st.ExcludedSessions[k] = true
+		if !persisted[k] {
+			newKeys[k] = true
+		}
+	}
+	markExcluded := func(w *Worker) {
+		if w == nil {
+			return
+		}
+		if !w.SearchExcluded {
+			w.SearchExcluded = true
+			dirtyWorkers[w.Name] = w
+		}
+		for _, k := range workerSearchSessionKeys(w) {
+			recordKey(k)
+		}
+	}
+
+	for id, th := range st.Threads {
+		if th == nil || !isExternalOrDraftThread(id) {
+			continue
+		}
+		for _, sub := range th.Subscribers {
+			markExcluded(st.Workers[sub])
+		}
+	}
+	for _, w := range st.Workers {
+		if w == nil {
+			continue
+		}
+		if workerInherentlySearchExcluded(w) {
+			markExcluded(w)
+			continue
+		}
+		for _, k := range workerSearchSessionKeys(w) {
+			if st.ExcludedSessions[k] {
+				markExcluded(w)
+				break
+			}
+		}
+	}
+
+	needBackfill := kv[searchExcludedBackfillKVKey] != "1"
+	if needBackfill {
+		var endedSessions []*Ended
+		if raw := kv["ended_sessions"]; raw != "" {
+			if err := json.Unmarshal([]byte(raw), &endedSessions); err != nil {
+				return fmt.Errorf("read ended sessions for search exclusion backfill: %w", err)
+			}
+		}
+		history := make(map[string]*Ended, len(endedSessions))
+		for _, ended := range endedSessions {
+			if ended != nil {
+				history[sessionKey(ended.Machine, externalKinds[ended.Kind], ended.Session)] = ended
+			}
+		}
+
+		rows, err := db.Query(`SELECT data FROM triggers
+			WHERE thread LIKE 'ext:%'
+			   OR thread LIKE 'draft:%'
+			   OR source LIKE 'ext:%'
+			   OR source IN ('inbox:draft', 'inbox:draft_result')
+			   OR (json_valid(data) AND (
+			       COALESCE(data->>'$.watch_origin_thread', '') LIKE 'ext:%'
+			    OR COALESCE(data->>'$.watch_origin_source', '') LIKE 'ext:%'
+			    OR COALESCE(data->>'$.lark_request_trigger', '') != ''
+			   ))`)
+		if err != nil {
+			return err
+		}
+		var histTriggers []Trigger
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) != nil {
+				continue
+			}
+			var t Trigger
+			if json.Unmarshal([]byte(raw), &t) != nil {
+				continue
+			}
+			if !isExternalOrDraftTrigger(&t) {
+				continue
+			}
+			histTriggers = append(histTriggers, t)
+		}
+		rows.Close()
+
+		attributeTarget := func(t *Trigger, target string, fromReport bool) {
+			if target == "" || target == routerName {
+				return
+			}
+			w := st.Workers[target]
+			if externalTriggerMatchesWorkerGeneration(t, target, w, fromReport) {
+				markExcluded(w)
+				return
+			}
+			eventAt, _, machine, hasMachine, delivered := externalTriggerEventMeta(t, target, fromReport)
+			if !delivered {
+				return
+			}
+			if histKey := resolveHistoricalLifecycleKeyForExternalTrigger(db, history, target, eventAt, machine, hasMachine, w); histKey != "" {
+				recordKey(histKey)
+			}
+		}
+
+		for i := range histTriggers {
+			t := &histTriggers[i]
+			targets := map[string]bool{}
+			for _, target := range t.Targets {
+				targets[target] = true
+			}
+			for target := range t.Deliveries {
+				targets[target] = true
+			}
+			if r := t.Receipt; r != nil && (r.Submitted != nil || r.Started != nil || r.PaneID != "") {
+				targets[r.Target] = true
+			}
+			for target := range targets {
+				attributeTarget(t, target, false)
+			}
+			if t.Source == "worker" && t.LarkRequestTrigger != "" && t.From != "" && t.From != routerName {
+				attributeTarget(t, t.From, true)
+			}
+		}
+	}
+
+	if !needBackfill && len(dirtyWorkers) == 0 && len(newKeys) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	nowMS := time.Now().UnixMilli()
+	for _, w := range dirtyWorkers {
+		if err := writeWorker(tx, w); err != nil {
+			return err
+		}
+	}
+	if len(newKeys) > 0 {
+		keys := make([]string, 0, len(newKeys))
+		for k := range newKeys {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if err := writeSearchExcludedSessionKeysTx(tx, keys, nowMS); err != nil {
+			return err
+		}
+	}
+	if needBackfill {
+		if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, searchExcludedBackfillKVKey, "1"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // saveState upserts the in-memory working set in one transaction.
@@ -944,10 +1419,21 @@ func saveStateTransaction(db *sql.DB, st *State, deletedTimers []string, extraKV
 			indexDoc(delta.searchDoc("threads", th.ID, func() searchDoc { return searchDocForThread(th) }))
 		}
 	}
+	extSubs := externalSubscribedWorkers(st)
+	var writtenExcluded []string
 	for _, w := range st.Workers {
 		if err == nil {
 			if delta.writes("workers", w.Name) {
 				err = writeWorker(tx, w)
+				if err == nil && (workerInherentlySearchExcluded(w) || extSubs[w.Name]) {
+					keys := workerSearchSessionKeys(w)
+					if !workerInherentlySearchExcluded(w) && len(keys) > 0 {
+						err = writeSearchExcludedSessionKeysTx(tx, keys, time.Now().UnixMilli())
+					}
+					if err == nil && len(keys) > 0 {
+						writtenExcluded = append(writtenExcluded, keys...)
+					}
+				}
 			}
 			indexDoc(delta.searchDoc("workers", w.Name, func() searchDoc { return searchDocForWorker(w) }))
 		}
@@ -1019,6 +1505,15 @@ func saveStateTransaction(db *sql.DB, st *State, deletedTimers []string, extraKV
 	for _, id := range deletedTimers {
 		put(`DELETE FROM timers WHERE id=?`, id)
 	}
+	var flushedExcluded []string
+	if err == nil && len(st.pendingExcludedSessions) > 0 {
+		flushedExcluded = make([]string, 0, len(st.pendingExcludedSessions))
+		for k := range st.pendingExcludedSessions {
+			flushedExcluded = append(flushedExcluded, k)
+		}
+		sort.Strings(flushedExcluded)
+		err = writeSearchExcludedSessionKeysTx(tx, flushedExcluded, time.Now().UnixMilli())
+	}
 	if err != nil {
 		return err
 	}
@@ -1034,6 +1529,22 @@ func saveStateTransaction(db *sql.DB, st *State, deletedTimers []string, extraKV
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if len(writtenExcluded) > 0 || len(flushedExcluded) > 0 {
+		if st.ExcludedSessions == nil {
+			st.ExcludedSessions = map[string]bool{}
+		}
+		for _, k := range writtenExcluded {
+			if k != "" {
+				st.ExcludedSessions[k] = true
+			}
+		}
+		for _, k := range flushedExcluded {
+			if k != "" {
+				st.ExcludedSessions[k] = true
+			}
+			delete(st.pendingExcludedSessions, k)
+		}
 	}
 	if searchHashes != nil {
 		for _, id := range deletedSearch {

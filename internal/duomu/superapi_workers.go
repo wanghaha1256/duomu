@@ -299,6 +299,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		Pane      string `json:"pane"`
 		Text      string `json:"text"`
 		Re        string `json:"re"`
+		Outcome   string `json:"outcome"`
 		RequestID string `json:"request_id"`
 	}
 	if !decode(w, r, &body) {
@@ -311,6 +312,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		Worker:    body.Worker,
 		Text:      strings.TrimSpace(body.Text),
 		Re:        body.Re,
+		Outcome:   strings.TrimSpace(body.Outcome),
 	}
 	if req.keyed() {
 		req.Principal = reportPrincipal(master, device)
@@ -360,9 +362,9 @@ func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	th := sp.threadLocked(body.Thread)
 	if body.Off {
-		th.Subscribers = remove(th.Subscribers, body.Worker)
+		sp.removeSubscriberLocked(th, body.Worker)
 	} else {
-		addSubscriberLocked(th, body.Worker)
+		sp.subscribeWorkerLocked(th, body.Worker)
 	}
 	sp.changed()
 	writeJSON(w, 200, map[string]any{"thread": th.ID, "subscribers": th.Subscribers})
@@ -506,7 +508,7 @@ func (s *Server) stopWorkerGeneration(ctx context.Context, name string, force bo
 					return err
 				}
 				if wk.Session == "" && session != "" {
-					wk.setSession(session)
+					sp.setWorkerSessionLocked(wk, session)
 				}
 				// A concurrent launch can publish its pane while cleanup is in flight.
 				if wk.PaneID == old.PaneID && wk.WorkspaceID == old.WorkspaceID {
@@ -536,7 +538,10 @@ func (s *Server) stopWorkerGeneration(ctx context.Context, name string, force bo
 		sp.clearWorkerHardeningStateLocked(name)
 		sp.clearRouterSendFailSummaryLocked(name)
 		for _, th := range sp.st.Threads {
-			th.Subscribers = remove(th.Subscribers, name)
+			sp.removeSubscriberLocked(th, name)
+		}
+		if sp.workerContentSearchExcludedLocked(wk) {
+			sp.markWorkerSearchExcludedLocked(wk)
 		}
 		for _, t := range sp.st.Triggers {
 			if t.Status == "queued" && slices.Contains(t.Targets, name) && t.Deliveries[name].Pane == "" {

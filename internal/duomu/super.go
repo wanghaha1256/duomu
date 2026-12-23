@@ -105,8 +105,9 @@ type Super struct {
 	// including sends spawned outside tick's sending.Wait (detached worker
 	// auto-compact handoffs). recoverDeliveries leaves their ReadBack-less
 	// journal attempts alone until the dispatch settles.
-	delivering             map[string]int
-	routerPreferOrdinary   bool // an external prompt had the last background dispatch
+	delivering                map[string]int
+	routerConsecutiveExternal int                  // consecutive external dispatches since the last ordinary background turn
+	selfReplyAt               map[string]time.Time // latest manual self-reply timestamp per conv[/topic]
 	routerWakeCh           chan struct{}
 	watchBatchWakeCh       chan struct{}
 	routerDebounceTimer    *time.Timer
@@ -490,12 +491,28 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 	}
 	opts := cleanOptions(options)
 	sp.mu.Lock()
+	anchorTrig, selectedTrig, err := sp.resolveWatchDraftReminderLocked(reID, reminder)
+	if err != nil {
+		sp.mu.Unlock()
+		return nil, "", err
+	}
 	if reminder != nil && reminder.WatchBatchID != "" {
 		if err := sp.watchBatchRepliedLocked(sp.db, reminder.WatchBatchID); err != nil {
 			sp.mu.Unlock()
 			return nil, "", err
 		}
 	}
+	if reminder != nil && reminder.WatchDeliveryGroup != "" {
+		if err := sp.watchDeliveryGroupRepliedLocked(sp.db, reminder.WatchDeliveryGroup); err != nil {
+			sp.mu.Unlock()
+			return nil, "", err
+		}
+	}
+	if err := sp.checkDraftSelfRepliedLocked(reID, anchorTrig, selectedTrig, reminder); err != nil {
+		sp.mu.Unlock()
+		return nil, "", err
+	}
+	prevSeq := sp.st.Seq
 	limit := sp.st.Settings.ReplyChars
 	draftRequest, err := sp.draftReplyAnchorLocked(reID, thread)
 	if err != nil {
@@ -582,11 +599,13 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 	}
 	if changes != nil {
 		if err := sp.commitTriggerWithAutoPickLocked(nil, nil, e, nil, changes); err != nil {
+			sp.st.Seq = prevSeq
 			sp.mu.Unlock()
 			return nil, "", err
 		}
-	} else if e.TailSourceTrigger != "" {
+	} else if sp.db != nil && (e.TailSourceTrigger != "" || (reminder != nil && (reminder.WatchBatchID != "" || reminder.WatchDeliveryGroup != ""))) {
 		if err := sp.commitTriggerLocked(nil, nil, e, nil); err != nil {
+			sp.st.Seq = prevSeq
 			sp.mu.Unlock()
 			return nil, "", err
 		}
@@ -624,6 +643,26 @@ func addSubscriberLocked(th *Thread, name string) {
 	if !slices.Contains(th.Subscribers, name) {
 		th.Subscribers = append(th.Subscribers, name)
 	}
+}
+
+func (sp *Super) subscribeWorkerLocked(th *Thread, name string) {
+	if th == nil || name == "" {
+		return
+	}
+	addSubscriberLocked(th, name)
+	if isExternalOrDraftThread(th.ID) {
+		sp.markWorkerSearchExcludedLocked(sp.st.Workers[name])
+	}
+}
+
+func (sp *Super) removeSubscriberLocked(th *Thread, name string) {
+	if th == nil || name == "" {
+		return
+	}
+	if isExternalOrDraftThread(th.ID) && slices.Contains(th.Subscribers, name) {
+		sp.markWorkerSearchExcludedLocked(sp.st.Workers[name])
+	}
+	th.Subscribers = remove(th.Subscribers, name)
 }
 
 // Ingest puts one trigger in the inbox after the fast-path policy check.

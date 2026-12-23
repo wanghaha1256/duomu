@@ -155,7 +155,7 @@ func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, 
 	}
 	var anchorErr error
 	var docRoute *larkDocReplyRoute
-	var watchRuleID, watchMsgKey, watchReplyKind string
+	var watchRuleID, watchMsgKey, watchReplyKind, watchDeliveryGroup string
 	watchNoAIFooter := false
 	workerRequest := false
 	var t, report *Trigger
@@ -209,6 +209,7 @@ func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, 
 					}
 				}
 				watchRuleID, watchMsgKey, watchReplyKind = t.WatchRuleID, t.WatchMsgKey, watchReplyKindAuto
+				watchDeliveryGroup = t.WatchDeliveryGroup
 				watchNoAIFooter = t.WatchNoAIFooter
 				if inc, found := h.sp.watchRuleIncludeAIFooter(t.WatchRuleID); found {
 					watchNoAIFooter = !inc
@@ -294,7 +295,8 @@ func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, 
 	o := &OutboxItem{
 		Ref: ref, Conv: convID, Kind: kind, Trigger: trig, State: outPending, At: time.Now(),
 		WatchRuleID: watchRuleID, WatchMsgKey: watchMsgKey, WatchReplyKind: watchReplyKind,
-		Feedback: feedbackItems, MalformedFeedback: malformedFeedback,
+		WatchDeliveryGroup: watchDeliveryGroup,
+		Feedback:           feedbackItems, MalformedFeedback: malformedFeedback,
 	}
 	footer := ""
 	if withFooter {
@@ -623,17 +625,15 @@ func (h *extHost) delivered(r *extRun, d extproto.Delivery) error {
 		// extension may still deliver one; count it once it really went out.
 		from = append(from, extproto.DeliveryExpired)
 	}
-	changed, err := h.store.putOutIfChanged(o, from...)
+	changed, err := h.settleOutboxIfChanged(o, from...)
 	if err != nil || !changed {
 		return err
 	}
 	switch d.State {
 	case extproto.DeliverySent:
-		// A deferred send is now confirmed delivered, so its feedback may
-		// enter chat:main; dedup keys keep this idempotent with the
-		// immediate-send path.
-		h.deliverOutboxFeedback(o)
-		h.recordWatchReplySentIfNeeded(o)
+		// A deferred send is now confirmed delivered, so its feedback, watch
+		// ledger and manual self-reply invalidation run through one exit.
+		h.onOutboxSent(o)
 	case extproto.DeliveryFailed, extproto.DeliveryExpired:
 		h.recordWatchReplyFailedIfNeeded(o)
 	}

@@ -2,6 +2,7 @@ package duomu
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -31,16 +32,19 @@ type OutboxItem struct {
 	Files             []OutFile             `json:"files,omitempty"`
 	Decision          *larkBotDecision      `json:"decision,omitempty"`
 	DocReply          *larkDocReplyRoute    `json:"doc_reply,omitempty"`
-	Personal          *larkBotPersonalRoute `json:"personal,omitempty"`
-	WatchRuleID       string                `json:"watch_rule_id,omitempty"`
-	WatchMsgKey       string                `json:"watch_msg_key,omitempty"`
-	WatchReplyKind    string                `json:"watch_reply_kind,omitempty"`
-	WatchLarkRequest  *larkRequest          `json:"watch_lark_request,omitempty"`
+	Personal           *larkBotPersonalRoute `json:"personal,omitempty"`
+	ManualHuman        bool                  `json:"manual_human,omitempty"`
+	WatchRuleID        string                `json:"watch_rule_id,omitempty"`
+	WatchMsgKey        string                `json:"watch_msg_key,omitempty"`
+	WatchReplyKind     string                `json:"watch_reply_kind,omitempty"`
+	WatchDeliveryGroup string                `json:"watch_delivery_group,omitempty"`
+	WatchLarkRequest   *larkRequest          `json:"watch_lark_request,omitempty"`
 	WatchBotDedicated bool                  `json:"watch_bot_dedicated,omitempty"`
 	// Feedback stripped from a lark-bot reply, kept with the send so it is
 	// forwarded to chat:main only after the group reply is actually delivered.
 	Feedback          []duomuFeedback `json:"feedback,omitempty"`
 	MalformedFeedback []string        `json:"malformed_feedback,omitempty"`
+	AttemptAt time.Time `json:"attempt_at,omitzero"`
 }
 
 func (o *OutboxItem) isWatchAutoReply() bool {
@@ -67,12 +71,16 @@ func (st *extStore) putOutIf(o *OutboxItem, from ...string) error {
 }
 
 func (st *extStore) putOutIfChanged(o *OutboxItem, from ...string) (bool, error) {
+	return putOutIfChangedExec(st.db, o, from...)
+}
+
+func putOutIfChangedExec(w inboxWriter, o *OutboxItem, from ...string) (bool, error) {
 	b, err := json.Marshal(o)
 	if err != nil {
 		log.Printf("ext: save send: %v", err)
 		return false, err
 	}
-	res, err := st.db.Exec(`UPDATE ext_outbox SET state = ?, data = ? WHERE ref = ? AND state IN (?`+strings.Repeat(",?", len(from)-1)+`)`,
+	res, err := w.Exec(`UPDATE ext_outbox SET state = ?, data = ? WHERE ref = ? AND state IN (?`+strings.Repeat(",?", len(from)-1)+`)`,
 		append([]any{o.State, string(b), o.Ref}, toAny(from)...)...)
 	if err != nil {
 		log.Printf("ext: save send: %v", err)
@@ -84,6 +92,10 @@ func (st *extStore) putOutIfChanged(o *OutboxItem, from ...string) (bool, error)
 		return false, err
 	}
 	return n > 0, nil
+}
+
+func putOutIfChangedTx(tx *sql.Tx, o *OutboxItem, from ...string) (bool, error) {
+	return putOutIfChangedExec(tx, o, from...)
 }
 
 func toAny(ss []string) []any {

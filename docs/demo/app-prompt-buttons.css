@@ -12,7 +12,165 @@
   background: var(--line);
   margin-inline: 3px;
 }
-.prompt-buttons-dock { padding: 2px 8px 0; }
+.prompt-buttons-dock {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 2px 8px 0;
+}
+.pb-gh-dock-slot:empty { display: none; }
+.prompt-buttons-tools { margin-inline-start: 2px; flex-wrap: wrap; max-width: 100%; }
+.prompt-buttons-tools::before { display: none; }
+.prompt-buttons-left::before, .prompt-buttons-right::before { display: none; }
+.prompt-buttons-left, .prompt-buttons-right { flex: none; max-width: 100%; }
+.pb-input-side-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.pb-input-side-wrap > textarea { flex: 1 1 200px; min-width: 200px; }
+.pb-overflow-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--input-h);
+  min-width: var(--input-h);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--btn-radius);
+  background: transparent;
+  color: var(--t-meta);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.pb-overflow-btn:hover, .pb-overflow-btn:focus-visible {
+  background: var(--bg-2);
+  color: var(--fg);
+}
+.pb-drop-zone {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: var(--bw) dashed var(--line-2);
+  border-radius: var(--btn-radius);
+  color: var(--t-meta);
+  font-size: var(--fs-small);
+  background: color-mix(in srgb, var(--bg-2) 60%, transparent);
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.pb-drop-zone.pb-drop-top { width: calc(100% - 16px); margin: 4px 8px 0; }
+.pb-drop-zone.pb-drop-tools { margin-inline-start: 4px; }
+.pb-drop-zone.pb-drop-left, .pb-drop-zone.pb-drop-right { flex: none; align-self: center; }
+.pb-drop-over,
+.prompt-buttons.pb-drop-over {
+  border-color: var(--accent);
+  outline: var(--bw) dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--fg);
+}
+.prompt-buttons [data-prompt-button].pb-dragging { opacity: 0.45; }
+.prompt-btn-ctx-sep { height: var(--bw); background: var(--line); margin: 4px 0; }
+.prompt-btn-ctx-head { padding: 4px 10px 2px; font-size: var(--fs-small); color: var(--t-meta); }
+.pb-lark-panel {
+  border-top: var(--bw) solid var(--line);
+  padding: 10px var(--card-px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-2);
+}
+.pb-lark-panel[hidden] { display: none; }
+.pb-lark-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pb-lark-lab { font-size: var(--fs-small); color: var(--t-meta); flex: none; }
+.pb-lark-row .pick { flex: 1 1 200px; min-width: 0; }
+.pb-gif-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: var(--bw) solid var(--line);
+  border-radius: calc(8px * var(--round));
+  background: var(--bg);
+}
+.pb-gif-preview {
+  display: block;
+  width: 100%;
+  max-width: 360px;
+  max-height: 204px;
+  height: auto;
+  object-fit: contain;
+  border-radius: calc(6px * var(--round));
+  border: var(--bw) solid var(--line);
+}
+.pb-gif-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-small);
+  color: var(--t-meta);
+}
+.pb-preview-warn {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: var(--bw) solid color-mix(in srgb, var(--danger) 28%, var(--line));
+  border-radius: calc(8px * var(--round));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+  color: var(--danger);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-ui);
+}
+.pb-preview-error { margin-top: 0; }
+.pb-preview-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: var(--bw) solid var(--line);
+  border-radius: calc(10px * var(--round));
+  background: var(--bg-2);
+  color: var(--fg);
+  font-size: var(--fs-meta);
+}
+.pb-preview-loading-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.pb-preview-stage { font-weight: var(--fw-medium); color: var(--fg); }
+.pb-spin {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.75px solid var(--line-2);
+  border-top-color: var(--fg);
+  animation: spin .8s linear infinite;
+}
+.pb-stream-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-end: auto;
+  font-size: var(--fs-small);
+  color: var(--t-meta);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pb-spin { animation: none; }
+}
 .composer > .cbox:has(> :is(.re-draft, .opt-link-bar, .qd):not([hidden])) > .prompt-buttons-dock {
   display: none;
 }
@@ -21,6 +179,7 @@
 [data-prompt-tone="review"] { --prompt-color: var(--prompt-review); }
 [data-prompt-tone="error"] { --prompt-color: var(--prompt-error); }
 .prompt-buttons [data-prompt-button] {
+  position: relative;
   display: inline-grid;
   flex: none;
   place-items: center;
@@ -33,12 +192,72 @@
   color: var(--prompt-color);
   cursor: pointer;
 }
+.prompt-buttons [data-prompt-button].has-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  max-width: min(148px, 42vw);
+  padding: 0 8px;
+  font-size: var(--fs-small);
+  font-weight: var(--fw-medium);
+}
+.prompt-buttons [data-prompt-button] .pb-btn-lab {
+  white-space: nowrap;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.prompt-btn-ctx-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 152px;
+}
+/* Unified light/dark surface hover tooltip matching .nav-badge-tip.icon-hover-tip.
+   Automatically defers when the global .icon-hover-tip module is active. */
+body:not(:has(.icon-hover-tip)) .prompt-buttons [data-prompt-button][data-prompt-tip]::after {
+  content: attr(data-prompt-tip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border: var(--bw) solid var(--line-2);
+  border-radius: calc(8px * var(--round));
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  z-index: 30;
+}
+body:not(:has(.icon-hover-tip)) .prompt-buttons-dock [data-prompt-button][data-prompt-tip]:first-child::after {
+  left: 0;
+  transform: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  body:not(:has(.icon-hover-tip)) .prompt-buttons [data-prompt-button][data-prompt-tip]:hover::after {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+body:not(:has(.icon-hover-tip)) .prompt-buttons [data-prompt-button][data-prompt-tip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+}
+/* Match adjacent native .msg-acts / composer icon buttons: transparent at rest,
+   neutral --bg-2 on hover, keeping Morandi tint strictly on the icon stroke. */
 .prompt-buttons [data-prompt-button]:is(:hover, :focus-visible) {
-  background: color-mix(in srgb, var(--prompt-color) 10%, transparent);
-  color: color-mix(in srgb, var(--prompt-color) 85%, var(--fg));
+  background: var(--bg-2);
+  color: var(--prompt-color);
 }
 .prompt-buttons [data-prompt-button]:focus-visible {
-  outline: var(--bw) solid currentColor;
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .prompt-buttons [data-prompt-button] svg {
@@ -46,18 +265,45 @@
   height: 15px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.7;
+  stroke-width: calc(1.8 * var(--stroke));
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .msg-acts .prompt-buttons { flex-wrap: wrap; max-width: 100%; }
-.prompt-result-sheet .sheet-body { min-width: 0; padding: 8px var(--card-px) 12px; overflow-wrap: anywhere; }
-.prompt-result-sheet .sheet-foot { flex-wrap: wrap; }
+.msg-acts .prompt-buttons::before { height: 14px; margin-inline: 2px; }
+.prompt-result-sheet .sheet-head { gap: 8px; padding-bottom: 10px; border-bottom: var(--bw) solid var(--line); }
+.prompt-result-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.prompt-result-meta { font-size: var(--fs-small); white-space: nowrap; }
+.prompt-result-sheet .sheet-body { min-width: 0; padding: 14px 20px; overflow-wrap: anywhere; }
+.prompt-result-sheet .sheet-foot { gap: 8px; flex-wrap: wrap; align-items: center; }
 .prompt-result-sheet .sheet-foot:empty { display: none; }
 .qbar.prompt-inbox-selection { max-width: calc(100vw - 16px); }
 
+.prompt-finder-sheet { width: min(520px, calc(100vw - 24px)); }
+.prompt-finder-search { padding: 8px var(--card-px) 6px; border-bottom: var(--bw) solid var(--line); }
+.prompt-finder-search input { width: 100%; height: var(--input-h); }
+.prompt-finder-list { padding: 6px 0; max-height: min(56vh, 420px); overflow-y: auto; }
+.prompt-finder-row {
+  width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px var(--card-px);
+  border: 0; background: transparent; color: var(--fg); text-align: left; cursor: pointer;
+}
+.prompt-finder-row:hover, .prompt-finder-row.on { background: var(--bg-2); }
+.prompt-finder-ico {
+  width: 28px; height: 28px; flex: none; display: inline-grid; place-items: center;
+  border-radius: calc(7px * var(--round)); color: var(--prompt-color);
+  background: color-mix(in srgb, var(--prompt-color) 11%, transparent);
+}
+.prompt-finder-ico svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.prompt-finder-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.prompt-finder-name { font-size: var(--fs-row-title); font-weight: var(--fw-medium); color: var(--fg); }
+.prompt-finder-snippet { font-size: var(--fs-small); color: var(--t-meta); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prompt-finder-foot { justify-content: flex-start; }
+.prompt-pb-link { margin-inline-start: auto; flex: none; }
+
 @media (pointer: coarse), (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   .prompt-buttons [data-prompt-button] { width: 44px; height: 44px; }
+  .prompt-buttons [data-prompt-button].has-label { width: auto; min-width: 44px; max-width: min(124px, 44vw); }
+  .pb-overflow-btn { height: 44px; min-width: 44px; }
 }
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   :root:not(.prompt-buttons-off) .chat-quote-bar button {

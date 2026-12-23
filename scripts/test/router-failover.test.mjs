@@ -91,6 +91,17 @@ test("router failover renders progress, steady backup, ready and exhausted actio
   assert.equal(display("primary_ready", { ready_dismissed_at: new Date().toISOString() }).tone, "neutral");
   assert.equal(display("exhausted").tone, "danger");
   assert.match(display("exhausted").actions.join(""), /data-fallback-settings-link/);
+
+  // Primary without isolated quota probe replaces probe actions with explicit skip-probe restore.
+  const activeSkip = display("active", { primary_probe_unsupported: true }).actions.join("");
+  assert.doesNotMatch(activeSkip, /data-fallback-action="probe-primary"/);
+  assert.match(activeSkip, /data-fallback-action="restore"[^>]*data-fallback-skip-probe="true"[^>]*>fallback\.skipProbeRestore</);
+  const readySkip = display("primary_ready", { primary_probe_unsupported: true, ready_dismissed_at: "0001-01-01T00:00:00Z" }).actions.join("");
+  assert.match(readySkip, /data-fallback-action="restore"[^>]*data-fallback-skip-probe="true"[^>]*>fallback\.skipProbeRestore</);
+  assert.match(readySkip, /data-fallback-action="dismiss"/);
+  const exhaustedSkip = display("exhausted", { primary_probe_unsupported: true }).actions.join("");
+  assert.doesNotMatch(exhaustedSkip, /data-fallback-action="probe-primary"/);
+  assert.match(exhaustedSkip, /data-fallback-action="restore"[^>]*data-fallback-skip-probe="true"[^>]*>fallback\.skipProbeRestore</);
 });
 
 test("only the current recovery card offers actions and the chosen option persists in history", () => {
@@ -136,6 +147,149 @@ test("an exhausted primary probe requests restore only after explicit confirmati
     await events.click({ target: { closest: (selector) => selector === "[data-fallback-action]" ? button : null } });
     assert.deepEqual(calls, expected);
   }
+});
+
+test("unsupported primary probe prompts to skip probe and restore directly without error toast", async () => {
+  const primary = { kind: "antigravity", machine: "mac", model: "gemini-4-neon" };
+  for (const [initialAction, phase, confirm, expectedCalls, expectedToasts] of [
+    ["probe-primary", "active", true, ["probe-primary:{}", "confirm", "restore:skip"], [["fallback.restoreRequested", ""]]],
+    ["probe-primary", "active", false, ["probe-primary:{}", "confirm"], []],
+    ["probe-primary", "exhausted", true, ["probe-primary:{}", "confirm", "restore:skip"], [["fallback.restoreRequested", ""]]],
+    // Unknown capability on "probe and restore" / "restore" must ask before submitting skip_probe.
+    ["restore", "primary_ready", true, ["restore:{}", "confirm", "restore:skip"], [["fallback.restoreRequested", ""]]],
+    ["restore", "primary_ready", false, ["restore:{}", "confirm"], []],
+    ["restore", "active", true, ["restore:{}", "confirm", "restore:skip"], [["fallback.restoreRequested", ""]]],
+  ]) {
+    const calls = [];
+    const toasts = [];
+    const fallback = { phase, switch_gen: 4, primary };
+    const { events } = fixture({
+      sup: { router: { fallback } }, busy() {},
+      toast: (msg, tone) => toasts.push([msg, tone || ""]),
+      api: async (path, opts) => {
+        const ep = path.split("/").at(-1);
+        const body = opts?.body || {};
+        if (body.skip_probe) {
+          assert.equal(body.switch_gen, 4);
+          assert.deepEqual(body.primary, primary);
+          calls.push(`${ep}:skip`);
+        } else {
+          calls.push(`${ep}:{}`);
+        }
+        return { status: "unsupported" };
+      },
+      ask: async (opts) => {
+        calls.push("confirm");
+        assert.equal(opts.title, "fallback.skipProbeRestoreAsk");
+        assert.equal(opts.ok, "fallback.skipProbeRestore");
+        assert.equal(opts.compact, true);
+        return confirm;
+      },
+    });
+    const button = { dataset: { fallbackAction: initialAction } };
+    await events.click({ target: { closest: (selector) => selector === "[data-fallback-action]" ? button : null } });
+    assert.deepEqual(calls, expectedCalls);
+    assert.deepEqual(toasts, expectedToasts);
+  }
+
+  // Explicit skip-probe restore button sends skip_probe bound to switch_gen and primary without re-prompting.
+  const directBodies = [];
+  const directToasts = [];
+  const { events } = fixture({
+    sup: { router: { fallback: { phase: "active", switch_gen: 4, primary, primary_probe_unsupported: true } } }, busy() {},
+    toast: (msg, tone) => directToasts.push([msg, tone || ""]),
+    api: async (_path, opts) => {
+      directBodies.push(opts?.body);
+      return { status: "unsupported", handover: true };
+    },
+    ask: async () => { throw new Error("explicit skip-probe button should not re-prompt"); },
+  });
+  const restoreBtn = { dataset: { fallbackAction: "restore", fallbackSkipProbe: "true" } };
+  await events.click({ target: { closest: (selector) => selector === "[data-fallback-action]" ? restoreBtn : null } });
+  assert.deepEqual(JSON.parse(JSON.stringify(directBodies)), [{ skip_probe: true, switch_gen: 4, primary }]);
+  assert.deepEqual(directToasts, [["fallback.restoreRequested", ""]]);
+});
+
+test("settings check renders unsupported slot as plain pill and swaps cooldown action to skip-probe restore", async () => {
+  const statusEl = { innerHTML: "", _html: "" };
+  const cooldownEl = { hidden: true, dataset: {}, innerHTML: "", _html: "" };
+  const row = {
+    dataset: { slotId: "fb_1", initial: JSON.stringify({ id: "fb_1", kind: "antigravity", alias: "", machine: "", enabled: true }) },
+    isConnected: true,
+    classList: { toggle() {} },
+    querySelector(sel) {
+      if (sel === '[data-slot-field="enabled"]') return { checked: true, setAttribute() {} };
+      if (sel === '[data-slot-field="kind"]') return { value: "antigravity", setAttribute() {}, selectedOptions: [{ textContent: "Antigravity" }] };
+      if (sel === '[data-slot-field="alias"]') return { value: "", setAttribute() {}, selectedOptions: [{ textContent: "-" }] };
+      if (sel === '[data-slot-field="machine"]') return { value: "", setAttribute() {}, selectedOptions: [{ textContent: "hub" }] };
+      if (sel === '[data-slot-field="retry"]') return { value: "0", setAttribute() {}, selectedOptions: [{ textContent: "0" }] };
+      if (sel === "[data-slot-status]") return statusEl;
+      if (sel.startsWith('[data-slot-action="')) return { disabled: false, setAttribute() {} };
+      if (sel === ".fb-idx span") return { textContent: "#1" };
+      return null;
+    },
+  };
+  let clickHandler = null;
+  const section = {
+    addEventListener(type, fn) { if (type === "click") clickHandler = fn; },
+    querySelector(sel) {
+      if (sel === ".fb-chain") return { addEventListener() {}, querySelectorAll: () => [row] };
+      if (sel === ".fb-empty") return { hidden: true };
+      if (sel === ".fb-list-head") return { hidden: false };
+      if (sel === '[data-slot-action="add"]') return { disabled: false };
+      if (sel === "[data-fallback-cooldown]") return cooldownEl;
+      return null;
+    },
+    querySelectorAll: (sel) => sel === ".fb-row" ? [row] : [],
+  };
+  const form = {
+    isConnected: true,
+    reportValidity: () => true,
+    router_kind: { value: "antigravity" },
+    router_alias: { value: "" },
+    router_machine: { value: "" },
+    failover_enabled: { checked: true },
+    failover_primary_mode: { value: "single", addEventListener() {} },
+    failover_primary_retry: { value: "0", dataset: {} },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === "#router-failover-settings") return section;
+      if (sel === "[data-fallback-primary-hint]") return { hidden: true };
+      return null;
+    },
+  };
+  const toasts = [];
+  const fallback = {
+    phase: "active",
+    current_slot_id: "other",
+    primary_probe_unsupported: true,
+    primary_cooldown_end: new Date(Date.now() + 3600000).toISOString(),
+  };
+  const { exports } = fixture({
+    AGENT_KINDS: [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"]],
+    aliasKind: (k) => k === "agy" ? "antigravity" : k,
+    aliasOpts: () => `<option value="">-</option>`,
+    aliasesOn: async () => [],
+    aliasesOfKind: () => [],
+    keptAlias: () => "",
+    sup: { router: { fallback } },
+    $: (sel) => sel === "#router-failover-settings" ? section : null,
+    busy() {},
+    syncPick() {},
+    toast: (msg, tone) => toasts.push([msg, tone || ""]),
+    api: async () => ({
+      primary: { status: "unsupported" },
+      chain: [{ id: "fb_1", status: "unsupported" }],
+    }),
+  });
+  exports.bindRouterFailoverSettings(form, () => ({ router_kind: "antigravity" }));
+  assert.match(cooldownEl.innerHTML, /data-fallback-action="restore"[^>]*data-fallback-skip-probe="true"[^>]*>fallback\.skipProbeRestore</);
+  assert.doesNotMatch(cooldownEl.innerHTML, /data-fallback-action="probe-primary"/);
+
+  const checkBtn = { dataset: { slotAction: "check" }, disabled: false, getAttribute: () => null };
+  await clickHandler({ target: { closest: (s) => s === "[data-slot-action]" ? checkBtn : null } });
+  assert.match(statusEl.innerHTML, /class="pill plain"[^>]*>fallback\.skipProbe</);
+  assert.deepEqual(toasts, [["fallback.primarySkipProbe", ""]]);
 });
 
 test("failover settings controls use enhanced pickers without data-native and keep agent glyphs", () => {
@@ -225,10 +379,46 @@ test("failover CSS enforces design-system type scale, half-screen 2-col layout, 
   assert.match(pickersCss, /\.pick-pop\s+\.ph\s*\{[^}]*font-size:\s*var\(--fs-small\)/, "picker menu header must be >= 12px (--fs-small)");
   assert.match(pickersCss, /\.po\s+small\s*\{[^}]*font-size:\s*var\(--fs-small\)/, "picker menu subtitle must be >= 12px (--fs-small)");
   assert.match(routerCss, /\.router-failover-bar\s*\{[^}]*padding:\s*6px\s+16px/);
+  assert.match(routerCss, /\.router-failover-bar\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(routerCss, /@media\s*\(max-width:\s*760px\)[\s\S]*?\.router-failover-bar\s*\{[^}]*padding:\s*8px\s+12px/);
   assert.match(i18nSettings, /"fallback\.onBackup":\s*\["当前由\{backup\}运行"/);
   assert.match(i18nSettings, /"fallback\.slotField":\s*\["备用 #\{n\} \{field\}",\s*"Backup #\{n\} \{field\}"\]/);
   assert.match(autoSettings, /set-grid\$\{hasRouterMachine \? " three" : ""\} fb-primary/);
+});
+
+test("failover and sibling status banners keep compact content-width buttons without full-width slabs", () => {
+  const routerCss = readWeb("app-router.css");
+  const settingsCss = readWeb("app-settings.css");
+  const inboxDetailCss = readWeb("app-inbox-detail.css");
+  const monitorCss = readWeb("machine-monitor.css");
+
+  // Desktop rules outside @media must not declare 44px controls.
+  const firstMedia = routerCss.indexOf("@media");
+  assert.doesNotMatch(routerCss.slice(0, firstMedia), /44px/, "desktop router CSS must not declare 44px heights");
+
+  // Failover & cooldown banners: never stretch buttons to full width; keep compact visual height with ::after hit extension.
+  assert.doesNotMatch(routerCss, /\.fb-bar-actions\s+\.btn\s*\{[^}]*flex:\s*1/, "failover actions must not stretch to 50%/100% width");
+  assert.doesNotMatch(routerCss, /\.router-failover-bar\s*\{[^}]*flex-direction:\s*column/, "failover bar should flex-wrap so foldable/half-screen stays single-row");
+  assert.match(routerCss, /:is\(\.router-failover-bar,\s*\.fb-cooldown\)\s+\.fb-bar-actions\s+\.btn\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*height:\s*30px/);
+  assert.match(routerCss, /:is\(\.router-failover-bar,\s*\.fb-cooldown\)\s+\.fb-bar-actions\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-7px\s*-\s*var\(--bw\)\)\s+0/);
+  assert.match(routerCss, /:is\(\.router-failover-bar,\s*\.fb-cooldown\)\s+\.fb-bar-actions\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-8px\s*-\s*var\(--bw\)\)\s+0/);
+  assert.match(routerCss, /:is\(\.router-failover-bar,\s*\.fb-cooldown\)\s+\.fb-bar-actions\s+\.icon-btn::after\s*\{[^}]*inset:\s*-8px/);
+
+  // Settings cooldown banner inherits compact wrapping without 100% stretched action bar.
+  assert.doesNotMatch(settingsCss, /\.fb-cooldown\s+\.fb-bar-actions\s*\{[^}]*width:\s*100%/);
+  assert.match(settingsCss, /#router-failover-settings\s+\.fb-cooldown\s+\.fb-bar-actions\s+\.btn\.small\s*\{\s*height:\s*30px;\s*min-height:\s*30px;\s*\}/);
+
+  // Sibling top status banners (.ext-update-bar, .market-bar, .mon-banner) follow the same compact pattern on coarse and mobile.
+  assert.doesNotMatch(inboxDetailCss, /\.market-bar-acts\s+\.btn\s*\{[^}]*flex:\s*1/);
+  assert.doesNotMatch(inboxDetailCss, /\.ext-update-bar\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(inboxDetailCss, /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.market-bar-acts\s+\.btn::after,\s*\.ext-update-bar\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-7px\s*-\s*var\(--bw\)\)\s+0/);
+  assert.match(inboxDetailCss, /\.market-bar-acts\s+\.btn,\s*\.ext-update-bar\s+\.btn\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*height:\s*30px/);
+  assert.match(inboxDetailCss, /\.market-bar-acts\s+\.btn::after,\s*\.ext-update-bar\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-8px\s*-\s*var\(--bw\)\)\s+0/);
+
+  assert.doesNotMatch(monitorCss, /\.mon-banner-acts\s+\.btn\s*\{[^}]*flex:\s*1\b/);
+  assert.match(monitorCss, /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.mon-banner-acts\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-7px\s*-\s*var\(--bw\)\)\s+0/);
+  assert.match(monitorCss, /\.mon-banner-acts\s+\.btn\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*height:\s*30px/);
+  assert.match(monitorCss, /\.mon-banner-acts\s+\.btn::after\s*\{[^}]*inset:\s*calc\(-8px\s*-\s*var\(--bw\)\)\s+0/);
 });
 
 function makePickerHarness({ isEn = false } = {}) {
@@ -734,4 +924,132 @@ test("adding and removing failover backup slots restores focus to visible picker
   await clickHandler({ target: { closest: (s) => s === "[data-slot-action]" ? removeBtn1 : null } });
   assert.equal(focusLog.at(-1), "add-slot");
   assert.equal(addBtn.disabled, false);
+});
+
+test("complex_alias probe error distinguishes active backup from exhausted and settings check in zh/en", async () => {
+  const runBar = async (phase, action = "probe-primary") => {
+    const toasts = [];
+    const { events } = fixture({
+      sup: { router: { fallback: { phase, switch_gen: 2, primary: { kind: "agy", alias: "complex" } } } },
+      api: async () => ({ status: "error", reason: "raw", reason_code: "complex_alias" }),
+      busy() {},
+      toast(msg, tone) { toasts.push({ msg, tone }); },
+      ask: async () => { throw new Error("complex_alias must not open confirmation"); },
+    });
+    const button = {
+      disabled: false,
+      textContent: "Probe",
+      dataset: { fallbackAction: action },
+      closest(sel) { return sel === "[data-fallback-action]" ? button : null; },
+    };
+    await events.click({ target: button });
+    return toasts;
+  };
+
+  assert.deepEqual(await runBar("active", "probe-primary"), [{ msg: "fallback.complexAliasKeepBackup", tone: "attn" }]);
+  assert.deepEqual(await runBar("primary_ready", "restore"), [{ msg: "fallback.complexAliasKeepBackup", tone: "attn" }]);
+  assert.deepEqual(await runBar("exhausted", "probe-primary"), [{ msg: "fallback.complexAlias", tone: "attn" }]);
+
+  // In-flight probe when SSE clears router.fallback or transitions to exhausted before response/error arrives.
+  const runInFlightTransition = async ({ nextFallback, reject = false }) => {
+    const toasts = [];
+    const sup = { router: { fallback: { phase: "active", switch_gen: 2, primary: { kind: "agy", alias: "complex" } } } };
+    let settle;
+    const { events } = fixture({
+      sup,
+      api: () => new Promise((resolve, rejectFn) => { settle = { resolve, rejectFn }; }),
+      busy() {},
+      toast(msg, tone) { toasts.push({ msg, tone }); },
+      ask: async () => { throw new Error("complex_alias must not open confirmation"); },
+    });
+    const button = {
+      disabled: false,
+      textContent: "Probe",
+      dataset: { fallbackAction: "probe-primary" },
+      closest(sel) { return sel === "[data-fallback-action]" ? button : null; },
+    };
+    const clickPromise = events.click({ target: button });
+    if (nextFallback === undefined) delete sup.router.fallback;
+    else sup.router.fallback = nextFallback;
+    if (reject) {
+      const err = new Error("failed");
+      err.data = { status: "error", reason: "raw", reason_code: "complex_alias" };
+      settle.rejectFn(err);
+    } else {
+      settle.resolve({ status: "error", reason: "raw", reason_code: "complex_alias" });
+    }
+    await clickPromise;
+    return toasts;
+  };
+
+  assert.deepEqual(await runInFlightTransition({ nextFallback: undefined }), [{ msg: "fallback.complexAlias", tone: "attn" }]);
+  assert.deepEqual(await runInFlightTransition({ nextFallback: null }), [{ msg: "fallback.complexAlias", tone: "attn" }]);
+  assert.deepEqual(
+    await runInFlightTransition({ nextFallback: { phase: "exhausted", switch_gen: 3, primary: { kind: "agy", alias: "complex" } } }),
+    [{ msg: "fallback.complexAlias", tone: "attn" }],
+  );
+  assert.deepEqual(await runInFlightTransition({ nextFallback: undefined, reject: true }), [{ msg: "fallback.complexAlias", tone: "attn" }]);
+  assert.deepEqual(
+    await runInFlightTransition({ nextFallback: { phase: "active", switch_gen: 2, primary: { kind: "agy", alias: "complex" } }, reject: true }),
+    [{ msg: "fallback.complexAliasKeepBackup", tone: "attn" }],
+  );
+
+  // Settings draft check must also use the neutral copy even if fallback is active or normal.
+  let clickHandler;
+  const toasts = [];
+  const section = {
+    querySelector(sel) {
+      if (sel === ".fb-chain") return { addEventListener() {}, querySelectorAll: () => [] };
+      if (sel === ".fb-empty") return { hidden: true };
+      if (sel === ".fb-list-head") return { hidden: true };
+      if (sel === '[data-slot-action="add"]') return { disabled: false };
+      if (sel === "[data-fallback-cooldown]") return { hidden: true, dataset: {}, innerHTML: "" };
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { if (type === "click") clickHandler = fn; },
+  };
+  const form = {
+    isConnected: true,
+    reportValidity: () => true,
+    router_kind: { value: "antigravity" },
+    router_alias: { value: "complex" },
+    router_machine: { value: "" },
+    failover_enabled: { checked: true },
+    failover_primary_mode: { value: "single", addEventListener() {} },
+    failover_primary_retry: { value: "0", dataset: {} },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === "#router-failover-settings") return section;
+      if (sel === "[data-fallback-primary-hint]") return { hidden: true };
+      return null;
+    },
+  };
+  const { exports } = fixture({
+    AGENT_KINDS: [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"]],
+    aliasKind: (k) => k === "agy" ? "antigravity" : k,
+    aliasesOn: async () => [],
+    sup: { router: { fallback: { phase: "exhausted" } } },
+    $: (sel) => sel === "#router-failover-settings" ? section : null,
+    busy() {},
+    toast: (msg, tone) => toasts.push({ msg, tone }),
+    api: async () => ({ primary: { status: "error", reason: "raw", reason_code: "complex_alias" }, chain: [] }),
+  });
+  exports.bindRouterFailoverSettings(form, () => ({ router_kind: "antigravity" }));
+  const checkBtn = { dataset: { slotAction: "check" }, disabled: false, getAttribute: () => null };
+  await clickHandler({ target: { closest: (s) => s === "[data-slot-action]" ? checkBtn : null } });
+  assert.deepEqual(toasts, [{ msg: "fallback.complexAlias", tone: "attn" }]);
+
+  // Verify actual zh/en i18n strings: neutral copy never claims backup is running.
+  const dict = {};
+  const i18nSrc = readFileSync(new URL("../../web/i18n-chat.js", import.meta.url), "utf8");
+  vm.runInNewContext(i18nSrc, { globalThis: { DuomuI18n: { add(entries) { Object.assign(dict, entries); } } } });
+  const [zhNeutral, enNeutral] = dict["fallback.complexAlias"] || [];
+  const [zhKeep, enKeep] = dict["fallback.complexAliasKeepBackup"] || [];
+  assert.ok(zhNeutral && enNeutral, "neutral fallback.complexAlias must exist in zh and en");
+  assert.doesNotMatch(zhNeutral, /备用/);
+  assert.doesNotMatch(enNeutral, /backup/i);
+  assert.ok(zhKeep && enKeep, "fallback.complexAliasKeepBackup must exist in zh and en");
+  assert.match(zhKeep, /备用/);
+  assert.match(enKeep, /backup/i);
 });

@@ -50,6 +50,7 @@
   let dismissedAtPoint = null;
   let lastMousePoint = null;
   let lastPointerTouch = false;
+  let suppressFocus = false;
   let observer = null;
 
   function pointOf(ev) {
@@ -62,9 +63,49 @@
     return Math.hypot(ev.clientX - pt.x, ev.clientY - pt.y) <= 2;
   }
 
+  function isGone(el) {
+    if (!el || !el.isConnected) return true;
+    return typeof el.getClientRects === "function" && el.getClientRects().length === 0;
+  }
+
   function clearDismissed() {
     dismissedAnchor = null;
     dismissedAtPoint = null;
+  }
+
+  function findModalDialog(anchor) {
+    if (!anchor?.closest) return null;
+    try {
+      const modal = anchor.closest("dialog:modal");
+      if (modal) return modal;
+    } catch {}
+    return anchor.closest("dialog[open]");
+  }
+
+  function mountTip(tip, host) {
+    if (!tip || !host || tip.parentNode === host) return;
+    closePopover(tip);
+    host.append(tip);
+  }
+
+  function openPopover(tip, promote = false) {
+    if (typeof tip?.showPopover !== "function") return false;
+    try {
+      if (!tip.hasAttribute?.("popover")) tip.setAttribute("popover", "manual");
+      const isOpen = !!tip.matches?.(":popover-open");
+      if (isOpen && promote) tip.hidePopover();
+      if (!isOpen || promote) tip.showPopover();
+      return typeof tip.matches === "function" ? !!tip.matches(":popover-open") : true;
+    } catch {
+      return false;
+    }
+  }
+
+  function closePopover(tip) {
+    if (typeof tip?.hidePopover !== "function") return;
+    try {
+      if (tip.matches?.(":popover-open")) tip.hidePopover();
+    } catch {}
   }
 
   function ensureTip() {
@@ -76,11 +117,15 @@
       tipEl.id = "icon-hover-tip";
       tipEl.className = "nav-badge-tip icon-hover-tip";
       tipEl.setAttribute("role", "tooltip");
+      if (typeof tipEl.showPopover === "function") tipEl.setAttribute("popover", "manual");
       tipEl.hidden = true;
       strongEl = document.createElement("strong");
       tipEl.append(strongEl);
       document.body.append(tipEl);
     } else {
+      if (typeof tipEl.showPopover === "function" && !tipEl.hasAttribute?.("popover")) {
+        tipEl.setAttribute("popover", "manual");
+      }
       strongEl = tipEl.querySelector("strong") || tipEl.appendChild(document.createElement("strong"));
     }
     return tipEl;
@@ -94,12 +139,16 @@
     activeAnchor = null;
     activeSource = "";
     if (tipEl) {
+      closePopover(tipEl);
       tipEl.hidden = true;
       tipEl.removeAttribute("data-placement");
+      if (typeof document !== "undefined" && document.body && tipEl.parentNode && tipEl.parentNode !== document.body) {
+        document.body.append(tipEl);
+      }
     }
   }
 
-  function positionFor(anchor) {
+  function positionFor(anchor, promote = false) {
     const tip = ensureTip();
     if (!tip || !anchor || !anchor.isConnected) return hide();
     const text = tipText(anchor);
@@ -107,9 +156,17 @@
     const anchorRect = anchor.getBoundingClientRect();
     if (!anchorRect || (anchorRect.width === 0 && anchorRect.height === 0)) return hide();
     if (strongEl.textContent !== text) strongEl.textContent = text;
+    if (typeof tip.showPopover === "function" && typeof document !== "undefined" && document.body) {
+      mountTip(tip, document.body);
+    }
     tip.style.left = "0px";
     tip.style.top = "0px";
     tip.hidden = false;
+    const popoverOpen = openPopover(tip, promote);
+    if (!popoverOpen) {
+      const fallbackHost = findModalDialog(anchor) || (typeof document !== "undefined" ? document.body : null);
+      if (fallbackHost) mountTip(tip, fallbackHost);
+    }
     const tipRect = tip.getBoundingClientRect();
     const vw = document.documentElement?.clientWidth || window.innerWidth || 0;
     const vh = document.documentElement?.clientHeight || window.innerHeight || 0;
@@ -140,7 +197,7 @@
     const changed = activeAnchor !== anchor;
     activeAnchor = anchor;
     activeSource = source;
-    positionFor(anchor);
+    positionFor(anchor, changed);
     if (activeAnchor === anchor && changed) watchAnchor(anchor);
   }
 
@@ -158,13 +215,13 @@
       if (pt) lastMousePoint = pt;
       const anchor = ev.target?.closest?.("[data-tip]");
       if (!anchor) {
-        if (dismissedAnchor && (!dismissedAnchor.isConnected ? !samePoint(ev, dismissedAtPoint) : !dismissedAnchor.contains?.(ev.target))) {
+        if (dismissedAnchor && (isGone(dismissedAnchor) ? !samePoint(ev, dismissedAtPoint) : !dismissedAnchor.contains?.(ev.target))) {
           clearDismissed();
         }
         return;
       }
       if (anchor === dismissedAnchor) return;
-      if (dismissedAnchor && !dismissedAnchor.isConnected && dismissedAtPoint && samePoint(ev, dismissedAtPoint)) {
+      if (dismissedAnchor && isGone(dismissedAnchor) && dismissedAtPoint && samePoint(ev, dismissedAtPoint)) {
         dismissedAnchor = anchor;
         return;
       }
@@ -183,7 +240,7 @@
       const pt = pointOf(ev);
       if (pt) lastMousePoint = pt;
       if (!dismissedAnchor) return;
-      if (dismissedAnchor.isConnected) {
+      if (!isGone(dismissedAnchor)) {
         if (dismissedAnchor.contains?.(ev.target)) {
           if (pt) dismissedAtPoint = pt;
         } else {
@@ -198,16 +255,17 @@
       const left = ev.target?.closest?.("[data-tip]");
       const related = ev.relatedTarget;
       if (left && left === dismissedAnchor && (!related || !left.contains?.(related))) {
-        const detachedSameSpot = !left.isConnected && dismissedAtPoint && (!related || samePoint(ev, dismissedAtPoint));
-        if (!detachedSameSpot) clearDismissed();
+        const goneSameSpot = isGone(left) && dismissedAtPoint && (!related || samePoint(ev, dismissedAtPoint));
+        if (!goneSameSpot) clearDismissed();
       }
       if (!activeAnchor || activeSource !== "hover") return;
       if (related && activeAnchor.contains?.(related)) return;
-      if (left === activeAnchor || !activeAnchor.isConnected) hide();
+      if (left === activeAnchor || isGone(activeAnchor)) hide();
     });
 
     document.addEventListener("pointerdown", (ev) => {
       lastPointerTouch = ev.pointerType === "touch";
+      suppressFocus = true;
       const target = activeAnchor || ev.target?.closest?.("[data-tip]");
       if (target) {
         dismissedAnchor = target;
@@ -226,7 +284,7 @@
     }, true);
 
     document.addEventListener("focusin", (ev) => {
-      if (isTouchOnly() || lastPointerTouch) return;
+      if (isTouchOnly() || lastPointerTouch || suppressFocus) return;
       const anchor = ev.target?.closest?.("[data-tip]");
       if (!anchor) return;
       let focusVisible = false;
@@ -248,14 +306,16 @@
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        suppressFocus = true;
         if (activeAnchor) {
           dismissedAnchor = activeAnchor;
           dismissedAtPoint = activeSource === "hover" ? lastMousePoint : null;
         }
         hide();
       }
-      if (ev.key === "Tab") {
+      if (ev.key === "Tab" || ev.key?.startsWith?.("Arrow")) {
         lastPointerTouch = false;
+        suppressFocus = false;
         clearDismissed();
       }
     }, true);
@@ -267,6 +327,16 @@
         hide();
       }
     }, { capture: true, passive: true });
+
+    document.addEventListener("close", (ev) => {
+      if (ev.target === tipEl) return;
+      if ((tipEl && ev.target?.contains?.(tipEl)) || (activeAnchor && (isGone(activeAnchor) || ev.target?.contains?.(activeAnchor)))) hide();
+    }, true);
+
+    document.addEventListener("toggle", (ev) => {
+      if (!activeAnchor || ev.target === tipEl) return;
+      if (ev.newState === "closed" && (!activeAnchor.isConnected || ev.target?.contains?.(activeAnchor))) hide();
+    }, true);
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && activeAnchor) hide();

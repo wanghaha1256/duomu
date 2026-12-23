@@ -40,6 +40,54 @@ var (
 	secretQueryRe = regexp.MustCompile(`[?&](key|token|secret|auth)[^=]*=`)
 )
 
+type aliasShellStepKind uint8
+
+const (
+	aliasStepExport aliasShellStepKind = iota + 1
+	aliasStepAssign
+	aliasStepUnset
+	aliasStepCD
+	aliasStepUnknown
+)
+
+type aliasShellStep struct {
+	kind aliasShellStepKind
+	args []shWord
+}
+
+type aliasPrefixOpKind uint8
+
+const (
+	aliasPrefixAssign aliasPrefixOpKind = iota + 1
+	aliasPrefixEnvClear
+	aliasPrefixEnvUnset
+	aliasPrefixEnvChdir
+	aliasPrefixUncertain
+)
+
+type aliasPrefixOp struct {
+	kind         aliasPrefixOpKind
+	word         shWord
+	inline       bool // for env --chdir=DIR (no tilde expansion)
+	afterWrapper bool // assignment token appeared after a command wrapper (e.g. `command K=V cmd`)
+}
+
+type aliasShellCtx struct {
+	steps           []aliasShellStep
+	argWords        []shWord
+	prefixOps       []aliasPrefixOp
+	usedEnv         bool
+	usedWrapperFlag bool
+	nonSemiOp       bool
+	hasTrailing     bool
+	uncertain       bool
+}
+
+type shSegment struct {
+	words  []shWord
+	prevOp string
+}
+
 // parseLauncher reads one alias; ok is false unless it starts an agent.
 func parseLauncher(name, value string) (LauncherAlias, bool) {
 	words, err := shellSplit(value)
@@ -55,8 +103,24 @@ func parseLauncher(name, value string) (LauncherAlias, bool) {
 		}
 		env[k] = v
 	}
-	for _, seg := range segments(words) {
+	var steps []aliasShellStep
+	nonSemiOp := false
+	uncertain := false
+	segs, trailingOp := segmentsWithOps(words)
+	for segIdx, s := range segs {
+		if s.prevOp != "" && s.prevOp != ";" && s.prevOp != "\n" {
+			nonSemiOp = true
+			if s.prevOp != "&&" {
+				uncertain = true
+			}
+		}
+		segWords := s.words
+		seg := make([]string, len(segWords))
+		for idx, w := range segWords {
+			seg[idx] = w.text
+		}
 		if seg[0] == "export" {
+			steps = append(steps, aliasShellStep{kind: aliasStepExport, args: segWords[1:]})
 			for _, w := range seg[1:] {
 				if assignRe.MatchString(w) {
 					setEnv(w)
@@ -64,9 +128,37 @@ func parseLauncher(name, value string) (LauncherAlias, bool) {
 			}
 			continue
 		}
-		i := commandAt(seg, setEnv)
-		if i < 0 || !slices.Contains(agentKinds, path.Base(seg[i])) {
+		if seg[0] == "unset" {
+			steps = append(steps, aliasShellStep{kind: aliasStepUnset, args: segWords[1:]})
 			continue
+		}
+		if seg[0] == "cd" {
+			steps = append(steps, aliasShellStep{kind: aliasStepCD, args: segWords[1:]})
+			continue
+		}
+		if seg[0] == ":" || seg[0] == "true" {
+			steps = append(steps, aliasShellStep{kind: aliasStepUnknown, args: segWords})
+			continue
+		}
+		i, prefixOps, cmdAssigns, usedEnv, usedWrapperFlag := commandAtWords(segWords)
+		if i < 0 {
+			// Standalone shell variable assignment segment (no command).
+			if len(segWords) > 0 && len(cmdAssigns) == len(segWords) && !usedEnv {
+				steps = append(steps, aliasShellStep{kind: aliasStepAssign, args: segWords})
+				for _, w := range cmdAssigns {
+					setEnv(w)
+				}
+			} else {
+				steps = append(steps, aliasShellStep{kind: aliasStepUnknown, args: segWords})
+			}
+			continue
+		}
+		if !slices.Contains(agentKinds, path.Base(seg[i])) {
+			steps = append(steps, aliasShellStep{kind: aliasStepUnknown, args: segWords})
+			continue
+		}
+		for _, w := range cmdAssigns {
+			setEnv(w)
 		}
 		kind := path.Base(seg[i])
 		a := LauncherAlias{Name: name, Kind: kind, Env: envNames}
@@ -86,7 +178,18 @@ func parseLauncher(name, value string) (LauncherAlias, bool) {
 		if !modelNameRe.MatchString(a.Effort) {
 			a.Effort = ""
 		}
+		hasTrailing := segIdx+1 < len(segs) || (trailingOp != "" && trailingOp != ";" && trailingOp != "\n")
 		a.raw, a.rawEnv = args, env
+		a.rawShell = &aliasShellCtx{
+			steps:           steps,
+			argWords:        segWords[i+1:],
+			prefixOps:       prefixOps,
+			usedEnv:         usedEnv,
+			usedWrapperFlag: usedWrapperFlag,
+			nonSemiOp:       nonSemiOp,
+			hasTrailing:     hasTrailing,
+			uncertain:       uncertain,
+		}
 		a.Args = redactArgs(args)
 		a.Command = redactCommand(words)
 		return a, true
@@ -96,24 +199,87 @@ func parseLauncher(name, value string) (LauncherAlias, bool) {
 
 // commandAt: where seg's command is, past assignments and wrappers; -1 if none.
 func commandAt(seg []string, setEnv func(string)) int {
+	words := make([]shWord, len(seg))
+	for i, s := range seg {
+		words[i] = shWord{text: s}
+	}
+	idx, _, assigns, _, _ := commandAtWords(words)
+	if setEnv != nil {
+		for _, w := range assigns {
+			setEnv(w)
+		}
+	}
+	return idx
+}
+
+// commandAtWords finds where seg's command is, past assignments and wrappers,
+// collecting prefix env operations without mutating caller state.
+func commandAtWords(seg []shWord) (cmdIdx int, ops []aliasPrefixOp, assigns []string, usedEnv, usedWrapperFlag bool) {
+	seenWrapper := false
 	for i := 0; i < len(seg); {
 		w := seg[i]
 		switch {
-		case assignRe.MatchString(w):
-			setEnv(w)
+		case assignRe.MatchString(w.text):
+			ops = append(ops, aliasPrefixOp{kind: aliasPrefixAssign, word: w, afterWrapper: seenWrapper})
+			assigns = append(assigns, w.text)
 			i++
-		case w == "env":
-			i = skipEnvOpts(seg, i+1, setEnv)
-		case slices.Contains(aliasWrappers, w):
+		case w.text == "env":
+			usedEnv = true
+			var envOps []aliasPrefixOp
+			var envAssigns []string
+			i, envOps, envAssigns = skipEnvOptsWords(seg, i+1)
+			ops = append(ops, envOps...)
+			assigns = append(assigns, envAssigns...)
+		case slices.Contains(aliasWrappers, w.text):
+			wrapper := w.text
+			// In zsh, unquoted `nocorrect` is a precommand modifier that
+			// preserves assignment position; `command`, `exec`, `noglob`,
+			// `builtin`, `nohup`, and quoted `nocorrect` end assignment
+			// position so a following K=V word is not a shell assignment.
+			if wrapper != "nocorrect" || w.quotedBeforeEq {
+				seenWrapper = true
+			}
 			i++
-			for i < len(seg) && strings.HasPrefix(seg[i], "-") { // command -p, exec -c
+			for i < len(seg) && strings.HasPrefix(seg[i].text, "-") { // command -p, exec -c
+				usedWrapperFlag = true
+				if wrapper == "exec" && seg[i].text == "-c" {
+					ops = append(ops, aliasPrefixOp{kind: aliasPrefixEnvClear})
+				} else if wrapper == "exec" && seg[i].text == "-a" && i+1 < len(seg) {
+					i++ // exec -a argv0 cmd
+				}
 				i++
 			}
 		default:
-			return i
+			return i, ops, assigns, usedEnv, usedWrapperFlag
 		}
 	}
-	return -1
+	return -1, ops, assigns, usedEnv, usedWrapperFlag
+}
+
+// segmentsWithOps splits words at control operators while preserving word
+// metadata, the strongest preceding control operator, and any trailing operator.
+func segmentsWithOps(words []shWord) ([]shSegment, string) {
+	var out []shSegment
+	var cur []shWord
+	pendingOp := ""
+	for _, w := range words {
+		if w.op {
+			if len(cur) > 0 {
+				out = append(out, shSegment{words: cur, prevOp: pendingOp})
+				cur = nil
+				pendingOp = w.text
+			} else if pendingOp == "" || (w.text != ";" && w.text != "\n") {
+				pendingOp = w.text
+			}
+			continue
+		}
+		cur = append(cur, w)
+	}
+	if len(cur) > 0 {
+		out = append(out, shSegment{words: cur, prevOp: pendingOp})
+		return out, ""
+	}
+	return out, pendingOp
 }
 
 // segments splits words at control operators, dropping empty commands.
@@ -136,25 +302,57 @@ func segments(words []shWord) [][]string {
 	return out
 }
 
-// skipEnvOpts steps over env's options and assignments from seg[i].
-func skipEnvOpts(seg []string, i int, setEnv func(string)) int {
+// skipEnvOptsWords steps over env's options and assignments from seg[i].
+func skipEnvOptsWords(seg []shWord, i int) (next int, ops []aliasPrefixOp, assigns []string) {
 	for i < len(seg) {
 		w := seg[i]
 		switch {
-		case w == "--":
-			return i + 1
-		case w == "-u" || w == "--unset" || w == "-C" || w == "--chdir":
-			i += 2
-		case strings.HasPrefix(w, "-"): // -i, --ignore-environment, -u=NAME…
+		case w.text == "--":
+			return i + 1, ops, assigns
+		case w.text == "-i" || w.text == "--ignore-environment" || w.text == "-":
+			ops = append(ops, aliasPrefixOp{kind: aliasPrefixEnvClear})
 			i++
-		case assignRe.MatchString(w):
-			setEnv(w)
+		case w.text == "-u" || w.text == "--unset":
+			if i+1 < len(seg) {
+				ops = append(ops, aliasPrefixOp{kind: aliasPrefixEnvUnset, word: seg[i+1]})
+			} else {
+				ops = append(ops, aliasPrefixOp{kind: aliasPrefixUncertain})
+			}
+			i += 2
+		case strings.HasPrefix(w.text, "--unset="):
+			ops = append(ops, aliasPrefixOp{
+				kind: aliasPrefixEnvUnset,
+				word: shWord{text: strings.TrimPrefix(w.text, "--unset="), quotedLead: w.valQuotedLead, literalShell: w.literalShell},
+			})
+			i++
+		case w.text == "-C" || w.text == "--chdir":
+			if i+1 < len(seg) {
+				ops = append(ops, aliasPrefixOp{kind: aliasPrefixEnvChdir, word: seg[i+1]})
+			} else {
+				ops = append(ops, aliasPrefixOp{kind: aliasPrefixUncertain})
+			}
+			i += 2
+		case strings.HasPrefix(w.text, "--chdir="):
+			ops = append(ops, aliasPrefixOp{
+				kind:   aliasPrefixEnvChdir,
+				word:   shWord{text: strings.TrimPrefix(w.text, "--chdir="), quotedLead: w.valQuotedLead, literalShell: w.literalShell},
+				inline: true,
+			})
+			i++
+		case strings.HasPrefix(w.text, "-"): // unknown env option (-S, -u=..., etc.)
+			if w.text != "-0" && w.text != "--null" {
+				ops = append(ops, aliasPrefixOp{kind: aliasPrefixUncertain})
+			}
+			i++
+		case assignRe.MatchString(w.text):
+			ops = append(ops, aliasPrefixOp{kind: aliasPrefixAssign, word: w})
+			assigns = append(assigns, w.text)
 			i++
 		default:
-			return i
+			return i, ops, assigns
 		}
 	}
-	return i
+	return i, ops, assigns
 }
 
 // launchModel reads the model and effort a launcher's flags pin.
@@ -170,6 +368,9 @@ func launchModel(kind string, args []string) (model, effort string) {
 // launchFlags: the model and effort flags as given.
 func launchFlags(kind string, args []string) (model, effort string) {
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
 		flag, val, inline := strings.Cut(args[i], "=")
 		next := func() string {
 			if inline {
@@ -196,6 +397,8 @@ func launchFlags(kind string, args []string) (model, effort string) {
 			case codexEffortKey:
 				effort = tomlString(v)
 			}
+		case kind == "claude" && !inline && i+1 < len(args) && aliasFlagConsumesValue(kind, flag, args[i+1]):
+			i++
 		}
 	}
 	return model, effort
@@ -309,9 +512,20 @@ func showQuote(w string) string {
 
 // ---------------------------------------------------------------- launching
 
-// valueFlags: launch flags that take a value, by herdr kind.
+// Claude's --resume/-r has an optional value.
+var claudeValueFlags = []string{
+	"--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools",
+	"--append-system-prompt", "--append-system-prompt-file", "--autocompact",
+	"--betas", "--disallowedTools", "--disallowed-tools", "--effort",
+	"--fallback-model", "--input-format", "--json-schema", "--max-budget-usd",
+	"--max-turns", "--mcp-config", "--model", "--name", "-n", "--output-format",
+	"--permission-mode", "--plugin-dir", "--session-id", "--setting-sources",
+	"--settings", "--system-prompt", "--system-prompt-file", "--tools",
+}
+
+// valueFlags: launch flags that take a mandatory value, by herdr kind.
 var valueFlags = map[string][]string{
-	"claude": {"--model", "--effort", "--allowedTools", "--permission-mode", "--resume", "--add-dir", "--settings", "--mcp-config"},
+	"claude": claudeValueFlags,
 	"agy":    {"--model", "--effort", "--conversation", "--settings"},
 	"codex":  {"-m", "--model", "-c", "--config", "-a", "--ask-for-approval", "-s", "--sandbox", "-p", "--profile", "-C", "--cd"},
 }
@@ -319,17 +533,33 @@ var valueFlags = map[string][]string{
 // repeatFlags may be given again: their values add up or the last one wins.
 var repeatFlags = []string{"-c", "--config", "--allowedTools", "--add-dir"}
 
+func aliasFlagConsumesValue(kind, flag, next string) bool {
+	if kind == "claude" && (flag == "--resume" || flag == "-r") {
+		return !strings.HasPrefix(next, "-")
+	}
+	return slices.Contains(valueFlags[kind], flag)
+}
+
 // aliasArgs: what Collie adds after the alias's name. A flag the alias
 // already has stays out (codex refuses a flag given twice), and so do any
 // model (the alias runs its own) and an effort equal to the alias's.
 func aliasArgs(a *LauncherAlias, args []string) []string {
 	has := map[string]bool{}
-	for _, w := range a.launchArgs() {
-		f, _, _ := strings.Cut(w, "=")
-		if a.Kind == "codex" && strings.HasPrefix(f, "-m") && !strings.HasPrefix(f, "--") {
-			f = "-m" // -mgpt-5
+	bound := a.launchArgs()
+	for i := 0; i < len(bound); i++ {
+		w := bound[i]
+		if w == "--" {
+			break
+		}
+		f, _, inline := strings.Cut(w, "=")
+		if a.Kind == "codex" && strings.HasPrefix(f, "-m") && f != "-m" {
+			has["-m"] = true // -mgpt-5 already contains its value
+			continue
 		}
 		has[f] = true
+		if !inline && i+1 < len(bound) && aliasFlagConsumesValue(a.Kind, f, bound[i+1]) {
+			i++
+		}
 	}
 	// Antigravity refuses another --effort for a model id that names its level.
 	levelled := false
@@ -341,9 +571,12 @@ func aliasArgs(a *LauncherAlias, args []string) []string {
 	var out []string
 	for i := 0; i < len(args); i++ {
 		w := args[i]
+		if w == "--" {
+			return append(out, args[i:]...)
+		}
 		f, _, inline := strings.Cut(w, "=")
 		pair := []string{w}
-		if !inline && slices.Contains(valueFlags[a.Kind], w) && i+1 < len(args) {
+		if !inline && i+1 < len(args) && aliasFlagConsumesValue(a.Kind, f, args[i+1]) {
 			pair = append(pair, args[i+1])
 			i++
 		}
@@ -357,6 +590,8 @@ func aliasArgs(a *LauncherAlias, args []string) []string {
 			if effort == a.Effort || levelled {
 				continue
 			}
+		case a.Kind == "agy" && (f == "--continue" || f == "-continue" || f == "-c"):
+			// An explicit boolean value can override the alias's continue flag.
 		case has[f] && !slices.Contains(repeatFlags, f):
 			continue // the alias's own (with its value, when it takes one) wins
 		}

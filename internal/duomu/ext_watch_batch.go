@@ -355,6 +355,38 @@ func (sp *Super) flushWatchBatchTx(tx *sql.Tx, res *ingressEvalResult, staged ma
 		keys[i] = item.MsgKey
 	}
 	rule := b.Rule
+	if !rule.IncludeSelf {
+		var kept []watchBatchItem
+		var staleKeys []string
+		for _, item := range items {
+			if sp.isIngressEventSelfRepliedLocked(tx, item.Event) {
+				staleKeys = append(staleKeys, item.MsgKey)
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if len(staleKeys) > 0 {
+			if err := markWatchHitsSelfRepliedTx(tx, rule.ID, staleKeys...); err != nil {
+				return err
+			}
+			if len(kept) == 0 {
+				if err := finishWatchBatchTx(tx, b.ID, watchBatchStatusCancelled, "", watchBatchCancelSelfReplied, now); err != nil {
+					return err
+				}
+				return clearWatchBatchItemContentTx(tx, b.ID)
+			}
+			if err := deleteWatchBatchItemsTx(tx, b.ID, staleKeys...); err != nil {
+				return err
+			}
+			items = kept
+			latestItem = items[len(items)-1]
+			latest = latestItem.Event
+			keys = make([]string, len(items))
+			for i, item := range items {
+				keys[i] = item.MsgKey
+			}
+		}
+	}
 	note, err := watchQuotaExceededTx(tx, current, now)
 	if err != nil {
 		return err
@@ -413,7 +445,8 @@ func (sp *Super) flushWatchBatchTx(tx *sql.Tx, res *ingressEvalResult, staged ma
 func (sp *Super) flushWatchBatchTriggerTx(tx *sql.Tx, staged map[string]*Thread, b *watchBatchRecord, items []watchBatchItem) (*Trigger, error) {
 	rule := b.Rule
 	latest := items[len(items)-1].Event
-	text := formatWatchBatchWakePrompt(rule, b.ReplyMode, items)
+	prompt := snapshotWatchPrompt(rule)
+	text := prompt.formatBatch(rule.ID, b.ReplyMode, items)
 	trig, th := sp.prepareTriggerLocked(watchSource, b.TargetThread, rule.ID, text,
 		"watch-batch:"+b.ID, b.Target, rule.ID)
 	if trig == nil {
@@ -430,11 +463,30 @@ func (sp *Super) flushWatchBatchTriggerTx(tx *sql.Tx, staged map[string]*Thread,
 	trig.WatchReplyMode = b.ReplyMode
 	trig.WatchNoAIFooter = b.NoAIFooter
 	trig.WatchBatchID = b.ID
+	trig.WatchPrompt = &prompt
 	for _, item := range items {
+		ev := item.Event
 		trig.WatchBatchMsgs = append(trig.WatchBatchMsgs, WatchBatchMsgRef{
-			MsgKey: item.Event.MsgKey, MsgID: item.Event.MsgID, Sender: item.Event.Sender,
-			SenderName: item.Event.SenderName, Thread: item.Event.Thread,
-			InboxHref: item.Event.InboxHref, At: item.Event.At,
+			MsgKey:      ev.MsgKey,
+			MsgID:       ev.MsgID,
+			RootID:      ev.RootID,
+			Topic:       ev.Topic,
+			Channel:     ev.Channel,
+			Chat:        ev.Chat,
+			ChatName:    ev.ChatName,
+			ChatKind:    ev.ChatKind,
+			Sender:      ev.Sender,
+			SenderName:  ev.SenderName,
+			Thread:      ev.Thread,
+			InboxHref:   ev.InboxHref,
+			Summary:     item.Summary,
+			Quote:       ev.Quote,
+			Body:        ingressEventBody(ev),
+			Unsupported: slices.Clone(ev.Unsupported),
+			Images:      slices.Clone(ev.Images),
+			Files:       slices.Clone(ev.Files),
+			MediaRefs:   slices.Clone(ev.MediaRefs),
+			At:          ev.At,
 		})
 	}
 	sp.stageTriggerThreadLocked(staged, trig, th)

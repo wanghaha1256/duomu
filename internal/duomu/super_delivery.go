@@ -135,7 +135,17 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 	} else {
 		fmt.Fprintf(&b, "[collie] %d new events (batched)\n", len(list))
 	}
-	for _, t := range list {
+	coalescedWatch := isCoalescedWatchList(list)
+	anchorID := ""
+	var memberIDs []string
+	if coalescedWatch {
+		anchorID = list[len(list)-1].ID
+		memberIDs = make([]string, len(list))
+		for i, m := range list {
+			memberIDs[i] = m.ID
+		}
+	}
+	for i, t := range list {
 		fmt.Fprintf(&b, "\n#%s · ", t.ID)
 		if lark.mode != "" {
 			b.WriteString(t.Source)
@@ -171,7 +181,11 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 		}
 		text := t.Text
 		if lark.mode != "" {
-			lark.writePrompt(&b, t, target, bin)
+			if !coalescedWatch {
+				lark.writePrompt(&b, t, target, bin)
+			} else if i == 0 {
+				lark.writePromptForAnchor(&b, list[len(list)-1], anchorID, memberIDs, target, bin)
+			}
 			text = larkPromptData(text)
 		}
 		if t.Source == "webhook:"+managedGitHubID {
@@ -196,11 +210,20 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 				}
 			}
 		}
-		writeDeliveryText(&b, t, target, bin, text)
-		lark.writeRequestImages(&b)
+		writeDeliveryText(&b, t, target, bin, text, lark.mode != "")
+		if !coalescedWatch || i == len(list)-1 {
+			lark.writeRequestImages(&b)
+		}
+	}
+	if coalescedWatch {
+		fmt.Fprintf(&b, "\n以上 %d 条事件来自同一会话与同一规则，请合并为一条回复或草稿，并统一使用 `--re %s`（本轮共享一次回复上限，不得逐条分别回复）。\n", len(list), anchorID)
 	}
 	if target == routerName {
-		fmt.Fprintf(&b, "\n%s Follow each event’s return instructions. In ordinary Duomu chat, use `%s reply` only for an answer, verified result or decision the human needs. Usually ≤%d characters.", routerReplyGuidance, bin, words)
+		if coalescedWatch {
+			fmt.Fprintf(&b, "\n%s Reply once for this coalesced watch turn using the single `--re %s` command above. In ordinary Duomu chat, use `%s reply` only for an answer, verified result or decision the human needs. Usually ≤%d characters.", routerReplyGuidance, anchorID, bin, words)
+		} else {
+			fmt.Fprintf(&b, "\n%s Follow each event’s return instructions. In ordinary Duomu chat, use `%s reply` only for an answer, verified result or decision the human needs. Usually ≤%d characters.", routerReplyGuidance, bin, words)
+		}
 	}
 
 	return b.String()
@@ -221,7 +244,7 @@ func workerInitialBrief(t *Trigger, target string) bool {
 	return strings.HasPrefix(t.Text, head+"\n") || strings.HasPrefix(t.Text, legacyHead+"\n")
 }
 
-func writeDeliveryText(b *strings.Builder, t *Trigger, target, bin, text string) {
+func writeDeliveryText(b *strings.Builder, t *Trigger, target, bin, text string, lark bool) {
 	limit, footer := deliveryTextLimit, ""
 	if t.LarkRequest != nil && t.LarkRequest.Doc != nil {
 		limit = docPromptLimit
@@ -235,7 +258,14 @@ func writeDeliveryText(b *strings.Builder, t *Trigger, target, bin, text string)
 	}
 	runes := []rune(strings.TrimSpace(text))
 	if len(runes) > limit {
-		text = string(runes[:limit]) + fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
+		if t.Source == watchSource && t.WatchReplyMode != "" && footer == "" {
+			text = formatCompactWatchDeliveryText(t, bin, text, limit)
+			if lark {
+				text = larkPromptData(text)
+			}
+		} else {
+			text = string(runes[:limit]) + fmt.Sprintf(" … [spilled; run `%s show %s`]", bin, t.ID)
+		}
 	} else {
 		text = string(runes)
 	}
@@ -261,6 +291,9 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 			return larkDelivery{}, false, 0, false
 		}
 	}
+	if sp.cancelSelfRepliedWatchTriggersLocked(list) {
+		return larkDelivery{}, false, 0, false
+	}
 	policy, policyErr := sp.draftPolicyTriggerLocked(first)
 	if policyErr != nil {
 		// Keep the continuation queued: a read failure is not a revoked grant.
@@ -274,10 +307,17 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 	if req := policy.LarkRequest; req != nil && req.Doc != nil && docAccount != req.Doc.Source.Account {
 		return larkDelivery{}, false, 0, false
 	}
-	lark, ok := sp.larkDeliveryLockedWithSnapshot(policy, nil) // a Feishu batch contains only its own event
+	lark, ok := sp.larkDeliveryLockedWithSnapshot(policy, nil)
 	if !ok {
-		sp.cancelLarkDeliveryLocked(first)
+		for _, t := range list {
+			sp.cancelLarkDeliveryLocked(t)
+		}
 		return larkDelivery{}, false, 0, false
+	}
+	for _, t := range list[1:] {
+		if other, otherOK := sp.larkDeliveryLockedWithSnapshot(t, nil); !otherOK || other.mode != lark.mode || other.actor != lark.actor {
+			return larkDelivery{}, false, 0, false
+		}
 	}
 	if policy.Source == larkSource && target != routerName {
 		w := sp.st.Workers[target]
@@ -386,23 +426,28 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 		return
 	}
 	private := list[0].Source == wbAskSource
-	if !private && sp.triggerHasPendingLarkMedia(list[0].ID) {
-		_, _, _, pending, _ := sp.ensureTriggerMedia(ctx, list[0].ID)
-		if pending {
-			sp.mu.Lock()
-			cur := sp.triggerInMemoryLocked(list[0].ID)
-			stillPending := cur != nil && len(cur.LarkMediaRefs) > 0
-			expired := stillPending && !errors.Is(ctx.Err(), context.Canceled) &&
-				cur.larkMediaRetryExpired(sp.now())
-			if expired {
-				sp.failPendingLarkMediaLocked(target, cur)
+	if !private {
+		for _, item := range list {
+			if !sp.triggerHasPendingLarkMedia(item.ID) {
+				continue
 			}
-			sp.mu.Unlock()
-			if expired {
-				sp.clearMediaFetchBackoff(list[0].ID)
-			}
-			if stillPending {
-				return
+			_, _, _, pending, _ := sp.ensureTriggerMedia(ctx, item.ID)
+			if pending {
+				sp.mu.Lock()
+				cur := sp.triggerInMemoryLocked(item.ID)
+				stillPending := cur != nil && len(cur.LarkMediaRefs) > 0
+				expired := stillPending && !errors.Is(ctx.Err(), context.Canceled) &&
+					cur.larkMediaRetryExpired(sp.now())
+				if expired {
+					sp.failPendingLarkMediaLocked(target, cur)
+				}
+				sp.mu.Unlock()
+				if expired {
+					sp.clearMediaFetchBackoff(item.ID)
+				}
+				if stillPending {
+					return
+				}
 			}
 		}
 	}
@@ -458,18 +503,32 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 		machine := machineOf(pane)
 		if lark.mode != "" {
 			sp.mu.Lock()
-			imgs := slices.Clone(list[0].LarkImages)
-			fls := slices.Clone(list[0].LarkFiles)
-			fetchUnavailable := list[0].LarkMediaUnavailable
+			var attachments []string
+			seenAtt := map[string]bool{}
+			fetchUnavailable := false
+			for _, item := range list {
+				if item.LarkMediaUnavailable {
+					fetchUnavailable = true
+				}
+				for _, p := range item.LarkImages {
+					if p != "" && !seenAtt[p] {
+						seenAtt[p] = true
+						attachments = append(attachments, p)
+					}
+				}
+				for _, p := range item.LarkFiles {
+					if p != "" && !seenAtt[p] {
+						seenAtt[p] = true
+						attachments = append(attachments, p)
+					}
+				}
+			}
 			sp.mu.Unlock()
-			if len(imgs) != 0 || len(fls) != 0 || fetchUnavailable {
-				attachments := make([]string, 0, len(imgs)+len(fls))
-				attachments = append(attachments, imgs...)
-				attachments = append(attachments, fls...)
+			if len(attachments) != 0 || fetchUnavailable {
 				var copyUnavailable bool
 				lark.imagePaths, copyUnavailable = sp.larkRequestImages(ctx, machine, attachments)
 				lark.imagesUnavailable = fetchUnavailable || copyUnavailable
-				if machine != "" && !sp.larkImageDeliveryCurrent(target, list[0], lark) {
+				if machine != "" && !sp.larkImageDeliveryCurrentBatch(target, list, lark) {
 					return
 				}
 			}
@@ -477,6 +536,9 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 		text = sp.deliveryPromptWithTail(target, sp.promptBin(machine), list, lark, fresh, words, nonce, tail)
 		if lark.mode == "" && machine != "" && hasNonLarkExtTrigger(list) {
 			text = sp.s.localizeUploadsFrom(ctx, "", machine, text)
+		}
+		if !sp.recheckWatchDeliveryBeforePrompt(target, list) {
+			return
 		}
 	}
 	if workerRetry {
@@ -543,15 +605,17 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 			// Keep the journal intact so the next tick can check the terminal.
 			logDeliveryError(target, list[0], err)
 		default:
-			if he == nil || (he.Code != "agent_blocked" && he.Code != "agent_not_ready") {
-				logDeliveryError(target, list[0], err)
-				if isRouterWorkerDelivery(list[0], target) {
-					if sp.retryRouterWorkerDeliveryLocked(target, list, err.Error(), true) {
-						return
-					}
-					sp.finishDeliveryLocked(target, list, false, err.Error())
+			if he != nil && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
+				sp.finishDeliveryUnreachedLocked(target, list)
+				return
+			}
+			logDeliveryError(target, list[0], err)
+			if isRouterWorkerDelivery(list[0], target) {
+				if sp.retryRouterWorkerDeliveryLocked(target, list, err.Error(), true) {
 					return
 				}
+				sp.finishDeliveryLocked(target, list, false, err.Error())
+				return
 			}
 			sp.finishDeliveryLocked(target, list, true, "")
 		}

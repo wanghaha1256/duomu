@@ -1241,3 +1241,585 @@ test("theme SVG capture receives the export palette and paints the loaded image"
   T.renderShareCanvas(model, pal, { mediaMap: T.state.mediaCache, createCanvas: () => canvas });
   assert.ok(canvas._ops.some(([op]) => op === "drawImage"));
 });
+
+test("details blocks parse and render full nested Markdown tables, lists and nested details without truncation", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-details-table",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "<details>",
+      "<summary>各功能现有日免费额度参考（每日 00:00 重置）</summary>",
+      "",
+      "| 功能 | 日免费额度 |",
+      "| --- | --- |",
+      "| 语音通话 / 视频通话 | 60 分钟/天 / 30 分钟/天 |",
+      "| 生图 / 生视频 | App 60 张/天（PC 100 张） / 100 秒/天 |",
+      "| AI 演示文稿 | 3 轮/天（每轮含完整大纲与排版） |",
+      "| 录音纪要转写 | 120 分钟/天（含发言人区分） |",
+      "| 文档智能总结 | 20 篇/天（单篇上限 200 页） |",
+      "",
+      "- **补充说明**：超额后自动切入共享池",
+      "",
+      "<details><summary>嵌套说明</summary>",
+      "内部密码：token=nested-secret-999",
+      "</details>",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const blocks = T.parseMessageBlocks(entry, "m-det");
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, "details");
+  assert.ok(Array.isArray(blocks[0].blocks), "details must expose parsed child blocks");
+  assert.equal(blocks[0].blocks.some((b) => b.type === "table"), true);
+  const table = blocks[0].blocks.find((b) => b.type === "table");
+  assert.equal(table.rows.length, 5);
+
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "额度参考" });
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", sanitize: true, redactedIds: new Set() });
+  const pal = T.resolvePalette({ skin: "default", theme: "light", isDark: false });
+
+  const html = T.buildDomCardHtml(model, pal);
+  assert.match(html, /<table class="sc-table">/);
+  assert.doesNotMatch(html, /\|\s*---\s*\|/, "DOM must not expose raw markdown table separator");
+  assert.match(html, /文档智能总结/);
+  assert.match(html, /20 篇\/天（单篇上限 200 页）/);
+  assert.match(html, /<strong>补充说明<\/strong>/);
+  assert.doesNotMatch(html, /nested-secret-999/, "nested details must stay sanitized");
+
+  const canvas = createMockCanvas();
+  const layout = T.layoutCardCanvas(canvas.getContext(), model, pal);
+  const detailsOp = layout.ops.find((op) => op.kind === "details");
+  assert.ok(detailsOp && Array.isArray(detailsOp.childOps), "Canvas details op must contain structured childOps");
+  assert.equal(detailsOp.childOps.some((op) => op.kind === "table"), true);
+
+  T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+  const drawn = canvas._ops.filter((op) => op[0] === "fillText").map((op) => op[1]).join("");
+  assert.doesNotMatch(drawn, /\|\s*---\s*\|/, "Canvas must not draw raw markdown pipes");
+  assert.match(drawn, /语音通话/);
+  assert.match(drawn, /AI 演示文稿/);
+  assert.match(drawn, /录音纪要转写/);
+  assert.match(drawn, /文档智能总结/);
+  assert.match(drawn, /20 篇\/天/);
+  assert.match(drawn, /▾ 嵌套说明/);
+  assert.doesNotMatch(drawn, /nested-secret-999/);
+});
+
+test("Mermaid capture falls back to on-demand theme-aware renderer and preserves benign text with equals", async () => {
+  const { T, ctx } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-mermaid-ondemand",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "```mermaid",
+      "flowchart LR",
+      "  A[1. 日免费额度] --> B[2. 共享免费池]",
+      "```",
+    ].join("\n"),
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], msgEl: null });
+  T.state.bundle = bundle;
+  T.state.mediaCache.clear();
+
+  const renderCalls = [];
+  ctx.duomuRichText = {
+    async renderDiagramSVG(source, opts) {
+      renderCalls.push({ source, opts });
+      return '<svg xmlns="http://www.w3.org/2000/svg" width="520" height="80" viewBox="0 0 520 80"><text>online=1 日免费额度</text></svg>';
+    },
+  };
+  ctx.Image = class {
+    set src(value) {
+      this._src = value;
+      this.naturalWidth = 1040;
+      this.naturalHeight = 160;
+      queueMicrotask(() => this.onload?.());
+    }
+    get src() { return this._src; }
+  };
+
+  assert.equal(T.isSafeSvgMarkup('<svg viewBox="0 0 100 40"><text>online=1 only=true</text></svg>'), true);
+  assert.equal(T.isSafeSvgMarkup('<svg onload="alert(1)"><text>bad</text></svg>'), false);
+
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", sanitize: true, redactedIds: new Set() });
+  const darkPal = T.resolvePalette(T.getActiveAppearance(), { tone: "dark", layout: "frame", frameSurface: "mist" });
+  await T.captureMediaForModel(model, darkPal);
+
+  assert.equal(renderCalls.length, 1);
+  assert.equal(renderCalls[0].opts.palette["--bg"], darkPal.bg);
+  assert.equal(renderCalls[0].opts.palette["--fg"], darkPal.fg);
+  assert.equal(renderCalls[0].opts.palette["--diagram-scheme"], "dark");
+  const cap = T.state.mediaCache.get("e-mermaid-ondemand:mermaid:0:san=1");
+  assert.ok(cap, "on-demand Mermaid capture must populate mediaCache even without chat iframe");
+  assert.equal(cap.width, 520);
+  assert.equal(cap.height, 80);
+
+  const canvas = createMockCanvas();
+  T.renderShareCanvas(model, darkPal, { mediaMap: T.state.mediaCache, createCanvas: () => canvas });
+  assert.ok(canvas._ops.some(([op]) => op === "drawImage"), "Mermaid bitmap must be drawn to Canvas");
+  const drawn = canvas._ops.filter((op) => op[0] === "fillText").map((op) => op[1]).join("\n");
+  assert.doesNotMatch(drawn, /已稳定占位/);
+});
+
+test("callout supports nested Markdown tables and lists and KPI notes do not truncate 3rd line", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-rich-audit",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "```kpi",
+      "语音日免费 | 60 分钟 | 视频通话 30 分钟/天",
+      "7 天共享窗 | 月池×7/30 | 所有高级功能共享",
+      "5 小时共享窗 | 7 天窗 × 35% | 付费用户日免费用完后触发，滚动 5 小时重置并继续生效",
+      "月度套餐池 | ×5 / ×20 | 当月清零不结转",
+      "```",
+      "",
+      "> [!TIP] 核对清单",
+      "> - 第一项检查",
+      "> - 第二项检查",
+      ">",
+      "> | 项 | 状态 |",
+      "> | --- | --- |",
+      "> | 浅色 | 正常 |",
+    ].join("\n"),
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "富文本核查" });
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", sanitize: false, redactedIds: new Set() });
+  const pal = T.resolvePalette();
+  const canvas = createMockCanvas();
+  T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+  const drawn = canvas._ops.filter((op) => op[0] === "fillText").map((op) => op[1]).join("");
+  assert.match(drawn, /并继续生效/, "KPI multi-line note must not be clipped at 2 lines");
+  assert.doesNotMatch(drawn, /\|\s*---\s*\|/, "Callout nested table must render structurally");
+  assert.match(drawn, /第一项检查/);
+  assert.match(drawn, /浅色/);
+});
+
+test("P1 #1: closing modal or starting a new capture aborts in-flight Mermaid capture signal", async () => {
+  const { T, sc, ctx } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-abort-mermaid",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: "```mermaid\nflowchart LR\nA-->B\n```",
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], msgEl: null });
+  T.state.bundle = bundle;
+  T.state.mediaCache.clear();
+
+  const signals = [];
+  let disposed = 0;
+  ctx.duomuRichText = {
+    renderDiagramSVG(_source, opts) {
+      signals.push(opts.signal);
+      return new Promise((_resolve, reject) => {
+        opts.signal?.addEventListener?.("abort", () => reject(opts.signal.reason || new Error("Aborted")), { once: true });
+      });
+    },
+    disposeDiagramRenderer() { disposed++; },
+  };
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", sanitize: true, redactedIds: new Set() });
+  const lightPal = T.resolvePalette(T.getActiveAppearance(), { tone: "light", layout: "frame", frameSurface: "mist" });
+  const darkPal = T.resolvePalette(T.getActiveAppearance(), { tone: "dark", layout: "frame", frameSurface: "mist" });
+
+  const first = T.captureMediaForModel(model, lightPal);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+
+  // Starting a second capture round must abort the first round's signal
+  const second = T.captureMediaForModel(model, darkPal);
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0].aborted, true, "new capture round must abort previous round signal");
+  assert.equal(signals[1].aborted, false);
+
+  // Closing the modal must abort the active round and dispose offscreen renderer
+  sc.close();
+  assert.equal(signals[1].aborted, true, "closing modal must abort active capture signal");
+  assert.ok(disposed >= 1);
+  await Promise.all([first, second]);
+  assert.equal(T.state.mediaCache.size, 0);
+});
+
+test("P1 #2: wide 18-column table inside details on a 380px card wraps within real column widths without overlap", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const cols = Array.from({ length: 18 }, (_, i) => `列${i + 1}`);
+  const sep = cols.map(() => "---");
+  const row = cols.map((_, i) => `值${i + 1}号`);
+  const entry = {
+    id: "e-wide-18",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "<details>",
+      "<summary>18列宽表</summary>",
+      "",
+      `| ${cols.join(" | ")} |`,
+      `| ${sep.join(" | ")} |`,
+      `| ${row.join(" | ")} |`,
+      "</details>",
+    ].join("\n"),
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "宽表" });
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", cardWidth: 380, sanitize: false, redactedIds: new Set() });
+  const pal = T.resolvePalette({ skin: "default", theme: "light", isDark: false });
+  const canvas = createMockCanvas();
+  const layout = T.layoutCardCanvas(canvas.getContext(), model, pal);
+  const detailsOp = layout.ops.find((op) => op.kind === "details");
+  assert.ok(detailsOp, "details op must exist");
+  const tableOps = detailsOp.childOps.filter((op) => op.kind === "table");
+  assert.ok(tableOps.length >= 2, "18-column table in 380px card should split into readable horizontal bands");
+  let totalCols = 0;
+  for (const op of tableOps) {
+    totalCols += op.colCount;
+    const innerW = op.colW - op.cellPadX * 2;
+    assert.ok(op.colW >= 40, `column width ${op.colW} must stay readable`);
+    for (const cellLines of op.headCells) {
+      for (const ln of cellLines) {
+        const lw = ln.reduce((w, s) => w + s.w, 0);
+        assert.ok(lw <= innerW + 0.5, `header line width ${lw} must not exceed real cell inner width ${innerW}`);
+      }
+    }
+    for (const r of op.rows) {
+      for (const cellLines of r.cells) {
+        for (const ln of cellLines) {
+          const lw = ln.reduce((w, s) => w + s.w, 0);
+          assert.ok(lw <= innerW + 0.5, `cell line width ${lw} must not exceed real cell inner width ${innerW}`);
+        }
+      }
+    }
+  }
+  assert.equal(totalCols, 18, "all 18 columns must be preserved across bands");
+});
+
+test("P1 #3: oversized details table is rejected before canvas allocation with clear export-limit guard", async () => {
+  const { T, sc, ctx } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const rows = Array.from({ length: 1500 }, (_, i) => `| R${i + 1} | 内容 ${i + 1} |`);
+  const entry = {
+    id: "e-huge-details",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "<details>",
+      "<summary>超长表</summary>",
+      "",
+      "| 编号 | 内容 |",
+      "| --- | --- |",
+      ...rows,
+      "</details>",
+    ].join("\n"),
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "超长表" });
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", cardWidth: 380, sanitize: false, redactedIds: new Set() });
+  const pal = T.resolvePalette({ skin: "default", theme: "light", isDark: false });
+
+  let allocatedHuge = false;
+  const trackingCanvas = () => {
+    const c = createMockCanvas();
+    let _w = 0, _h = 0;
+    Object.defineProperty(c, "width", {
+      get() { return _w; },
+      set(v) { _w = v; if (_w * _h > T.MAX_CANVAS_AREA || _w > T.MAX_CANVAS_SIDE || _h > T.MAX_CANVAS_SIDE) allocatedHuge = true; },
+    });
+    Object.defineProperty(c, "height", {
+      get() { return _h; },
+      set(v) { _h = v; if (_w * _h > T.MAX_CANVAS_AREA || _w > T.MAX_CANVAS_SIDE || _h > T.MAX_CANVAS_SIDE) allocatedHuge = true; },
+    });
+    return c;
+  };
+
+  assert.throws(
+    () => T.renderShareCanvas(model, pal, { createCanvas: trackingCanvas }),
+    (err) => err?.code === "SHARE_CARD_TOO_LARGE",
+    "renderShareCanvas must refuse over-limit canvas before allocation",
+  );
+  assert.equal(allocatedHuge, false, "must never allocate an oversized canvas");
+
+  const toasts = [];
+  sc.init({ toast: (msg, kind) => toasts.push([msg, kind]) });
+  const fakeModal = { open: true, querySelector: () => null, querySelectorAll: () => [] };
+  ctx.document.querySelector = (sel) => (sel === "#share-card-modal" ? fakeModal : null);
+  T.state.bundle = bundle;
+  T.state.cardWidth = 380;
+  T.state.contextMode = "reply-only";
+  assert.equal(await sc.downloadImage(), false);
+  assert.equal(T.state.pngNoticeKind, "too-large");
+  assert.equal(await sc.copyImage(), false);
+  assert.equal(T.state.pngNoticeKind, "too-large");
+  assert.ok(toasts.length >= 2);
+});
+
+test("P1 #4: inline code or mid-line </details> does not prematurely close details block", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-inline-details",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "<details>",
+      "<summary>标签说明</summary>",
+      "",
+      "行内代码 `</details>` 和双反引号 `` `</details>` `` 以及行尾 `</details>`",
+      "行中提到 </details> 也不应截断折叠块。",
+      "",
+      "| 列A | 列B |",
+      "| --- | --- |",
+      "| 甲 | 乙 |",
+      "",
+      "尾部说明仍在折叠内。",
+      "</details>",
+    ].join("\n"),
+  };
+  const blocks = T.parseMessageBlocks(entry, "m-in");
+  assert.equal(blocks.length, 1, "must stay a single details block without leaking table or tail paragraph to top level");
+  assert.equal(blocks[0].type, "details");
+  assert.equal(blocks[0].blocks.some((b) => b.type === "table"), true, "table must stay inside details");
+  const lastChild = blocks[0].blocks.at(-1);
+  assert.equal(lastChild?.type, "paragraph");
+  assert.match(lastChild.text, /尾部说明仍在折叠内/);
+});
+
+test("P1 #5: table-only callout inside details parses plain GFM separator without colons", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const entry = {
+    id: "e-callout-table-only",
+    role: "collie",
+    at: "2026-12-22T14:48:00Z",
+    text: [
+      "<details>",
+      "<summary>折叠详情</summary>",
+      "",
+      "> [!NOTE] 表格说明",
+      "> | A | B |",
+      "> | --- | --- |",
+      "> | x | y |",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const blocks = T.parseMessageBlocks(entry, "m-co");
+  assert.equal(blocks.length, 1);
+  const callout = blocks[0].blocks.find((b) => b.type === "callout");
+  assert.ok(callout, "callout must be parsed inside details");
+  assert.ok(Array.isArray(callout.blocks) && callout.blocks.some((b) => b.type === "table"), "table-only callout must parse structured table child");
+
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "折叠表格提示" });
+  const model = T.buildRenderModel(bundle, { contextMode: "reply-only", sanitize: false, redactedIds: new Set() });
+  const pal = T.resolvePalette();
+  const html = T.buildDomCardHtml(model, pal);
+  assert.match(html, /class="sc-callout-body">[\s\S]*<table class="sc-table">/);
+  assert.doesNotMatch(html, /\|\s*---\s*\|/);
+
+  const canvas = createMockCanvas();
+  T.renderShareCanvas(model, pal, { createCanvas: () => canvas });
+  const drawn = canvas._ops.filter((op) => op[0] === "fillText").map((op) => op[1]).join("");
+  assert.doesNotMatch(drawn, /\|\s*---\s*\|/);
+  assert.match(drawn, /表格说明/);
+});
+
+test("R2 P1 #2: wide 18-column table DOM edit preview shares column bands with Canvas and preserves row trim/redact ids", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+  const cols = Array.from({ length: 18 }, (_, i) => `WWWW ${i + 1}`);
+  const sep = cols.map(() => "---");
+  const row1 = cols.map((_, i) => `V1-${i + 1}`);
+  const row2 = cols.map((_, i) => `V2-${i + 1}`);
+  const entry = {
+    id: "e-dom-wide-18",
+    role: "collie",
+    at: "2026-12-23T00:15:00Z",
+    text: [
+      `| ${cols.join(" | ")} |`,
+      `| ${sep.join(" | ")} |`,
+      `| ${row1.join(" | ")} |`,
+      `| ${row2.join(" | ")} |`,
+    ].join("\n"),
+  };
+  const bundle = T.resolveContextBundle({ target: entry, entries: [entry], topic: "宽表编辑" });
+  const base = T.buildRenderModel(bundle, { contextMode: "reply-only", cardWidth: 380, sanitize: false });
+  const table = base.messages[0].blocks.find((b) => b.type === "table");
+  const pal = T.resolvePalette({ skin: "default", theme: "light", isDark: false });
+
+  const model = T.buildRenderModel(bundle, {
+    contextMode: "reply-only",
+    cardWidth: 380,
+    editMode: "trim",
+    includeDeleted: true,
+    deletedIds: new Set([table.rows[0].rid]),
+    redactedIds: new Set([table.rows[1].rid]),
+    sanitize: false,
+  });
+  const html = T.buildDomCardHtml(model, pal);
+  const tableMatches = html.match(/<table class="sc-table">/g) || [];
+  assert.ok(tableMatches.length >= 2, "DOM edit preview must split 18-column table at 380px into multiple bands");
+  assert.match(html, /class="sc-table-bands"/);
+  assert.equal((html.match(new RegExp(`data-restore-id="${table.rows[0].rid}"`, "g")) || []).length, 1, "deleted row should show a single restore stub across bands");
+  assert.equal((html.match(new RegExp(`data-rid="${table.rows[1].rid}"`, "g")) || []).length, tableMatches.length, "live row keeps the same rid across all bands for synchronized trim/redact");
+});
+
+test("R2 P1 #3: escaped closing tag, multi-line inline code span, and nested closing tag with trailing text keep details boundaries intact", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+
+  // Case 1: backslash-escaped \</details> at end of line
+  const escapedEntry = {
+    id: "e-esc-det",
+    role: "collie",
+    at: "2026-12-23T00:15:00Z",
+    text: [
+      "<details>",
+      "<summary>转义标签</summary>",
+      "",
+      "说明末尾写 \\</details>",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const escBlocks = T.parseMessageBlocks(escapedEntry, "m-esc");
+  assert.equal(escBlocks.length, 1, "escaped \\</details> must not prematurely close details");
+  assert.equal(escBlocks[0].type, "details");
+  assert.equal(escBlocks[0].blocks.some((b) => b.type === "table"), true, "table after escaped \\</details> must stay inside details");
+
+  // Case 2: multi-line backtick inline code span containing a standalone </details> line
+  const multilineCodeEntry = {
+    id: "e-ml-code-det",
+    role: "collie",
+    at: "2026-12-23T00:15:00Z",
+    text: [
+      "<details>",
+      "<summary>跨行行内代码</summary>",
+      "",
+      "示例 `第一行",
+      "</details>",
+      "第三行` 结束。",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const mlBlocks = T.parseMessageBlocks(multilineCodeEntry, "m-ml");
+  assert.equal(mlBlocks.length, 1, "standalone </details> inside multi-line inline code span must not close details");
+  assert.equal(mlBlocks[0].type, "details");
+  assert.equal(mlBlocks[0].blocks.some((b) => b.type === "table"), true, "table after multi-line code span must stay inside details");
+
+  // Case 3: nested details closing tag followed by trailing prose on the same line must keep subsequent table in outer details (not swallowed into inner details)
+  const nestedTrailingEntry = {
+    id: "e-nested-trail-det",
+    role: "collie",
+    at: "2026-12-23T00:15:00Z",
+    text: [
+      "<details>",
+      "<summary>外层折叠</summary>",
+      "",
+      "<details>",
+      "<summary>内层折叠</summary>",
+      "内层正文",
+      "</details> 同一行后续说明",
+      "",
+      "| 列1 | 列2 |",
+      "| --- | --- |",
+      "| 甲 | 乙 |",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const ntBlocks = T.parseMessageBlocks(nestedTrailingEntry, "m-nt");
+  assert.equal(ntBlocks.length, 1, "outer details must remain a single top-level block");
+  const outerChildren = ntBlocks[0].blocks;
+  const innerDetails = outerChildren.find((b) => b.type === "details");
+  assert.ok(innerDetails, "inner details must be parsed");
+  assert.equal(innerDetails.blocks.some((b) => b.type === "table"), false, "outer table must NOT be swallowed into inner details");
+  assert.equal(outerChildren.some((b) => b.type === "table"), true, "table after nested </details> + trailing text must remain in outer details");
+  assert.equal(outerChildren.some((b) => b.type === "paragraph" && /同一行后续说明/.test(b.text)), true, "trailing prose after inner </details> must remain in outer details");
+});
+
+test("R3 P1: unpaired backtick inside details does not swallow adjacent details, following heading, or external paragraph", () => {
+  const { T } = loadShareCard({ lang: "zh", skin: "default", theme: "light" });
+
+  // Case 1: adjacent <details> with no blank line, each containing an unpaired backtick, second block has a table
+  const adjacentEntry = {
+    id: "e-r3-adj",
+    role: "collie",
+    at: "2026-12-23T00:55:00Z",
+    text: [
+      "<details>",
+      "<summary>第一块</summary>",
+      "正文一含未配对反引号 `",
+      "</details>",
+      "<details>",
+      "<summary>第二块</summary>",
+      "正文二含未配对反引号 `",
+      "",
+      "| 列A | 列B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "</details>",
+    ].join("\n"),
+  };
+  const adjBlocks = T.parseMessageBlocks(adjacentEntry, "m-adj");
+  assert.equal(adjBlocks.length, 2, "two adjacent details blocks must remain two sibling top-level blocks");
+  assert.equal(adjBlocks[0].type, "details");
+  assert.equal(adjBlocks[1].type, "details");
+  assert.equal(adjBlocks[0].blocks.some((b) => b.type === "table"), false, "first details must not swallow second block's table");
+  assert.equal(adjBlocks[0].blocks.some((b) => b.type === "details"), false, "first details must not swallow second details");
+  assert.equal(adjBlocks[1].blocks.some((b) => b.type === "table"), true, "second details must retain its table");
+
+  // Trimming first details leaves second details and its table intact
+  const adjBundle = T.resolveContextBundle({ target: adjacentEntry, entries: [adjacentEntry], topic: "相邻折叠" });
+  const baseAdj = T.buildRenderModel(adjBundle, { contextMode: "reply-only", sanitize: false });
+  const firstRid = baseAdj.messages[0].blocks[0].rid;
+  const trimmedAdj = T.buildRenderModel(adjBundle, { contextMode: "reply-only", deletedIds: new Set([firstRid]), sanitize: false });
+  assert.equal(trimmedAdj.messages[0].blocks.length, 1, "trimming first details must keep second details");
+  assert.equal(trimmedAdj.messages[0].blocks[0].title, "第二块");
+  assert.equal(trimmedAdj.messages[0].blocks[0].blocks.some((b) => b.type === "table"), true);
+
+  // Case 2: details with unpaired backtick immediately followed by a heading with inline code
+  const headingAfterEntry = {
+    id: "e-r3-head",
+    role: "collie",
+    at: "2026-12-23T00:55:00Z",
+    text: [
+      "<details>",
+      "<summary>折叠块</summary>",
+      "正文含未配对反引号 `",
+      "</details>",
+      "### 紧接标题 `code`",
+      "后续普通正文。",
+    ].join("\n"),
+  };
+  const headBlocks = T.parseMessageBlocks(headingAfterEntry, "m-head");
+  assert.equal(headBlocks.length, 3, "heading and prose after </details> must not be swallowed into details");
+  assert.equal(headBlocks[0].type, "details");
+  assert.equal(headBlocks[1].type, "heading");
+  assert.match(headBlocks[1].text, /紧接标题/);
+  assert.equal(headBlocks[2].type, "paragraph");
+  assert.match(headBlocks[2].text, /后续普通正文/);
+
+  // Case 3: details with unpaired backtick immediately followed by ordinary external paragraph with inline code
+  const paraAfterEntry = {
+    id: "e-r3-para",
+    role: "collie",
+    at: "2026-12-23T00:55:00Z",
+    text: [
+      "<details>",
+      "<summary>折叠块</summary>",
+      "正文含未配对反引号 `",
+      "</details>",
+      "外部紧接段落含 `code`。",
+    ].join("\n"),
+  };
+  const paraBlocks = T.parseMessageBlocks(paraAfterEntry, "m-para");
+  assert.equal(paraBlocks.length, 2, "external paragraph after </details> must not be swallowed into details");
+  assert.equal(paraBlocks[0].type, "details");
+  assert.equal(paraBlocks[1].type, "paragraph");
+  assert.match(paraBlocks[1].text, /外部紧接段落/);
+});

@@ -208,7 +208,7 @@
     Object.assign(workers[0], { recovery: "retrying", status: "idle", task: "找出订单分页用例 TestOrdersPagination 偶发失败的原因并修好" });
     Object.assign(workers[1], { recovery: "error", status: "idle", error_retries: 3, last_error: "API Error: 503 service unavailable\nThe model endpoint did not complete the response." });
   }
-  for (const worker of workers) worker.searchable = true;
+  for (const worker of workers) worker.searchable = !worker.conv && (!worker.thread || worker.thread === "chat:main");
   let seq = 100;
   const dismissed = new Set();
   const deferredIds = new Set();
@@ -535,6 +535,7 @@
     readID = entries.findLast(isTalk).id;
   }
 
+  let failoverProbeUnsupported = failoverQuery.get("failoverProbe") === "unsupported";
   function demoFailoverView() {
     if (!failoverDemo) return {};
     const fallback = {
@@ -543,6 +544,7 @@
       current_slot_number: failoverChain.findIndex((slot) => slot.id === currentBackup.id) + 1,
       same_alias_attempts: 1, same_alias_total_rotations: 3, same_alias_max: -1,
       same_alias_banner_dismiss: failoverDismissed, ready_dismissed_at: failoverDismissed ? ago(0) : "",
+      primary_probe_unsupported: failoverProbeUnsupported,
       primary_cooldown_end: failoverPhase === "primary_ready" ? ago(60) : primaryReset,
       recovery_entry_id: failoverPhase === "exhausted" ? quotaEntry.id : "", recent_recovery_at: soonestReset,
       first_spare: { id: failoverChain[0].id, number: 1 },
@@ -566,7 +568,7 @@
     router: { alive: true, status: routerStatus, human_turn: routerStatus === "working", pane_id: "w1:p1", kind: "claude", context: 23, used: 230000, window: 1000000, effort: "medium", rotate_at: 70, machine: "macbook", alias: "ccl5", ...demoFailoverView() },
     entries, read: readPosition(), pending: computePending(), other_pending: failoverDemo ? [] : computePending(false, false),
     inbox_pending: failoverDemo ? [] : computeInboxPending(), pinned: failoverDemo ? [] : computePinned(),
-    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title, workbench: true, prompt_buttons: promptButtonsExt.setting.enabled,
+    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title, workbench: true, prompt_buttons: promptButtonsExt.setting.enabled, prompt_buttons_rev: demoPromptButtonsState.revision,
     quiet_chat: !!settings.settings.quiet_chat,
     resource_alerts: failoverDemo ? [] : demoResourceAlerts,
     ext_links: { larkx: larkOffline ? "error" : larkPending ? "pending" : "healthy", "lark-bot": larkOffline ? "error" : "healthy" },
@@ -1210,8 +1212,74 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       main_pending_chat: { type: "boolean", title: "私聊和 @我 未读纳入主对话待回复", description: "开启后，飞书单聊未读与群里 @我 的未读会进入主对话顶部待办条和一键清除；普通群未读、免打扰会话不纳入。关闭时主对话不显示任何飞书待办，也不产生相关调用。", default: false, "x-collie-only": true },
       main_pending_doc: { type: "boolean", title: "文档评论未读纳入主对话待回复", description: "开启后，飞书文档评论未读会进入主对话顶部待办条和一键清除；一键清除勾选文档时只做标已读并同步飞书，不发送任何回复。关闭时不纳入。", default: false, "x-collie-only": true } } } };
   const promptButtonsExt = {
-    manifest: { manifest_version: 1, id: "prompt-buttons", label: "快捷按钮", name: "快捷按钮", version: "1.0.0", icon_url: "ext-icons/prompt-buttons.svg", description: "预览只将所选内容发送给调度模型。", runtime: { feature: "prompt-buttons" }, defaults: { enabled: true } },
+    manifest: { manifest_version: 1, id: "prompt-buttons", label: "快捷按钮", name: "快捷按钮", version: "1.0.0", icon_url: "ext-icons/prompt-buttons.svg", description: "快捷触发常用提示词。预览仅发送所选或当前草稿内容，按配置路由至调度模型或小模型扩展（不可用时自动回退调度模型）。", runtime: { feature: "prompt-buttons" }, defaults: { enabled: true } },
     setting: { id: "prompt-buttons", enabled: true },
+  };
+  const demoPromptButtonsState = {
+    version: 1,
+    revision: 0,
+    preview_engine: "",
+    preview_provider_id: "",
+    preview_model: "",
+    defaults_enabled: true,
+    items: [],
+  };
+  const demoPromptButtonStarters = [
+    { id: "pro-pr-summary", category: "研发收尾与代码", category_en: "Engineering & Code", summary: "按改了什么/为什么/验证结果/遗留风险整理 PR 说明", summary_en: "Summarize changes, rationale, verification, and risks for PRs", template: { starter_id: "pro-pr-summary", enabled: true, label: "生成 PR 说明", label_en: "Generate PR summary", icon: "clipboard-list", tone: "review", mode: "draft", mounts: { dock: "top", session_scope: "dev" }, prompt: "请基于当前分支改动和已跑验证，整理一份可直接粘贴的 PR / 提交说明。" } },
+    { id: "pro-unit-tests", category: "研发收尾与代码", category_en: "Engineering & Code", summary: "针对当前改动或代码块补充缺失的边界单测", summary_en: "Suggest and add missing edge-case unit tests", template: { starter_id: "pro-unit-tests", enabled: true, label: "为代码补单测", label_en: "Add unit tests", icon: "file-code", tone: "review", mode: "draft", mounts: { dock: "top", session_scope: "dev", code: true }, prompt: "请针对当前改动或选中代码梳理最值得补齐的单元测试。" } },
+    { id: "pro-log-analyze", category: "研发收尾与代码", category_en: "Engineering & Code", summary: "独立预览定位长报错栈和日志中的第一故障点", summary_en: "Analyze stack traces and logs in an isolated preview", template: { starter_id: "pro-log-analyze", enabled: true, label: "分析报错日志", label_en: "Analyze error log", icon: "terminal", tone: "error", mode: "preview", mounts: { dock: "none", code: true, selection: true, selection_in: ["chat", "file", "doc"] }, prompt: "请只读分析这段报错日志或堆栈，标出第一条根因错误与排查命令。" } },
+    { id: "pro-repo-scout", category: "研发收尾与代码", category_en: "Engineering & Code", summary: "只读摸底一个项目或模块的目录、入口与数据流", summary_en: "Read-only architecture tour of a repo or module", template: { starter_id: "pro-repo-scout", enabled: true, label: "只读摸底项目", label_en: "Scout codebase", icon: "folder-root", tone: "analysis", mode: "fill", mounts: { dock: "top" }, fields: [{ name: "目标模块或问题", type: "text" }], prompt: "请围绕「{{?目标模块或问题}}」对当前仓库做一次只读摸底。" } },
+    { id: "pro-multi-translate", category: "多语种与写作", category_en: "Languages & Writing", summary: "指定目标语言和语气的划词精翻预览", summary_en: "Translate selection into a chosen language", template: { starter_id: "pro-multi-translate", enabled: true, label: "多语种精翻", label_en: "Multi-language translate", icon: "globe", tone: "language", mode: "preview", mounts: { dock: "none", selection: true, selection_in: ["chat", "doc", "file", "inbox"] }, fields: [{ name: "目标语言", type: "select", options: ["英文", "简体中文", "日文", "韩文"], default: "英文" }], prompt: "请将选中内容翻译为「{{?目标语言}}」，保留代码与专有名词原文。" } },
+    { id: "pro-polish-draft", category: "多语种与写作", category_en: "Languages & Writing", summary: "读取当前输入框草稿，在预览窗润色得更精炼清晰", summary_en: "Polish the current composer draft in an isolated preview", template: { starter_id: "pro-polish-draft", enabled: true, label: "润色当前草稿", label_en: "Polish current draft", icon: "pencil", tone: "language", mode: "preview", input_source: "draft", mounts: { dock: "tools" }, prompt: "请润色我输入框里的这段草稿，保持原意、事实和专有名词不变。" } },
+    { id: "pro-team-brief", category: "对外汇报与飞书", category_en: "Reporting & Feishu", summary: "命中进展汇报标记时，转为团队简报并在发送前确认目标群/人", summary_en: "Turn a progress brief into a team update with recipient confirmation", template: { starter_id: "pro-team-brief", enabled: true, label: "转团队简报发飞书", label_en: "Team brief to Feishu", icon: "presentation", tone: "analysis", mode: "preview", confirm_target: "lark", when: "hook", match: "brief.ready", fields: [{ name: "目标群或接收人", type: "text", optional: true }], mounts: { dock: "none", message: true }, prompt: "请把目标进展汇报改写成适合发给飞书（接收对象：{{?目标群或接收人}}）的团队简报草稿，仅预览并提醒二次确认接收对象后再发。" } },
+    { id: "pro-gif-intro", category: "对外汇报与飞书", category_en: "Reporting & Feishu", summary: "按四幕分镜将核心内容整理为介绍动图脚本，确认目标群/人后再发", summary_en: "Draft a 4-scene animated intro storyboard with recipient confirmation", template: { starter_id: "pro-gif-intro", enabled: true, label: "制作四幕介绍动图发飞书", label_en: "4-scene intro GIF for Feishu", icon: "sparkles", tone: "language", mode: "preview", confirm_target: "lark-gif", fields: [{ name: "目标群或接收人", type: "text", optional: true }], mounts: { dock: "none", message: true }, prompt: "请规划面向飞书（接收对象：{{?目标群或接收人}}）的四幕介绍动图分镜与文案，仅预览并提醒二次确认后再制作或外发。" } },
+    { id: "pro-compare-draft", category: "决策与核查", category_en: "Decisions & Verification", summary: "把对比方案要求写入输入框草稿，适合在主会话内深入讨论", summary_en: "Insert a structured option comparison request into the composer", template: { starter_id: "pro-compare-draft", enabled: true, label: "对比方案（草稿）", label_en: "Compare options (draft)", icon: "arrow-left-right", tone: "review", mode: "draft", mounts: { dock: "none", message: true, selection: true, selection_in: ["chat", "doc", "file"] }, prompt: "请把这里提到的多个备选方案做一次结构化对比并给出明确推荐项。" } },
+    { id: "pro-meeting-notes", category: "决策与核查", category_en: "Decisions & Verification", summary: "整理长讨论/纪要为结论、分歧与带负责人待办", summary_en: "Distill discussions into structured meeting minutes", template: { starter_id: "pro-meeting-notes", enabled: true, label: "整理会议纪要", label_en: "Meeting minutes", icon: "scroll-text", tone: "analysis", mode: "preview", mounts: { dock: "none", message: true, selection: true, selection_in: ["chat", "doc", "inbox"] }, prompt: "请将这段讨论整理成结构化会议纪要，包含结论、分歧与待办表格。" } },
+    { id: "pro-verify-source", category: "决策与核查", category_en: "Decisions & Verification", summary: "核实选段中的论断是否有代码或文档一手出处", summary_en: "Fact-check claims against actual code or docs", template: { starter_id: "pro-verify-source", enabled: true, label: "核实源码出处", label_en: "Verify against source", icon: "text-search", tone: "review", mode: "draft", mounts: { dock: "none", selection: true, selection_in: ["chat", "doc", "file"] }, prompt: "请只读核实引用内容里的技术论断是否与仓库源码一致（附 file:line）。" } },
+    { id: "pro-ask-progress", category: "任务过程跟进", category_en: "Task Follow-up", summary: "任务运行中时自动出现，不打断工作流快速询问当前阶段状态", summary_en: "Appears while working to check stage status concisely", template: { starter_id: "pro-ask-progress", enabled: true, label: "询问当前进度", label_en: "Ask status", icon: "clock", tone: "analysis", mode: "draft", when: "working", mounts: { dock: "top" }, prompt: "请用 3–5 句话简短同步当前进度：已完成、进行中、有无卡点。" } },
+    { id: "pro-check-delivery", category: "任务过程跟进", category_en: "Task Follow-up", summary: "任务完成后自动出现，在独立预览中核对交付清单与验证证据", summary_en: "Appears when done to inspect delivery checklist in preview", template: { starter_id: "pro-check-delivery", enabled: true, label: "完成后核对交付", label_en: "Verify delivery", icon: "circle-check", tone: "review", mode: "preview", input_source: "latest", when: "done", mounts: { dock: "top" }, prompt: "请按交付验收标准对最新交付结果做一次只读核对，核对需求清单、验证命令和清理项。" } },
+  ];
+  const demoPromptButtonsView = () => {
+    const defaults = (window.duomuPromptButtons?.DEFAULT_PRESETS || []).map((d) => JSON.parse(JSON.stringify(d)));
+    const ovMap = new Map(demoPromptButtonsState.items.filter((x) => x.builtin_id).map((x) => [x.builtin_id, x]));
+    const customs = demoPromptButtonsState.items.filter((x) => !x.builtin_id).map((x) => ({ ...JSON.parse(JSON.stringify(x)), builtin: false }));
+    const merged = defaults.map((def) => {
+      const ov = ovMap.get(def.builtin_id);
+      if (!ov) return { ...def, enabled: demoPromptButtonsState.defaults_enabled ? def.enabled : false, modified: false, builtin: true };
+      const next = { ...def, ...JSON.parse(JSON.stringify(ov)), id: def.id, builtin_id: def.builtin_id, builtin: true };
+      const eq = next.enabled === def.enabled && next.rank === def.rank && next.label === def.label && next.prompt === def.prompt && next.icon === def.icon && next.tone === def.tone && next.mode === def.mode && JSON.stringify(next.mounts || {}) === JSON.stringify(def.mounts || {});
+      next.modified = !eq;
+      return next;
+    }).concat(customs).sort((a, b) => (a.rank || 0) - (b.rank || 0) || String(a.id).localeCompare(String(b.id)));
+    const addedSet = new Set(customs.map((c) => c.starter_id).filter(Boolean));
+    const smExt = extData.extensions.find((x) => x.manifest.id === "small-model");
+    const smOn = !!smExt?.setting?.enabled;
+    const savedModel = String(demoPromptButtonsState.preview_model || "").trim();
+    const smReady = smOn && demoSmallModelProviders.some((p) => p.has_api_key && (
+      String(p.default_model || "").trim() !== "" ||
+      (Array.isArray(p.models) && p.models.length > 0) ||
+      (p.id === demoPromptButtonsState.preview_provider_id && savedModel !== "")
+    ));
+    return {
+      version: 1,
+      revision: demoPromptButtonsState.revision,
+      enabled: !!promptButtonsExt.setting.enabled,
+      preview_engine: demoPromptButtonsState.preview_engine,
+      preview_provider_id: demoPromptButtonsState.preview_provider_id,
+      preview_model: demoPromptButtonsState.preview_model,
+      defaults_enabled: demoPromptButtonsState.defaults_enabled,
+      items: merged,
+      defaults,
+      starters: demoPromptButtonStarters.map((st) => ({ ...st, added: addedSet.has(st.id) })),
+      preview_status: {
+        small_model_enabled: smOn,
+        active_engine: (demoPromptButtonsState.preview_engine === "small-model" || demoPromptButtonsState.preview_engine === "auto") && smReady ? "small-model" : "router",
+        fallback_reason: (demoPromptButtonsState.preview_engine === "small-model" || demoPromptButtonsState.preview_engine === "auto") && !smReady ? (smOn ? "small_model_unconfigured" : "small_model_disabled") : "",
+        providers: demoSmallModelProviders.map((p) => ({ id: p.id, name: p.name, default_model: p.default_model, models: [...(p.models || [])], has_api_key: !!p.has_api_key })),
+      },
+      custom_count: customs.length,
+      custom_limit: 32,
+    };
   };
   const extData = { trigger: "", other_trigger_enabled: false, other_trigger: "", default_other_trigger: "/aiq", footer: "", default_trigger: "/ai", working_reaction: "", default_working_reaction: "OnIt", default_footer: "🤖 AI 代答，仅供参考 · {agent} · {model} · {elapsed}",
     machines: [{ id: "", name: "hub", os: "linux/amd64", agents: [], local: true, online: true }, { id: "mini", name: "mac-mini", os: "darwin/arm64", agents: ["claude"], online: true }],
@@ -1233,6 +1301,129 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     { id: "sm_demo_fast", name: "轻量网关", protocol: "openai_chat", base_url: "https://api.example.invalid/v1", models: ["gpt-luna-mini", "gpt-fast-nano"], default_model: "gpt-luna-mini", has_api_key: true, updated_at: now - 3600e3 },
     { id: "sm_demo_alt", name: "备用推理网关", protocol: "anthropic_messages", base_url: "https://messages.example.invalid/v1", models: ["claude-haiku-fast"], default_model: "claude-haiku-fast", has_api_key: true, updated_at: now - 7200e3 },
   ];
+  let demoUsageFocus = "auto";
+  const demoHeaderStatusSlot = () => {
+    const isAll = demoUsageFocus === "all";
+    const isAuto = !isAll && (demoUsageFocus === "" || demoUsageFocus === "auto");
+    const pinGemini = demoUsageFocus === "antigravity";
+    const pinExt = demoUsageFocus === "ext:team-quota";
+    const geminiItem = { label: "Gemini", icon: "agy", accent: "gemini", tone: "ok" };
+    const extItem = { label: "Team Quota", value: "剩 99% ($2.43 / $483.87)", percent: 99.5, tone: "ok", icon: "provider" };
+    let items, compact;
+    if (isAll) {
+      items = [
+        { label: "Gemini 5H", value: "97%", percent: 97, tone: "ok", icon: "agy", accent: "gemini" },
+        extItem,
+      ];
+      compact = "Gemini 剩97% · Team Quota 剩 99% ($2.43 / $483.87)";
+    } else if (pinExt) {
+      items = [extItem];
+      compact = "Team Quota 剩 99% ($2.43 / $483.87)";
+    } else {
+      items = [
+        geminiItem,
+        { label: "5H", value: "97%", percent: 97, tone: "ok" },
+        { label: "7D", value: "60%", percent: 60, tone: "ok" },
+      ];
+      compact = "Gemini · 5H 97% · 7D 60%";
+    }
+    return {
+      id: "usage",
+      name: "订阅用量",
+      label: "用量",
+      icon_url: "ext-icons/usage.svg",
+      state: "ok",
+      live_only: true,
+      status: {
+        title: "订阅用量",
+        compact,
+        updated_at: new Date(now - 60e3).toISOString(),
+        items,
+        sections: [
+          {
+            title: "订阅额度",
+            meta: "点击卡片切换顶栏显示",
+            chips: [
+              { label: "跟随模型", selected: isAuto, action: { name: "set_header_focus", args: { focus: "auto" }, label: "顶栏自动跟随当前会话模型" } },
+              { label: "全部", selected: isAll, action: { name: "set_header_focus", args: { focus: "all" }, label: "顶栏同时展示全部订阅" } },
+            ],
+            rows: [
+              {
+                label: "Gemini",
+                icon: "agy",
+                accent: "gemini",
+                current: !isAll && !pinExt,
+                selected: pinGemini,
+                badges: [
+                  { text: "G1 Ultra", tone: "info" },
+                  { text: "可用", tone: "ok" },
+                ],
+                action: {
+                  name: "set_header_focus",
+                  args: { focus: pinGemini ? "auto" : "antigravity" },
+                  label: pinGemini ? "点击取消固定 Gemini，恢复跟随当前会话模型" : "点击在顶栏固定显示 Gemini",
+                },
+                meters: [
+                  { label: "5H", value: "剩 97%", sub: "4h43m 后（12-23 00:00）", percent: 97, tone: "ok" },
+                  { label: "7D", value: "剩 60%", sub: "4d10h 后（12-27 05:47）", percent: 60, tone: "ok" },
+                  { label: "Partner 5H", value: "剩 46%", sub: "51m 后（20:08）", percent: 46, tone: "warn" },
+                  { label: "Partner 7D", value: "剩 73%", sub: "6d19h 后（12-29 15:08）", percent: 73, tone: "ok" },
+                ],
+              },
+              {
+                label: "Team Quota",
+                key: "ext:team-quota",
+                icon: "provider",
+                current: pinExt,
+                selected: pinExt,
+                value: "19:14",
+                tone: "muted",
+                badges: [
+                  { text: "Team · Standard", tone: "" },
+                  { text: "可用", tone: "ok" },
+                ],
+                action: {
+                  name: "set_header_focus",
+                  args: { focus: pinExt ? "auto" : "ext:team-quota" },
+                  label: pinExt ? "点击取消固定 Team Quota，恢复跟随当前会话模型" : "点击在顶栏固定显示 Team Quota",
+                },
+                meters: [
+                  { label: "当期额度 (月额 $1500)", value: "剩 99% ($2.43 / $483.87)", sub: "9d4h 后（01-01 00:00）", percent: 99.5, tone: "ok" },
+                  { label: "周额度", value: "剩 74%", sub: "2d5h 后（12-25 00:00）", percent: 74, tone: "ok" },
+                ],
+                fold: {
+                  label: "模型负载",
+                  key: "ext:team-quota:models",
+                  folded_rows: [
+                    { label: "Model Fast", badges: [{ text: "低负载", tone: "ok" }], value: "1x" },
+                    { label: "Model Vision", badges: [{ text: "低负载", tone: "ok" }], value: "1x" },
+                    { label: "Model Code", badges: [{ text: "低负载", tone: "ok" }], value: "1.2x" },
+                    { label: "Model Pro", badges: [{ text: "中负载", tone: "warn" }], value: "1.7x", sublabel: "19:14" },
+                    { label: "Model Reasoning Long", badges: [{ text: "高负载", tone: "danger" }], value: "2.3x" },
+                    { label: "Auto", badges: [{ text: "低负载", tone: "ok" }] },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            title: "今日用量",
+            meta: "3 台在线电脑",
+            link: { label: "查看明细", href: "#/devices/stats" },
+            rows: [
+              {
+                label: "今日",
+                badges: [{ text: "缓存 96.4%", tone: "ok" }, { text: "与平时持平", tone: "muted" }],
+                value: "428.5M tok",
+                tone: "info",
+                detail: "预计全天 ≈ 580M · 平时全天 575M · 1,420 次请求 · 读 410M",
+              },
+            ],
+          },
+        ],
+      },
+    };
+  };
   const demoSmallModelDefaultMachine = () => {
     for (const id of ["larkx", "lark-bot"]) {
       const setting = extData.extensions.find((x) => x.manifest.id === id)?.setting;
@@ -1727,17 +1918,32 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p.startsWith("/api/super/router/fallback/") && method === "POST") {
       const action = p.split("/").at(-1);
       const pool = body.settings?.router_alias === failoverPrimary.alias;
-      const healthy = failoverQuery.get("failoverProbe") === "healthy" || !failoverDemo;
-      const result = healthy ? { status: "healthy" } : { status: "limited", cooldown_end: primaryReset };
+      const probeMode = failoverQuery.get("failoverProbe");
+      const unsupported = probeMode === "unsupported" || probeMode === "unsupported_late";
+      const healthy = probeMode === "healthy" || (!failoverDemo && !unsupported);
+      const result = unsupported ? { status: "unsupported" }
+        : healthy ? { status: "healthy" } : { status: "limited", cooldown_end: primaryReset };
       switch (action) {
         case "probe":
           return json({
             primary: { ...result, suggest_pool: pool },
-            chain: (body.settings?.router_failover?.chain || []).filter((slot) => slot.enabled).map((slot) => ({ id: slot.id, status: "healthy" })),
+            chain: (body.settings?.router_failover?.chain || []).filter((slot) => slot.enabled).map((slot) => ({
+              id: slot.id, status: unsupported && slot.kind === "antigravity" ? "unsupported" : "healthy",
+            })),
           });
         case "probe-primary":
+          if (unsupported && !failoverProbeUnsupported) { failoverProbeUnsupported = true; pushAll(); }
           return json(result);
         case "restore":
+          if (unsupported) {
+            if (body.skip_probe) {
+              if (body.switch_gen !== failoverGeneration) return json({ error: "主会话或启动设置已变化，请重新试探" }, 409);
+              failoverPhase = "normal"; failoverGeneration++; pushAll();
+              return json({ ...result, handover: true });
+            }
+            if (!failoverProbeUnsupported) { failoverProbeUnsupported = true; pushAll(); }
+            return json(result);
+          }
           if (healthy) { failoverPhase = "normal"; failoverGeneration++; pushAll(); }
           return json({ ...result, handover: healthy });
         case "dismiss":
@@ -1767,6 +1973,150 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         }
       }
       return json({ items: [...promptHistory] });
+    }
+    if (p === "/api/prompt-buttons") {
+      if (method === "GET") {
+        if (q.get("export") === "1") {
+          return json({
+            format: "duomu-prompt-buttons",
+            version: 1,
+            exported_at: new Date().toISOString(),
+            preview_engine: demoPromptButtonsState.preview_engine,
+            preview_provider_id: demoPromptButtonsState.preview_provider_id,
+            preview_model: demoPromptButtonsState.preview_model,
+            defaults_enabled: demoPromptButtonsState.defaults_enabled,
+            items: demoPromptButtonsState.items,
+          });
+        }
+        return json(demoPromptButtonsView());
+      }
+      if (method === "POST") {
+        if (body.action === "suggest") {
+          const desc = String(body.description || "").trim();
+          if (!desc) return json({ error: "请先输入你想配置的快捷按钮描述" }, 400);
+          const isCode = /代码块|sql/i.test(desc);
+          const isSel = /划词|选中/.test(desc);
+          const isPrev = /预览|检查|分析|润色|翻译/i.test(desc);
+          const label = desc.replace(/^(帮我加一个|新增一个|添加一个|创建一个|在代码块顶栏|在输入框)/, "").trim().slice(0, 12) || "自定义按钮";
+          return json({
+            source: body.use_ai ? "ai" : "local",
+            item: {
+              enabled: true,
+              label,
+              icon: isCode ? "file-code" : isSel ? "book-open" : "sparkles",
+              tone: /报错|失败|error|bug/i.test(desc) ? "error" : /风险|复核|单测/i.test(desc) ? "review" : /翻译|润色/i.test(desc) ? "language" : "analysis",
+              mode: isPrev ? "preview" : "draft",
+              input_source: !isCode && !isSel && isPrev ? "draft" : "",
+              mounts: isCode ? { dock: "none", code: true } : isSel ? { dock: "none", selection: true, selection_in: ["chat", "doc", "file"] } : { dock: "top" },
+              prompt: `请按以下要求执行：${desc}\n1. 给出清晰、结构化的结论与具体依据；\n2. 只聚焦当前上下文，不要脑补缺失信息。`,
+            },
+          });
+        }
+        const defs = window.duomuPromptButtons?.DEFAULT_PRESETS || [];
+        const defMap = new Map(defs.map((d) => [d.id, d]));
+        const upsert = (it) => {
+          const idx = demoPromptButtonsState.items.findIndex((x) => it.builtin_id ? x.builtin_id === it.builtin_id : (!x.builtin_id && x.id === it.id));
+          if (idx >= 0) demoPromptButtonsState.items[idx] = it;
+          else demoPromptButtonsState.items.push(it);
+        };
+        if (body.action === "toggle") {
+          const view = demoPromptButtonsView();
+          const cur = view.items.find((x) => x.id === body.id);
+          if (!cur) return json({ error: "未找到该快捷按钮" }, 404);
+          upsert({ ...cur, enabled: !!body.enabled, builtin_id: cur.builtin ? cur.id : "" });
+        } else if (body.action === "batch_toggle") {
+          if (body.scope === "custom") {
+            for (const x of demoPromptButtonsState.items) if (!x.builtin_id) x.enabled = !!body.enabled;
+          } else if (body.scope === "builtin") {
+            demoPromptButtonsState.defaults_enabled = !!body.enabled;
+            for (const x of demoPromptButtonsState.items) if (x.builtin_id) x.enabled = !!body.enabled;
+          } else return json({ error: "不支持的批量操作范围" }, 400);
+        } else if (body.action === "save") {
+          const it = { ...(body.item || {}) };
+          const warn = window.duomuPromptButtons?.validateButton?.(it);
+          if (warn) return json({ error: warn }, 400);
+          const isBuiltin = !!defMap.get(it.builtin_id || it.id);
+          if (isBuiltin) {
+            const def = defMap.get(it.builtin_id || it.id);
+            upsert({ ...def, ...it, id: def.id, builtin_id: def.id, builtin: true });
+          } else {
+            const existing = it.id ? demoPromptButtonsState.items.find((x) => !x.builtin_id && x.id === it.id) : null;
+            if (!it.id) it.id = `pb_demo_${++seq}`;
+            if (!it.rank) it.rank = existing?.rank || 1000 + (demoPromptButtonsState.items.length + 1) * 10;
+            if (!it.starter_id && existing?.starter_id) it.starter_id = existing.starter_id;
+            upsert({ ...it, builtin_id: "", builtin: false });
+          }
+        } else if (body.action === "delete") {
+          if (defMap.has(body.id)) return json({ error: "内置预设不可删除" }, 400);
+          demoPromptButtonsState.items = demoPromptButtonsState.items.filter((x) => x.id !== body.id);
+        } else if (body.action === "reset") {
+          if (body.id) demoPromptButtonsState.items = demoPromptButtonsState.items.filter((x) => x.builtin_id !== body.id);
+          else { demoPromptButtonsState.items = demoPromptButtonsState.items.filter((x) => !x.builtin_id); demoPromptButtonsState.defaults_enabled = true; }
+        } else if (body.action === "reorder") {
+          const view = demoPromptButtonsView();
+          const byId = new Map(view.items.map((x) => [x.id, x]));
+          let rank = 10;
+          const seen = new Set();
+          for (const id of body.ids || []) {
+            const it = byId.get(id);
+            if (!it || seen.has(id)) continue;
+            seen.add(id);
+            upsert({ ...it, rank, builtin_id: it.builtin ? it.id : "" });
+            rank += 10;
+          }
+        } else if (body.action === "add_starter") {
+          const st = demoPromptButtonStarters.find((x) => x.id === body.starter_id);
+          if (!st) return json({ error: "未找到模板" }, 404);
+          if (demoPromptButtonsState.items.some((x) => !x.builtin_id && x.starter_id === st.id)) {
+            return json({ error: "该场景模板已添加" }, 409);
+          }
+          upsert({ ...JSON.parse(JSON.stringify(st.template)), id: `pb_demo_${++seq}`, starter_id: st.id, builtin_id: "", builtin: false, enabled: body.enabled !== false, rank: 1000 + (demoPromptButtonsState.items.length + 1) * 10 });
+        } else if (body.action === "set_prefs") {
+          if (typeof body.preview_engine === "string") {
+            const raw = body.preview_engine.trim();
+            if (raw !== "" && raw !== "router" && raw !== "auto" && raw !== "small-model") {
+              return json({ error: `不支持的预览引擎 ${raw}` }, 400);
+            }
+            demoPromptButtonsState.preview_engine = raw === "router" ? "" : raw;
+          }
+          if (typeof body.preview_provider_id === "string") demoPromptButtonsState.preview_provider_id = body.preview_provider_id;
+          if (typeof body.preview_model === "string") demoPromptButtonsState.preview_model = body.preview_model;
+          if (typeof body.defaults_enabled === "boolean") demoPromptButtonsState.defaults_enabled = body.defaults_enabled;
+        } else if (body.action === "import") {
+          const cfg = body.config;
+          if (!cfg || cfg.format !== "duomu-prompt-buttons" || cfg.version !== 1 || !Array.isArray(cfg.items)) {
+            return json({ error: "不支持的导入格式或版本" }, 400);
+          }
+          const seenB = new Set(), seenC = new Set();
+          const next = [];
+          for (const rawItem of cfg.items) {
+            const item = JSON.parse(JSON.stringify(rawItem));
+            if (item.builtin_id) {
+              if (!defMap.has(item.builtin_id) || seenB.has(item.builtin_id)) return json({ error: `无效或重复的内置 ID: ${item.builtin_id}` }, 400);
+              seenB.add(item.builtin_id);
+            } else {
+              if (item.id && defMap.has(item.id)) return json({ error: `自定义按钮不能使用保留 ID: ${item.id}` }, 400);
+              if (item.id && seenC.has(item.id)) return json({ error: `重复的自定义 ID: ${item.id}` }, 400);
+              if (!item.id) item.id = `pb_demo_${++seq}`;
+              seenC.add(item.id);
+            }
+            if (body.pause_imported && !item.builtin_id) item.enabled = false;
+            const warn = window.duomuPromptButtons?.validateButton?.(item);
+            if (warn) return json({ error: warn }, 400);
+            next.push(item);
+          }
+          demoPromptButtonsState.preview_engine = cfg.preview_engine || "";
+          demoPromptButtonsState.preview_provider_id = cfg.preview_provider_id || "";
+          demoPromptButtonsState.preview_model = cfg.preview_model || "";
+          demoPromptButtonsState.defaults_enabled = cfg.defaults_enabled !== false;
+          demoPromptButtonsState.items = next;
+        } else {
+          return json({ error: "unknown action" }, 400);
+        }
+        demoPromptButtonsState.revision++;
+        pushAll();
+        return json(demoPromptButtonsView());
+      }
     }
     if (p === "/api/super/saved-prompts") {
       if (method === "POST") {
@@ -2009,16 +2359,18 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/super/search") {
       const rawQ = (q.get("q") || "").trim();
       const withWorkers = q.get("workers") === "1";
+      const browse = q.get("browse") === "1";
       const taskQ = (q.has("task_q") ? q.get("task_q") : rawQ).trim();
-      const recentOnly = !rawQ && !q.has("task_q");
+      const browseTasks = browse && !rawQ && !q.has("task_q");
+      const legacyOnly = !browse && !rawQ && !q.has("task_q");
       const lim = Math.min(50, Math.max(1, parseInt(q.get("limit") || "30", 10) || 30));
       const offset = Number(q.get("cursor")) || 0;
-      if (!rawQ && !withWorkers) return json({ query: "", results: [], total: 0, has_more: false });
+      if (!rawQ && !browse && !withWorkers) return json({ query: "", results: [], total: 0, has_more: false });
       const terms = [...new Set(rawQ.toLowerCase().split(/\s+/).filter(Boolean))];
       const taskTerms = [...new Set(taskQ.toLowerCase().split(/\s+/).filter(Boolean))];
       const all = [...earlierEntries, ...entries].filter((e) => e.role === "user" || e.role === "collie");
       const cleanOne = (e, withLinks) => {
-        let t = String(e.text || "").replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, " $1 ");
+        let t = String(e.text || "").replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, " ").replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, " $1 ");
         if (!withLinks) t = t.replace(/\[image:[^\]]+\]/g, " ").replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1");
         else t = t.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, "$1 ($2)") + (e.options?.length ? " " + e.options.join(" / ") : "");
         return t.split("\n").map((l) => l.replace(/^\s*(?:[#>*•]+|-\s)\s*/, "").replace(/\*\*|__|`/g, "").trim()).filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
@@ -2033,21 +2385,28 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         return (s > 0 ? "…" : "") + text.slice(s, end).trim() + (end < text.length ? "…" : "");
       };
       const hits = [];
-      if (rawQ) for (const e of all) {
-        const sn = snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true));
+      if (rawQ || browse) for (const e of all) {
+        const sn = rawQ ? (snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true))) : snipOf(cleanOne(e, false), []);
         if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn });
       }
       hits.sort((a, b) => new Date(b.at) - new Date(a.at));
-      const tasks = !withWorkers ? [] : workers.flatMap((w) => {
+      const rawTasks = !withWorkers ? [] : workers.flatMap((w) => {
+        if (w.conv || (w.thread && w.thread !== "chat:main")) return [];
+        if (legacyOnly && !w.ended) return [];
         const live = !w.ended && agents.find((a) => a.pane_id === w.pane_id);
         const ended = w.ended && history.find((h) => h.name === w.name && h.session === w.session);
-        if ((recentOnly && !w.ended) || (!live && !ended)) return [];
+        if (!live && !ended) return [];
         const title = live?.topic || ended?.title || w.name;
         const brief = [w.name !== title ? w.name : "", w.task].filter(Boolean).join(" · ");
         if (snipOf([title, brief].join(" · "), taskTerms) === null) return [];
         const snippet = snipOf(brief, taskTerms.filter((term) => brief.toLowerCase().includes(term))) || brief.slice(0, 140);
-        return [{ name: w.name, title, snippet, at: recentOnly ? ended.ended : w.created_at, pane_id: live?.pane_id, history_id: ended?.id }];
+        return [{ name: w.name, title, snippet, at: (browseTasks || legacyOnly) && ended ? ended.ended : w.created_at, pane_id: live?.pane_id, history_id: ended?.id }];
       });
+      const byRecency = (a, b) => new Date(b.at) - new Date(a.at) || a.name.localeCompare(b.name);
+      const tasks = browseTasks
+        ? [...rawTasks.filter((t) => !t.history_id).sort(byRecency).slice(0, 25),
+           ...rawTasks.filter((t) => !!t.history_id).sort(byRecency).slice(0, 25)]
+        : rawTasks.sort(byRecency).slice(0, 50);
       return json({ query: rawQ, results: hits.slice(offset, offset + lim), total: hits.length, has_more: hits.length > offset + lim, next_cursor: String(offset + lim), workers: tasks });
     }
     if (p === "/api/super/lark") return json({ ready: true, who: "Alex" });
@@ -2099,7 +2458,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       [larkThread]: { name: "产品周会", topic: larkThreadMessages[0].text, is_topic: true, from: "你", at: larkThreadMessages[1].at },
     } });
     if (p === "/api/inbox/lark-thread") return json({ messages: larkThreadMessages });
-    if (p === "/api/ext/header-status") return json({ slots: [] });
+    if (p === "/api/ext/usage/do" && method === "POST") {
+      if (body?.action === "set_header_focus") demoUsageFocus = String(body.args?.focus || "auto");
+      return json({ text: "ok" });
+    }
+    if (p === "/api/ext/header-status") return json({ slots: [demoHeaderStatusSlot()] });
     if (p === "/api/ext/settings") { Object.assign(extData, { trigger: body.trigger ?? extData.trigger, other_trigger_enabled: body.other_trigger_enabled ?? extData.other_trigger_enabled, other_trigger: body.other_trigger ?? extData.other_trigger, footer: body.footer ?? extData.footer, working_reaction: body.working_reaction ?? extData.working_reaction }); return json({ trigger: extData.trigger, other_trigger_enabled: extData.other_trigger_enabled, other_trigger: extData.other_trigger, footer: extData.footer, working_reaction: extData.working_reaction, default_working_reaction: extData.default_working_reaction }); }
     if (p === "/api/ext") return json(extData);
     if (p === "/api/ext-markets") return json(marketBundle());
@@ -3202,9 +3565,60 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (m[2] === "earlier") return json(railEarlier(decodeURIComponent(m[1]), q));
       return json({ messages: [], earlier: 0, text: "" });
     }
+    if (p === "/api/prompt-buttons/gif" && method === "POST") {
+      if (!promptButtonsExt.setting.enabled) return json({ error: "快捷按钮已关闭" }, 403);
+      if (!String(body.text || "").trim()) return json({ error: "分镜内容不能为空" }, 400);
+      const gifB64 = "R0lGODlhAQABAIAAAE9nmf///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==";
+      return json({
+        path: "/demo/uploads/intro-4scene.gif",
+        name: "intro-4scene.gif",
+        mime: "image/gif",
+        size: 42,
+        frames: 4,
+        scenes: ["第 1 幕：背景", "第 2 幕：方案", "第 3 幕：效果", "第 4 幕：下一步"],
+        data_url: "data:image/gif;base64," + gifB64,
+      });
+    }
+    if (p === "/api/prompt-preview" && method === "POST") {
+      if (!promptButtonsExt.setting.enabled) return json({ error: "快捷按钮已关闭" }, 403);
+      const wantsSmall = demoPromptButtonsState.preview_engine === "small-model" || demoPromptButtonsState.preview_engine === "auto";
+      const smOn = wantsSmall && !!extData.extensions.find((x) => x.manifest.id === "small-model")?.setting?.enabled;
+      const engine = smOn ? "small-model" : "router";
+      const modelName = smOn ? (demoPromptButtonsState.preview_model || demoSmallModelProviders[0]?.default_model || "") : "";
+      const fallback = demoPromptButtonsState.preview_engine === "small-model" && !smOn;
+      const part1 = "| 维度 | 方案 A | 方案 B |\n| --- | --- | --- |\n| 实现成本 | 低 | 中 |\n| 适用场景 | 快速验证 | 长期维护 |\n\n";
+      const part2 = "> [!TIP]\n> 先用方案 A 验证需求。\n\n<details>\n<summary>假设与权衡明细</summary>\n维护成本待确认。\n</details>";
+      const fullReply = part1 + part2;
+      if (body.stream) {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            const send = (ev, data) => controller.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
+            send("meta", { engine, model: modelName, fallback });
+            await wait(60);
+            send("chunk", { delta: part1 });
+            await wait(60);
+            send("chunk", { delta: part2 });
+            send("done", { reply: fullReply, engine, model: modelName, fallback });
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+      }
+      await wait(120);
+      return json({ reply: fullReply, engine, model: modelName, ...(fallback ? { fallback: true } : {}) });
+    }
     if (p === "/api/super/aside" && method === "POST") {
       await wait(900);
-      if (body.preview) return json({ reply: "| 维度 | 方案 A | 方案 B |\n| --- | --- | --- |\n| 实现成本 | 低 | 中 |\n| 适用场景 | 快速验证 | 长期维护 |\n\n> [!TIP]\n> 先用方案 A 验证需求。\n\n<details>\n<summary>假设与权衡明细</summary>\n维护成本待确认。\n</details>" });
+      if (body.preview) {
+        const wantsSmall = demoPromptButtonsState.preview_engine === "small-model" || demoPromptButtonsState.preview_engine === "auto";
+        const smOn = wantsSmall && !!extData.extensions.find((x) => x.manifest.id === "small-model")?.setting?.enabled;
+        return json({
+          reply: "| 维度 | 方案 A | 方案 B |\n| --- | --- | --- |\n| 实现成本 | 低 | 中 |\n| 适用场景 | 快速验证 | 长期维护 |\n\n> [!TIP]\n> 先用方案 A 验证需求。\n\n<details>\n<summary>假设与权衡明细</summary>\n维护成本待确认。\n</details>",
+          engine: smOn ? "small-model" : "router",
+          model: smOn ? (demoPromptButtonsState.preview_model || demoSmallModelProviders[0]?.default_model || "") : "",
+        });
+      }
       return json({ reply: `（演示）关于「${String(body.quote).slice(0, 24)}…」：真实环境里由 Duomu 的调度模型只读回答，不调用工具，也不会写进原会话。`, model: "" });
     }
     if (p === "/api/handover/preview" && method === "POST") {

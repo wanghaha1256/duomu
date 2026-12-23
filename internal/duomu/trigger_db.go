@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func writeStateSeq(tx *sql.Tx, seq int) error {
@@ -55,7 +56,15 @@ func writeWorker(tx *sql.Tx, w *Worker) error {
 	if err != nil {
 		return err
 	}
-	return writeWorkerInstance(tx, w)
+	if err := writeWorkerInstance(tx, w); err != nil {
+		return err
+	}
+	if workerInherentlySearchExcluded(w) {
+		if err := writeSearchExcludedSessionKeysTx(tx, workerSearchSessionKeys(w), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (sp *Super) persistTriggerLocked(tx *sql.Tx, t *Trigger, th *Thread) error {
@@ -148,6 +157,18 @@ func (sp *Super) commitTriggerReportReceiptLocked(t *Trigger, th *Thread, entry 
 		return err
 	}
 	if entry != nil {
+		if rem := entry.InboxReminder; rem != nil {
+			if rem.WatchBatchID != "" {
+				if err := sp.watchBatchRepliedLocked(tx, rem.WatchBatchID); err != nil {
+					return err
+				}
+			}
+			if rem.WatchDeliveryGroup != "" {
+				if err := sp.watchDeliveryGroupRepliedLocked(tx, rem.WatchDeliveryGroup); err != nil {
+					return err
+				}
+			}
+		}
 		if err := writeEntry(tx, entry); err != nil {
 			return err
 		}
@@ -194,6 +215,9 @@ func (sp *Super) commitTriggerReportReceiptLocked(t *Trigger, th *Thread, entry 
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if worker != nil && workerInherentlySearchExcluded(worker) {
+		sp.publishExcludedSessionKeysLocked(workerSearchSessionKeys(worker))
 	}
 	if hasTopicDoneKV {
 		sp.applyCommittedTopicDoneLocked(doneTopic, doneAt, closesTopic, reopenTopic)

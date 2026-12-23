@@ -8,6 +8,8 @@ duomuApp.register(function* (shared) {
     get effortsOf() { return effortsOf; },
     get modelOption() { return modelOption; },
     get defaultEffortOf() { return defaultEffortOf; },
+    get observedEffortOf() { return observedEffortOf; },
+    get aliasUsesOtherCodexConfig() { return aliasUsesOtherCodexConfig; },
     get loadAliases() { return loadAliases; },
     get aliasesOn() { return aliasesOn; },
     get aliasKind() { return aliasKind; },
@@ -110,13 +112,69 @@ duomuApp.register(function* (shared) {
   // The levels a model offers (none: an empty list), else the agent's.
   const effortsOf = (info, m) => m?.efforts || info.efforts || [];
   const modelOption = (info, id) => (info.models || []).find((m) => m.id === (id || info.default));
-  function defaultEffortOf(info, m, preferred = "") {
+  const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const EFFORT_MEDIUM_IDX = EFFORT_ORDER.indexOf("medium");
+  function closestEffortToMedium(effs) {
+    if (!effs?.length) return "";
+    if (effs.includes("medium")) return "medium";
+    let best = "", bestIdx = -1, bestDist = EFFORT_ORDER.length + 1;
+    for (const e of effs) {
+      const idx = EFFORT_ORDER.indexOf(e);
+      if (idx < 0) continue;
+      const dist = Math.abs(idx - EFFORT_MEDIUM_IDX);
+      if (!best || dist < bestDist || (dist === bestDist && idx > bestIdx)) {
+        best = e; bestIdx = idx; bestDist = dist;
+      }
+    }
+    return best || effs[0] || "";
+  }
+  function aliasCodexProfile(a) {
+    if (!a || (a.kind && a.kind !== "codex")) return "";
+    const args = a.args || [];
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (w === "-p" || w === "--profile") return args[i + 1] || "";
+      if (w.startsWith("--profile=")) return w.slice("--profile=".length);
+      if (w.startsWith("-p=")) return w.slice("-p=".length);
+    }
+    return "";
+  }
+  function aliasHasFlag(a, ...names) {
+    const args = a?.args || [];
+    for (const w of args) {
+      if (names.includes(w)) return true;
+      for (const n of names) if (w.startsWith(n + "=")) return true;
+    }
+    return false;
+  }
+  function aliasUsesOtherCodexConfig(a) {
+    if (!a || (a.kind && a.kind !== "codex")) return false;
+    return !!aliasCodexProfile(a) || (a.env || []).includes("CODEX_HOME");
+  }
+  function aliasUsesOtherConfig(a) {
+    if (!a) return false;
+    if (aliasUsesOtherCodexConfig(a)) return true;
+    if (a.kind === "claude") {
+      return (a.env || []).includes("CLAUDE_CONFIG_DIR") || (a.env || []).includes("CLAUDE_CODE_EFFORT_LEVEL") || aliasHasFlag(a, "--settings");
+    }
+    if (a.kind === "agy" || a.kind === "antigravity") {
+      return aliasHasFlag(a, "--settings");
+    }
+    return false;
+  }
+  function observedEffortOf(recorded) {
+    return typeof recorded === "string" ? recorded : "";
+  }
+  function defaultEffortOf(info, m, preferred = "", alias = null) {
+    if (!preferred && aliasUsesOtherConfig(alias)) return "";
     const global = info.kind === "agy" && m?.id !== info.default ? "" : info.default_effort || "";
     const effs = m?.efforts;
-    if (!effs) return preferred || global || m?.default_effort || "";
-    const declared = [preferred, global, m.default_effort].find((e) => e && effs.includes(e));
-    if (declared || !(preferred || global)) return declared || "";
-    return effs.includes("medium") ? "medium" : effs[0] || "";
+    if (!effs) return preferred || global || (info.kind === "claude" ? m?.default_effort || "" : "");
+    if (!effs.length) return "";
+    const candidates = info.kind === "claude" ? [preferred, m?.default_effort, global] : [preferred, global];
+    const configured = candidates.find((e) => e && effs.includes(e));
+    if (configured) return configured;
+    return closestEffortToMedium(effs);
   }
   // Launcher aliases from each computer's shell rc file, as the hub last read them.
   let aliasInfo = null;
@@ -480,8 +538,11 @@ duomuApp.register(function* (shared) {
     const eff = effs.includes(effort) ? effort : "";
     if (target?.effort && cur?.efforts && !eff && target.effort === effort) delete target.effort;
     const preferred = d.effort;
-    const defE = defaultEffortOf(info, cur, preferred || a?.effort);
-    const agentDecides = globalThis.DuomuI18n?.t("pane.agentDecides") ?? "agent 自己定";
+    const defE = defaultEffortOf(info, cur, preferred || a?.effort, a);
+    const inheritProfile = !defE && aliasUsesOtherCodexConfig(a);
+    const agentDecides = inheritProfile
+      ? (globalThis.DuomuI18n?.t("effort.inheritProfile") ?? "继承 profile")
+      : (globalThis.DuomuI18n?.t("pane.agentDecides") ?? "agent 自己定");
     const defEShort = EFFORT_LABEL[defE] || defE || defLbl;
     const defEText = globalThis.DuomuI18n?.t("launch.defaultWith", { v: EFFORT_LABEL[defE] || defE || agentDecides }) ?? `默认（${EFFORT_LABEL[defE] || defE || agentDecides}）`;
     let ehtml = `<option value="" data-short="${(0, shared.esc)(defEShort)}" data-sub="${(0, shared.esc)(preferred && defE === preferred ? (globalThis.DuomuI18n?.t("picker.dispatchDefault") ?? "派活默认") : (globalThis.DuomuI18n?.t("pane.agentOwn") ?? "agent 自己的设置"))}">${(0, shared.esc)(defEText)}</option>`;

@@ -25,6 +25,8 @@ BROWSER_TESTS = (
     "scripts/test/inbox-message-hotspots-browser.test.mjs",
     "scripts/test/ext-usage-market-browser.test.mjs",
     "scripts/test/icon-tooltip-browser.test.mjs",
+    "scripts/test/router-failover-banner-browser.test.mjs",
+    "scripts/test/mobile-send-first-tap-browser.test.mjs",
 )
 
 

@@ -80,13 +80,173 @@ test("cross-session history hit loads the archived transcript preview", () => wi
   assert.equal(await input(page).inputValue(), archivedQuery);
 }));
 
+test("empty search across all scopes shows recent content or tailored empty state without hit badges", () => withSearch({ worker: true }, async page => {
+  await page.keyboard.press("Control+k");
+  await hits(page).first().waitFor();
+
+  // Main tab ("对话与任务"): reuses .group-label, active tasks first, recent main-chat messages, archived tasks last;
+  // meta count empty, preview step denominator hidden (while arrows remain), no "命中原文" badge in preview.
+  const groups = page.locator("#super-search-list .group-label");
+  await groups.first().waitFor();
+  assert.deepEqual(await groups.allInnerTexts(), ["进行中任务", "最近对话", "已归档任务"]);
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  await preview(page).waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await page.locator("#tr-next").isVisible(), true);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
+  const firstOption = hits(page).first();
+  assert.match(await firstOption.innerText(), /任务/);
+  assert.doesNotMatch(await firstOption.innerText(), /已归档/);
+  assert.equal(await hits(page).filter({ hasText: "larkx-" }).count(), 0, "external/Feishu workers stay out of main-chat recent tasks");
+  assert.ok(await hits(page).filter({ hasText: "会话" }).count() >= 3, "recent main chat messages are visible");
+  const archived = hits(page).filter({ hasText: "任务" }).filter({ hasText: "已归档" });
+  assert.equal(await archived.count(), 1);
+  const kinds = await hits(page).evaluateAll((els) => els.map((el) =>
+    el.classList.contains("is-chat") ? "chat"
+      : el.querySelector(".ss-when")?.textContent?.trim() === "已归档" ? "archived" : "active"));
+  const firstChatIdx = kinds.indexOf("chat");
+  const archivedIdx = kinds.indexOf("archived");
+  assert.ok(kinds[0] === "active" && firstChatIdx > 0 && archivedIdx > firstChatIdx,
+    `order is active tasks -> recent chat -> archived tasks: ${JSON.stringify(kinds)}`);
+
+  // Pure status filter ("进行中"): sends empty text query (q=&task_q=), hides match count,
+  // preview denominator, and hit badge, and does not return chat messages.
+  await page.evaluate(() => {
+    const origFetch = window.fetch.bind(window);
+    window.__duomuStatusFilterURLs = [];
+    window.fetch = (url, opts) => {
+      const u = new URL(url, location.href);
+      if (u.pathname === "/api/super/search") window.__duomuStatusFilterURLs.push(u.search);
+      return origFetch(url, opts);
+    };
+  });
+  await input(page).fill("进行中");
+  await hits(page).first().waitFor();
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
+  assert.equal(await page.locator("#super-search-list .ss-item.is-chat").count(), 0);
+  const statusParams = await page.evaluate(() => window.__duomuStatusFilterURLs.at(-1));
+  assert.ok(statusParams?.includes("q=&") && statusParams?.includes("task_q="), `expected empty q with task_q: ${statusParams}`);
+
+  // Mixed status + keyword query ("进行中 分页"): keeps full q for chat/bookmarks and sends task_q=分页 for tasks,
+  // matching only the active task (1 hit) without widening chat hits to e109/e107/e101.
+  await input(page).fill("进行中 分页");
+  await page.waitForFunction(() => (document.querySelector("#super-search-meta")?.textContent || "").includes("1 条"));
+  assert.equal(await hits(page).count(), 1);
+  assert.match(await hits(page).first().innerText(), /修复订单分页/);
+  assert.equal(await page.locator("#super-search-list .ss-item.is-chat").count(), 0);
+  const mixedParams = new URLSearchParams(await page.evaluate(() => window.__duomuStatusFilterURLs.at(-1)));
+  assert.equal(mixedParams.get("q"), "进行中 分页");
+  assert.equal(mixedParams.get("task_q"), "分页");
+  await preview(page).locator(".tr-turn-hit-pill").waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), true);
+  assert.equal(await page.locator("#tr-step-pos").textContent(), "1 / 1");
+
+  // Plain keyword query ("分页") restores full 6 hits (3 tasks + e109, e107, e101 in exact order),
+  // match count, preview step denominator, and "命中原文" badge, and removes browse group headers.
+  await input(page).fill("分页");
+  await page.waitForFunction(() => (document.querySelector("#super-search-meta")?.textContent || "").includes("6 条"));
+  assert.equal(await groups.count(), 0);
+  assert.equal(await hits(page).count(), 6);
+  const plainChatIds = await page.locator("#super-search-list .ss-item.is-chat").evaluateAll((els) => els.map((el) => el.dataset.hitId));
+  assert.deepEqual(plainChatIds, ["e109", "e107", "e101"]);
+  const plainParams = new URLSearchParams(await page.evaluate(() => window.__duomuStatusFilterURLs.at(-1)));
+  assert.equal(plainParams.get("q"), "分页");
+  assert.equal(plainParams.has("task_q"), false);
+  await preview(page).locator(".tr-turn-hit-pill").waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), true);
+  assert.match(await page.locator("#tr-step-pos").textContent(), /^\d+ \/ \d+$/);
+
+  // No-results state omits the redundant generic magnifying-glass icon.
+  await input(page).fill("zzzz-no-such-match-9999");
+  await page.locator(".search-empty").getByText("没有匹配结果").waitFor();
+  assert.equal(await page.locator(".search-empty svg").count(), 0);
+
+  // Clear back to empty and switch to Agent sessions ("Agent 会话").
+  await page.locator("#super-search-clear").click();
+  await groups.first().waitFor();
+  await page.locator('[data-search-scope="all"]').click();
+  await hits(page).first().waitFor();
+  assert.deepEqual(await groups.allInnerTexts(), ["最近"]);
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  await preview(page).waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
+  const moreBtn = page.locator("[data-search-more]");
+  if (await moreBtn.isVisible()) {
+    assert.equal(await moreBtn.textContent(), "加载更早的记录");
+  }
+
+  // Switch to Bookmarks ("书签") when no bookmarks exist: tailored empty state with bookmark icon, no "没有匹配结果" or "0 条".
+  await page.locator('[data-search-scope="bookmarks"]').click();
+  await page.locator(".search-empty").getByText("还没有书签").waitFor();
+  assert.equal(await page.locator(".search-empty svg").count(), 1);
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  assert.equal(await page.locator(".search-empty").getByText("没有匹配结果").count(), 0);
+
+  // Close, save a bookmark on e109 (contains both "在跑" and "分页"), reopen Bookmarks tab:
+  // shows "全部书签" group without counts or hit badge.
+  await page.keyboard.press("Escape");
+  const e109Msg = page.locator('#super-thread .msg:has(.msg-acts [data-bm-entry="e109"])');
+  await e109Msg.hover();
+  await e109Msg.locator('.msg-acts [data-bm-entry="e109"]').click();
+  await page.keyboard.press("Control+k");
+  await page.locator('[data-search-scope="bookmarks"]').click();
+  await hits(page).first().waitFor();
+  assert.deepEqual(await groups.allInnerTexts(), ["全部书签"]);
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  await preview(page).waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
+
+  // Pure bookmark filter ("is:bookmark") in main tab hides match count, preview denominator, and hit badge.
+  await page.locator('[data-search-scope="main"]').click();
+  await input(page).fill("is:bookmark");
+  await hits(page).first().waitFor();
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
+
+  // Mixed status + keyword query ("在跑 分页") retains matching bookmarks and AND-matched chat (e109 only),
+  // whereas pure status filter ("在跑") returns only matching tasks (no bookmarks, no chat).
+  await input(page).fill("在跑");
+  await hits(page).first().waitFor();
+  assert.equal(await page.locator("#super-search-list .ss-item.is-bm").count(), 0);
+  assert.equal(await page.locator("#super-search-list .ss-item.is-chat").count(), 0);
+  await input(page).fill("在跑 分页");
+  await page.locator("#super-search-list .ss-item.is-bm").waitFor();
+  assert.equal(await hits(page).filter({ hasText: "修复订单分页" }).count(), 1);
+  const mixedChatIds = await page.locator("#super-search-list .ss-item.is-chat").evaluateAll((els) => els.map((el) => el.dataset.hitId));
+  assert.deepEqual(mixedChatIds, ["e109"]);
+}));
+
+test("live open pane with done status stays out of archived tasks group", () => withSearch({}, async page => {
+  await page.keyboard.press("Control+k");
+  await hits(page).first().waitFor();
+  const groups = page.locator("#super-search-list .group-label");
+  await groups.first().waitFor();
+  assert.deepEqual(await groups.allInnerTexts(), ["进行中任务", "最近对话"]);
+  const releaseNotes = hits(page).filter({ hasText: "整理 v1.4 发布说明" });
+  await releaseNotes.waitFor();
+  assert.match(await releaseNotes.innerText(), /会话打开中/);
+  assert.equal(await hits(page).filter({ hasText: "任务" }).filter({ hasText: "已归档" }).count(), 0);
+}));
+
 test("current-session empty search browses all roles before and after filtering", () => withSearch({ hash: paneHash }, async page => {
   await page.keyboard.press("Control+f");
   assert.equal(await input(page).inputValue(), "");
   await hits(page).filter({ hasText: "migrations/" }).first().waitFor();
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  await preview(page).waitFor();
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
   const all = await hits(page).count();
   await page.locator("[data-search-role=tool]").click();
   await hits(page).filter({ hasText: "工具 · Bash" }).first().waitFor();
+  assert.equal(await page.locator("#super-search-meta").textContent(), "");
+  assert.equal(await page.locator("#tr-step-pos").isVisible(), false);
+  assert.equal(await preview(page).locator(".tr-turn-hit-pill").count(), 0);
   const tools = await hits(page).count();
   assert.ok(tools > 0 && tools < all);
   await page.locator('[data-search-role=""]').click();

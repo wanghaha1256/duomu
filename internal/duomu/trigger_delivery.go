@@ -97,6 +97,40 @@ func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigge
 			worker = &next
 		}
 	}
+	coalesceGroup := ""
+	newCoalesceGroup := false
+	if target == routerName && isCoalescedWatchList(list) {
+		for _, t := range list {
+			if t.WatchDeliveryGroup == "" {
+				continue
+			}
+			if coalesceGroup == "" {
+				coalesceGroup = t.WatchDeliveryGroup
+			} else if coalesceGroup != t.WatchDeliveryGroup {
+				// Hard invariant: never journal one prompt spanning two delivery groups.
+				return false
+			}
+		}
+		if coalesceGroup == "" {
+			coalesceGroup = "wg_" + list[len(list)-1].ID
+			newCoalesceGroup = true
+		} else {
+			for _, t := range list {
+				if t.WatchDeliveryGroup != coalesceGroup {
+					return false
+				}
+			}
+		}
+	}
+	baseAttempt.NewWatchDeliveryGroup = newCoalesceGroup
+	if w := sp.st.Workers[target]; w != nil && !w.SearchExcluded &&
+		(sp.workerContentSearchExcludedLocked(w) || slices.ContainsFunc(list, isExternalOrDraftTrigger)) {
+		if worker == nil {
+			next := *w
+			worker = &next
+		}
+		worker.SearchExcluded = true
+	}
 	// Router→worker retries journal their attempt before checkBeforeRetry.
 	// Preserve that evidence check's original hold deadline until it settles or
 	// schedules a new retry; all other submissions start a fresh retry round.
@@ -118,6 +152,9 @@ func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigge
 		if t.FirstDeliveryAttemptAt.IsZero() {
 			t.FirstDeliveryAttemptAt = attempt.At
 		}
+		if newCoalesceGroup {
+			t.WatchDeliveryGroup = coalesceGroup
+		}
 		if t.Deliveries == nil {
 			t.Deliveries = map[string]deliveryAttempt{}
 		}
@@ -129,6 +166,20 @@ func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigge
 }
 
 func (sp *Super) finishDeliveryLocked(target string, list []*Trigger, retry bool, failure string, evidence ...deliveryReceipt) {
+	sp.finishDeliveryWithResetLocked(target, list, retry, false, failure, evidence...)
+}
+
+// finishDeliveryUnreachedLocked rolls back an attempt that is guaranteed never
+// to have reached the terminal (e.g. pre-prompt self-reply recheck or herdr
+// agent_blocked/agent_not_ready). Any WatchDeliveryGroup freshly assigned for
+// this unreached attempt is cleared so retries can re-coalesce into one atomic
+// group, while any pre-existing group identity from an earlier possibly-reached
+// attempt is preserved.
+func (sp *Super) finishDeliveryUnreachedLocked(target string, list []*Trigger) {
+	sp.finishDeliveryWithResetLocked(target, list, true, true, "")
+}
+
+func (sp *Super) finishDeliveryWithResetLocked(target string, list []*Trigger, retry, resetNewWatchGroup bool, failure string, evidence ...deliveryReceipt) {
 	if len(list) == 0 {
 		return
 	}
@@ -270,6 +321,9 @@ func (sp *Super) finishDeliveryLocked(target string, list []*Trigger, retry bool
 			t.Receipt = &r
 		}
 		if retry {
+			if resetNewWatchGroup && attempt.NewWatchDeliveryGroup {
+				t.WatchDeliveryGroup = ""
+			}
 			if w := sp.st.Workers[target]; w != nil && w.Stopped {
 				t.cancelWorkerDelivery(target)
 			}
@@ -302,9 +356,9 @@ func (sp *Super) finishDeliveryLocked(target string, list []*Trigger, retry bool
 	}
 	if updateFairness {
 		if externalDelivery(first) {
-			sp.routerPreferOrdinary = true
+			sp.routerConsecutiveExternal++
 		} else if !isolatedDelivery(first, target) {
-			sp.routerPreferOrdinary = false
+			sp.routerConsecutiveExternal = 0
 		}
 	}
 	for _, b := range settledBases {
@@ -400,12 +454,23 @@ func (sp *Super) updateDeliveryStateWithRowsLocked(list []*Trigger, notice *Entr
 		t.RetryCount, t.RetryAt, t.RetryHoldUntil = updated[i].RetryCount, updated[i].RetryAt, updated[i].RetryHoldUntil
 		t.HoldForHuman = updated[i].HoldForHuman
 		t.LarkMediaRefs, t.LarkMediaUnavailable = updated[i].LarkMediaRefs, updated[i].LarkMediaUnavailable
+		t.WatchDeliveryGroup = updated[i].WatchDeliveryGroup
 	}
 	if progress != nil {
 		progress.publish(sp)
 	}
 	if worker != nil {
 		*sp.st.Workers[worker.Name] = *worker
+		if worker.SearchExcluded {
+			if keys := workerSearchSessionKeys(worker); len(keys) > 0 {
+				if sp.st.ExcludedSessions == nil {
+					sp.st.ExcludedSessions = map[string]bool{}
+				}
+				for _, k := range keys {
+					sp.st.ExcludedSessions[k] = true
+				}
+			}
+		}
 	}
 	return true
 }
