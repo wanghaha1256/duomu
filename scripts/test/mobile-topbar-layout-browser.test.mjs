@@ -56,10 +56,10 @@ function rectsOverlap(a, b) {
 }
 
 async function inspectHeader(page, headerSelector, fixture = null) {
-  return page.evaluate(async ({ sel, fixture }) => {
+  return page.evaluate(({ sel, fixture }) => {
     const head = document.querySelector(sel);
     if (fixture) {
-      const { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "", waitForQuotaLayout = false } = fixture;
+      const { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "", closeQuota = false } = fixture;
       const engine = head.querySelector("#router-kind");
       if (engine) engine.textContent = kind;
       const modelLabel = head.querySelector("#router-model");
@@ -89,8 +89,13 @@ async function inspectHeader(page, headerSelector, fixture = null) {
           recall.replaceChildren();
         }
       }
-      if (waitForQuotaLayout) {
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (closeQuota) {
+        const quotaToggle = head.querySelector("#duomu-hdr-slots [data-hs-toggle][aria-expanded='true']");
+        if (!quotaToggle) throw new Error("expected the pinned Team Quota drawer to be open");
+        quotaToggle.click();
+        if (head.querySelector("#duomu-hdr-slots [data-hs-toggle][aria-expanded='true']")) {
+          throw new Error("expected the Team Quota drawer to close before measuring its collapsed trigger");
+        }
       }
     }
     const vis = (el) => {
@@ -349,9 +354,11 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
     await page.locator("#duomu-hdr-slots [data-hs-toggle]").click();
     await page.locator("#duomu-hdr-slots .hs-row", { hasText: "Team Quota" }).locator(".hs-row-main").click();
     await page.waitForFunction(() => (document.querySelector("#duomu-hdr-slots .hs-mobile-t")?.textContent || "").includes("$483.87"));
-    await page.keyboard.press("Escape");
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
     for (const badgeCount of [1, 0]) {
       const label = `half-900-team-quota-badge${badgeCount}`;
+      const quotaToggle = page.locator("#duomu-hdr-slots [data-hs-toggle]");
+      if (await quotaToggle.getAttribute("aria-expanded") !== "true") await quotaToggle.click();
       const m = await inspectHeader(page, "#v-duomu > .d-head", {
         kind: "antigravity",
         model: "Gemini Neon (High)",
@@ -359,7 +366,7 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
         badgeCount,
         idle: false,
         where: "host-a",
-        waitForQuotaLayout: true,
+        closeQuota: true,
       });
       assert.equal(m.overflowX, false, `${label}: zero horizontal overflow`);
       assert.ok(m.kind && m.kind.fits && m.kind.width >= 75, `${label}: antigravity badge fully readable without truncation (w=${m.kind?.width})`);
