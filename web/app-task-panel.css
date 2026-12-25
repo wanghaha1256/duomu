@@ -180,6 +180,7 @@ a.tp-chip:not([href]) { cursor: default; opacity: .7; }
   padding-inline: max(12px, calc((100% - var(--task-dock-reserve) - var(--col) - 24px) / 2));
 }
 #v-duomu[data-task-docked] .composer .chips { flex-wrap: wrap; }
+.task-panel[data-obscured] { display: none; }
 .task-panel[data-pinned], #task-dock-handle {
   position: fixed; top: var(--task-dock-top); height: var(--task-panel-height);
   transform-origin: top right;

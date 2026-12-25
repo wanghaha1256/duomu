@@ -12,7 +12,7 @@ duomuApp.register(function* (shared) {
   const savedWidth = store.get(WIDTH_KEY, DEFAULT_WIDTH);
   let preferredWidth = Number.isInteger(savedWidth) && savedWidth >= MIN_WIDTH && savedWidth <= MAX_WIDTH ? savedWidth : DEFAULT_WIDTH;
   let preferredPinned = store.get(PIN_KEY, false) === true;
-  let pinned = false, collapsed = false, drag = null;
+  let pinned = false, collapsed = false, obscured = false, drag = null;
   let available = 0, width = DEFAULT_WIDTH;
   const pinHintHTML = '<p class="tp-pin-hint" id="tp-pin-hint" role="status" hidden></p>';
   const syncRestore = () => { restore.innerHTML = ico("pin") + (globalThis.DuomuI18n?.t("collie.tasksLabel") ?? "任务"); };
@@ -66,8 +66,14 @@ duomuApp.register(function* (shared) {
     return space >= MIN_WIDTH ? space : 0;
   }
 
+  function rightPaneOpen() {
+    return app.classList.contains("has-file") || app.classList.contains("has-run") ||
+      (globalThis.document?.body?.classList?.contains("aside-docked") ?? false);
+  }
+
   function canRestore() {
-    return preferredPinned && shared.view === "collie" && shared.taskAuthenticated && availableWidth() >= MIN_WIDTH;
+    return preferredPinned && shared.view === "collie" && shared.taskAuthenticated &&
+      (availableWidth() >= MIN_WIDTH || (pinned && (obscured || rightPaneOpen())));
   }
 
   function updateLayout() {
@@ -76,13 +82,19 @@ duomuApp.register(function* (shared) {
     const wasCollapsed = collapsed;
     const frame = view.getBoundingClientRect();
     available = availableWidth(frame);
-    pinned = preferredPinned && open && available >= MIN_WIDTH;
+    const waitForRoom = obscured && available < MIN_WIDTH &&
+      availableWidth({ width: app.getBoundingClientRect().right - frame.left }) >= MIN_WIDTH;
+    const blocked = rightPaneOpen() || waitForRoom;
+    pinned = preferredPinned && open && (available >= MIN_WIDTH || blocked);
+    obscured = pinned && blocked;
+    const docked = pinned && !obscured;
     if (!pinned) collapsed = false;
-    if (!pinned && drag && handle.hasPointerCapture(drag.id)) handle.releasePointerCapture(drag.id);
+    if (!docked && drag && handle.hasPointerCapture(drag.id)) handle.releasePointerCapture(drag.id);
     width = Math.min(preferredWidth, Math.max(MIN_WIDTH, available));
-    view.toggleAttribute("data-task-docked", pinned && !collapsed);
+    view.toggleAttribute("data-task-docked", docked && !collapsed);
+    panel.toggleAttribute("data-obscured", obscured);
     panel.toggleAttribute("data-pinned", pinned);
-    if (pinned) {
+    if (docked) {
       view.style.setProperty("--task-dock-right", (innerWidth - frame.right + INSET) + "px");
       view.style.setProperty("--task-dock-width", width + "px");
       view.style.setProperty("--task-dock-reserve", (width + INSET * 2) + "px");
@@ -90,9 +102,9 @@ duomuApp.register(function* (shared) {
       handle.setAttribute("aria-valuenow", width);
       handle.setAttribute("aria-valuetext", globalThis.DuomuI18n?.t("task.dockPx", { n: width }) ?? (width + " 像素"));
     }
-    if (open) {
-      const bottom = (pinned ? inputBox : composer).getBoundingClientRect().top - INSET;
-      if (pinned) {
+    if (open && !obscured) {
+      const bottom = (docked ? inputBox : composer).getBoundingClientRect().top - INSET;
+      if (docked) {
         const top = chat.getBoundingClientRect().top + INSET;
         view.style.setProperty("--task-dock-top", top + "px");
         view.style.setProperty("--task-panel-height", Math.max(0, bottom - top) + "px");
@@ -105,22 +117,22 @@ duomuApp.register(function* (shared) {
     }
     panel.toggleAttribute("data-two-columns", pinned && width >= TWO_COLUMNS);
     panel.setAttribute("role", pinned ? "complementary" : "dialog");
-    panel.inert = collapsed;
-    handle.hidden = restore.hidden = !pinned;
+    panel.inert = collapsed || obscured;
+    handle.hidden = restore.hidden = !docked;
     for (const el of [panel, handle, restore]) el.toggleAttribute("data-collapsed", collapsed);
     handle.inert = collapsed;
     restore.inert = !collapsed;
-    opener.setAttribute("aria-expanded", String(open && !collapsed));
-    opener.classList.toggle("on", open && !collapsed);
+    opener.setAttribute("aria-expanded", String(open && !collapsed && !obscured));
+    opener.classList.toggle("on", open && !collapsed && !obscured);
     syncControls();
     if (wasCollapsed && !collapsed && open) shared.renderTaskPanel?.();
   }
 
   function syncPanel() {
     const wasCollapsed = collapsed;
-    collapsed = false;
+    if (!obscured && !rightPaneOpen()) collapsed = false;
     updateLayout();
-    if (wasCollapsed && !panel.hidden) shared.renderTaskPanel?.();
+    if (wasCollapsed && !collapsed && !panel.hidden) shared.renderTaskPanel?.();
   }
 
   function close() {
@@ -131,6 +143,7 @@ duomuApp.register(function* (shared) {
   }
 
   function focusPinned() {
+    if (obscured || rightPaneOpen()) return;
     const wasCollapsed = collapsed;
     collapsed = false;
     updateLayout();
@@ -247,6 +260,16 @@ duomuApp.register(function* (shared) {
   const observer = new ResizeObserver(syncSize);
   for (const el of [view, head, $(".crew-strip", view), $("#resource-alert-bar"), $("#super-search"), composer, decided]) if (el) observer.observe(el);
   if (typeof MutationObserver === "function") {
+    let paneOpen = rightPaneOpen();
+    const panes = new MutationObserver(() => {
+      const open = rightPaneOpen();
+      if (open === paneOpen) return;
+      paneOpen = open;
+      syncSize();
+    });
+    const classes = { attributes: true, attributeFilter: ["class"] };
+    panes.observe(app, classes);
+    if (globalThis.document?.body) panes.observe(globalThis.document.body, classes);
     if (globalThis.document?.body) new MutationObserver(syncLayoutMetrics).observe(globalThis.document.body, { childList: true });
     if (decided) new MutationObserver(syncLayoutMetrics).observe(decided, { attributes: true, attributeFilter: ["hidden"] });
   }

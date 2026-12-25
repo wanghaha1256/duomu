@@ -5,11 +5,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-test("the task dock restores the pin and width after navigation and reload, until unpinned", () => {
+function dockFixture() {
   function element(rect = {}) {
-    const attrs = new Map(), events = new Map(), style = new Map();
+    const attrs = new Map(), events = new Map(), style = new Map(), classes = new Set();
     return {
-      attrs, events, style, hidden: false, classList: { toggle() {} },
+      attrs, events, style, hidden: false,
+      classList: { toggle() {}, contains: (name) => classes.has(name), add: (name) => classes.add(name), delete: (name) => classes.delete(name) },
       getBoundingClientRect: () => rect, setAttribute: (k, v) => attrs.set(k, String(v)),
       removeAttribute: (k) => attrs.delete(k),
       toggleAttribute(k, enabled) { if (enabled) attrs.set(k, ""); else attrs.delete(k); },
@@ -18,12 +19,14 @@ test("the task dock restores the pin and width after navigation and reload, unti
     };
   }
   let focused, narrow = false, composerTop = 850, composerOuterTop = 782;
+  const rect = { width: 1140, left: 300, right: 1440, bottom: 960 };
   const settings = new Map([["taskDockWidth", 399]]);
   const panel = element(), handle = element(), opener = element();
   panel.offsetTop = 40;
   panel.offsetParent = { clientTop: 0, getBoundingClientRect: () => ({ top: 40 }) };
   const nodes = {
-    "#v-duomu": element({ width: 1140, right: 1440, bottom: 960 }),
+    "#app": element({ right: 1440 }),
+    "#v-duomu": element(rect),
     "#v-duomu > .chatbg": element({ top: 100 }),
     "#task-panel": panel, "#task-dock-handle": handle, "#task-btn": opener,
     "#task-dock-restore": element(),
@@ -32,11 +35,17 @@ test("the task dock restores the pin and width after navigation and reload, unti
   };
   const layout = nodes["#v-duomu"].style;
   layout.setProperty = (key, value) => layout.set(key, value);
-  let dock;
+  const body = element();
+  const mutations = new Map();
+  let dock, resize;
   const shared = {
     $: (selector) => nodes[selector], ico: () => "", narrow: () => narrow, narrowMQ: { addEventListener() {} },
     view: "collie", taskAuthenticated: true,
     store: { get: (key, fallback) => settings.get(key) ?? fallback, set: (key, value) => settings.set(key, value) },
+    toggleTaskPanel(open) {
+      panel.hidden = !open;
+      dock.syncPanel();
+    },
     dismissTaskPanel() {
       assert.equal(panel.attrs.has("data-pinned"), !narrow);
       panel.hidden = true;
@@ -45,14 +54,32 @@ test("the task dock restores the pin and width after navigation and reload, unti
   };
   function loadDock() {
     const module = vm.runInNewContext(readFileSync(new URL("../../web/app-task-dock.js", import.meta.url), "utf8"), {
-      duomuApp: { register: (init) => init(shared) }, innerWidth: 1440,
-      ResizeObserver: class { observe() {} },
+      duomuApp: { register: (init) => init(shared) }, innerWidth: 1440, document: { body },
+      ResizeObserver: class { constructor(sync) { resize = sync; } observe() {} },
+      MutationObserver: class {
+        constructor(sync) { this.sync = sync; }
+        observe(target, options) { if (options.attributeFilter?.includes("class")) mutations.set(target, this.sync); }
+      },
     });
     const { value } = module.next();
     module.next();
-    return value.taskDock;
+    return dock = value.taskDock;
   }
-  dock = loadDock();
+  const changePane = (target, name, open) => {
+    target.classList[open ? "add" : "delete"](name);
+    mutations.get(target)();
+  };
+  return {
+    body, nodes, panel, handle, opener, layout, settings, shared, rect, loadDock, changePane,
+    resize: () => resize(), focus: () => focused,
+    setNarrow: (value) => { narrow = value; },
+    setComposerTop: (value) => { composerTop = value; },
+  };
+}
+
+test("the task dock restores the pin and width after navigation and reload, until unpinned", () => {
+  const { nodes, panel, handle, opener, layout, settings, shared, loadDock, focus, setNarrow, setComposerTop } = dockFixture();
+  let dock = loadDock();
   assert.equal(dock.canRestore(), false);
   dock.syncPanel();
   assert.equal(layout.get("--task-panel-height"), "690px");
@@ -65,14 +92,14 @@ test("the task dock restores the pin and width after navigation and reload, unti
   assert.equal(handle.attrs.get("aria-valuenow"), "415");
   assert.equal(panel.attrs.has("data-two-columns"), true);
 
-  narrow = true;
+  setNarrow(true);
   dock.syncPanel();
   dock.activate("close");
   assert.equal(panel.hidden, true);
   assert.equal(settings.get("taskDockPinned"), true);
-  narrow = false;
+  setNarrow(false);
   panel.hidden = false;
-  composerTop = 810;
+  setComposerTop(810);
   dock.syncPanel();
   assert.equal(dock.pinned, true);
   assert.equal(layout.get("--task-dock-top"), "112px");
@@ -84,9 +111,9 @@ test("the task dock restores the pin and width after navigation and reload, unti
   assert.equal(dock.pinned, false);
   assert.equal(dock.canRestore(), false);
   shared.view = "collie";
-  narrow = true;
+  setNarrow(true);
   assert.equal(dock.canRestore(), false);
-  narrow = false;
+  setNarrow(false);
   assert.equal(dock.canRestore(), true);
   panel.hidden = false;
   dock.syncPanel();
@@ -101,7 +128,7 @@ test("the task dock restores the pin and width after navigation and reload, unti
   assert.equal(panel.hidden, true);
   assert.equal(handle.hidden, true);
   assert.equal(opener.attrs.get("aria-expanded"), "false");
-  assert.equal(focused, opener);
+  assert.equal(focus(), opener);
   assert.equal(nodes["#v-duomu"].attrs.has("data-task-docked"), false);
 
   dock = loadDock();
@@ -111,6 +138,63 @@ test("the task dock restores the pin and width after navigation and reload, unti
   assert.equal(dock.pinned, false);
   dock.activate("pin");
   assert.equal(handle.attrs.get("aria-valuenow"), "415");
+});
+
+test("right panes suspend the pin and its reserve until the last pane closes and room returns", () => {
+  const { body, nodes, panel, handle, opener, settings, rect, loadDock, changePane, resize } = dockFixture();
+  const app = nodes["#app"], view = nodes["#v-duomu"], restore = nodes["#task-dock-restore"];
+  panel.hidden = true;
+  const dock = loadDock();
+  const assertObscured = () => {
+    assert.equal(dock.pinned, true);
+    assert.equal(panel.hidden, false);
+    assert.equal(panel.inert, true);
+    assert.equal(panel.attrs.has("data-obscured"), true);
+    assert.equal(view.attrs.has("data-task-docked"), false);
+    assert.equal(handle.hidden, true);
+    assert.equal(restore.hidden, true);
+    assert.equal(opener.attrs.get("aria-expanded"), "false");
+    assert.equal(settings.get("taskDockPinned"), true);
+  };
+  changePane(app, "has-file", true);
+  changePane(app, "has-file", false);
+  assert.equal(panel.hidden, true);
+  assert.equal(settings.has("taskDockPinned"), false);
+
+  panel.hidden = false;
+  dock.syncPanel();
+  dock.activate("pin");
+  assert.equal(view.attrs.has("data-task-docked"), true);
+  changePane(app, "has-file", true);
+  assertObscured();
+  rect.width = 540;
+  resize();
+  assertObscured();
+  changePane(app, "has-run", true);
+  changePane(app, "has-file", false);
+  assertObscured();
+  changePane(app, "has-run", false);
+  assertObscured();
+  rect.width = 1140;
+  resize();
+  assert.equal(panel.attrs.has("data-obscured"), false);
+  assert.equal(panel.inert, false);
+  assert.equal(view.attrs.has("data-task-docked"), true);
+  assert.equal(opener.attrs.get("aria-expanded"), "true");
+
+  dock.activate("collapse");
+  changePane(body, "aside-docked", true);
+  dock.focusPinned();
+  assertObscured();
+  changePane(body, "aside-docked", false);
+  assert.equal(dock.collapsed, true);
+  assert.equal(restore.hidden, false);
+
+  panel.hidden = true;
+  const reloaded = loadDock();
+  reloaded.restoreSavedPin();
+  assert.equal(view.attrs.has("data-task-docked"), true);
+  assert.equal(settings.get("taskDockPinned"), true);
 });
 
 test("task dock pin button uses neutral gray when unpinned and pin-accent when active", () => {

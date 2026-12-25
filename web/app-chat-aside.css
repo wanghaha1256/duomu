@@ -23,11 +23,6 @@
     border-radius: calc(14px * var(--round));
   }
   .aside-docked :is(#detail, #v-ext, #v-duomu):not([hidden]) { padding-inline-end: calc(var(--aside-dock-width) + 24px); }
-  /* The docked side chat takes the pinned task panel's place while open:
-     hide that panel and release its reserve so the chat is not squeezed twice.
-     The reserve is set inline by app-task-dock.js, hence !important. */
-  .aside-docked #v-duomu[data-task-docked] { --task-dock-reserve: 0px !important; }
-  .aside-docked :is(.task-panel[data-pinned], #task-dock-handle) { visibility: hidden; pointer-events: none; }
 }
 
 /* ─── handover preview (app-handover-preview.js) ─── */

@@ -61,12 +61,13 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
   let pendingWrap = { hidden: false, getBoundingClientRect: () => ({ top: 782, height: 32 }) };
   let updateBar = null, decH = 0, resizeCb = null;
   const decidedEl = { hidden: true, getBoundingClientRect: () => ({ height: decH }) };
-  const mutationCbs = [];
+  const mutationCbs = new Map();
   const rootProps = new Map(), observed = new Set();
   const panel = element();
   panel.offsetTop = 40;
   panel.offsetParent = { clientTop: 0, getBoundingClientRect: () => ({ top: 40 }) };
   const nodes = {
+    "#app": { classList: { contains: () => false } },
     "#v-duomu": element({ width: 1140, right: 1440, bottom: 960 }),
     "#v-duomu > .chatbg": { getBoundingClientRect: () => ({ top: chatTop }) },
     ".d-head": { getBoundingClientRect: () => headRect },
@@ -98,7 +99,10 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
       observe(el) { observed.add(el); }
       unobserve(el) { observed.delete(el); }
     },
-    MutationObserver: class { constructor(cb) { mutationCbs.push(cb); } observe() {} },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(_target, options) { mutationCbs.set(options.attributeFilter?.[0] ?? "childList", this.cb); }
+    },
   });
   const { value } = mod.next();
   mod.next();
@@ -144,7 +148,7 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
   // Dynamic #update-bar insertion, wrap growth, removal, and #decided visibility sync.
   let ubH = 36;
   updateBar = { hidden: false, getBoundingClientRect: () => ({ height: ubH }) };
-  mutationCbs[0]();
+  mutationCbs.get("childList")();
   assert.equal(rootProps.get("--update-bar-h"), "36px");
   assert.equal(observed.has(updateBar), true);
   ubH = 55.2;
@@ -152,16 +156,16 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
   assert.equal(rootProps.get("--update-bar-h"), "56px");
   decidedEl.hidden = false;
   decH = 43.4;
-  mutationCbs[1]();
+  mutationCbs.get("hidden")();
   assert.equal(rootProps.get("--decided-h"), "44px");
   assert.equal(observed.has(decidedEl), true);
   decidedEl.hidden = true;
   decH = 0;
-  mutationCbs[1]();
+  mutationCbs.get("hidden")();
   assert.equal(rootProps.has("--decided-h"), false);
   const prevUb = updateBar;
   updateBar = null;
-  mutationCbs[0]();
+  mutationCbs.get("childList")();
   assert.equal(rootProps.has("--update-bar-h"), false);
   assert.equal(observed.has(prevUb), false);
 });
