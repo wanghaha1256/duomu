@@ -169,7 +169,7 @@ duomuApp.register(function* (shared) {
     const q = (finderInput.value || "").trim().toLowerCase();
     const all = model.listItems().filter((it) => it.enabled);
     finderItems = q
-      ? all.filter((it) => (model.label(it.id) + "\n" + (it.prompt || "")).toLowerCase().includes(q))
+      ? all.filter((it) => (model.label(it.id) + "\n" + (model.displayPrompt?.(it) ?? it.prompt ?? "")).toLowerCase().includes(q))
       : all;
     if (finderIdx >= finderItems.length) finderIdx = Math.max(0, finderItems.length - 1);
     finderTitle.textContent = tx("快捷按钮面板", "Prompt buttons");
@@ -186,9 +186,10 @@ duomuApp.register(function* (shared) {
           : it.mode === "fill" ? tx("填空", "Fill")
           : it.mode === "send" ? tx("直发", "Send")
           : tx("草稿", "Draft");
+        const snippet = (model.displayPrompt?.(it) ?? it.prompt ?? "").split("\n")[0];
         return `<button type="button" role="option" aria-selected="${i === finderIdx}" class="prompt-finder-row${i === finderIdx ? " on" : ""}" data-finder-run="${esc(it.id)}">
           <span class="prompt-finder-ico" data-prompt-tone="${esc(it.tone || "analysis")}">${window.duomuIcons?.svg(it.icon || "sparkles") || ""}</span>
-          <span class="prompt-finder-main"><span class="prompt-finder-name">${esc(model.label(it.id))}</span><span class="prompt-finder-snippet">${esc((it.prompt || "").split("\n")[0])}</span></span>
+          <span class="prompt-finder-main"><span class="prompt-finder-name">${esc(model.label(it.id))}</span><span class="prompt-finder-snippet">${esc(snippet)}</span></span>
           <span class="pill plain">${esc(modeText)}</span>
         </button>`;
       }).join("");
@@ -946,20 +947,128 @@ duomuApp.register(function* (shared) {
     return { kind: kind || "super", owner: shared.asideOwner(), view: shared.view };
   }
 
+  function docDraftKeyOf(el) {
+    const raw = el?.getAttribute?.("data-doc-draft");
+    return typeof raw === "string" ? raw : (el?.dataset?.docDraft ?? "");
+  }
+
+  function captureInboxTarget(inbox) {
+    if (!inbox) return null;
+    const card = inbox.closest?.(".conv-card[data-conv-id], .doc-card[data-doc-card], .gh-card[data-gh-current]");
+    if (card?.dataset?.convId) {
+      return {
+        kind: "conv",
+        id: card.dataset.convId,
+        topic: typeof shared.inboxTopicContext === "string" ? shared.inboxTopicContext : "",
+        input: inbox,
+        preferDraft: !!inbox.hasAttribute?.("data-conv-draft-text"),
+      };
+    }
+    if (card?.dataset?.docCard) {
+      return {
+        kind: "doc",
+        id: card.dataset.docCard,
+        draft: docDraftKeyOf(inbox),
+        input: inbox,
+      };
+    }
+    if (card?.dataset?.ghCurrent) {
+      return { kind: "gh", id: card.dataset.ghCurrent, input: inbox };
+    }
+    return { kind: "el", id: "", input: inbox };
+  }
+
+  function findDocInput(card, target) {
+    if (!card) return null;
+    const inputs = card.querySelectorAll
+      ? Array.from(card.querySelectorAll("[data-doc-input]"))
+      : [card.querySelector?.("[data-doc-input]")].filter(Boolean);
+    const want = target.draft || "";
+    return inputs.find((el) => docDraftKeyOf(el) === want) || null;
+  }
+
+  function inboxCardSelector(target) {
+    if (!target?.id) return "";
+    const escaped = typeof CSS?.escape === "function" ? CSS.escape(target.id) : target.id.replace(/["\\]/g, "\\$&");
+    if (target.kind === "conv") return `.conv-card[data-conv-id="${escaped}"]`;
+    if (target.kind === "doc") return `.doc-card[data-doc-card="${escaped}"]`;
+    if (target.kind === "gh") return `.gh-card[data-gh-current="${escaped}"]`;
+    return "";
+  }
+
+  function findInboxCard(target) {
+    const sel = inboxCardSelector(target);
+    if (!sel) return null;
+    const detailRoot = document.querySelector("#inbox-detail");
+    const card = detailRoot ? detailRoot.querySelector(sel) : document.querySelector(sel);
+    return card && !card.closest("[hidden]") ? card : null;
+  }
+
+  function inboxTargetCurrent(target) {
+    if (!target) return true;
+    if (target.kind === "conv" || target.kind === "doc") {
+      if (typeof shared.inboxCur === "string" && shared.inboxCur !== target.id) return false;
+    }
+    if (target.kind === "conv" && typeof shared.inboxTopicContext === "string" && shared.inboxTopicContext !== target.topic) {
+      return false;
+    }
+    if (target.kind === "gh") {
+      const curGh = shared.githubInbox?.current?.();
+      if (typeof curGh === "string" && curGh !== target.id) return false;
+    }
+    if (target.kind === "el") return !!target.input?.isConnected;
+    const card = findInboxCard(target);
+    if (!card) return false;
+    if (target.kind === "doc") return !!findDocInput(card, target);
+    return true;
+  }
+
+  function resolveInboxInput(target) {
+    if (!target || !inboxTargetCurrent(target)) return null;
+    const usable = (el) => {
+      if (!el?.isConnected || el.disabled || el.readOnly) return false;
+      if (target.kind === "doc" && docDraftKeyOf(el) !== (target.draft || "")) return false;
+      return !!(el.closest("details.wb-conv-watch-options") || !el.closest("[hidden]"));
+    };
+    if (usable(target.input)) return target.input;
+    const card = findInboxCard(target);
+    if (!card) return null;
+    let next = null;
+    if (target.kind === "doc") {
+      next = findDocInput(card, target);
+    } else if (target.kind === "gh") {
+      next = card.querySelector("[data-gh-input]");
+    } else {
+      next = target.preferDraft
+        ? (card.querySelector("[data-conv-draft-text]") || card.querySelector("[data-conv-input]"))
+        : (card.querySelector("[data-conv-input]") || card.querySelector("[data-conv-draft-text]"));
+    }
+    if (!usable(next)) return null;
+    target.input = next;
+    return next;
+  }
+
   function isCurrent(ctx) {
     if (ctx.auth !== shared.signOutVersion || ctx.view !== shared.view) return false;
+    if (ctx.inboxTarget && !inboxTargetCurrent(ctx.inboxTarget)) return false;
     return ctx.kind === "topic" ? !!ctx.owner && ctx.owner === shared.topicReaderName : ctx.owner === shared.asideOwner();
   }
 
   function destination(ctx) {
     if (!isCurrent(ctx)) return null;
     if (ctx.asideForm) return ctx.asideForm.isConnected ? { form: ctx.asideForm } : null;
-    if (ctx.inbox) {
-      const details = ctx.inbox.closest("details.wb-conv-watch-options");
-      if (ctx.inbox.isConnected && (details || !ctx.inbox.closest("[hidden]"))) return { inbox: ctx.inbox };
+    if (ctx.inboxTarget || ctx.inbox) {
+      const input = ctx.inboxTarget ? resolveInboxInput(ctx.inboxTarget) : ctx.inbox;
+      if (input?.isConnected && (input.closest("details.wb-conv-watch-options") || !input.closest("[hidden]"))) {
+        return { inbox: input };
+      }
       return null;
     }
-    if (ctx.kind === "topic") return { form: formOf("topic") };
+    if (ctx.kind === "topic") {
+      const topicForm = formOf("topic");
+      if (topicForm && !topicForm.closest("[hidden]")) return { form: topicForm };
+      return { form: formOf("super"), fallback: true };
+    }
     const target = shared.asideCarryTarget(ctx);
     const pane = target.session === "pane" && shared.find(ctx.owner.slice("pane:".length));
     if (target.toDuomu || (pane && pane.can_send === false) || ctx.view !== viewFor(ctx.kind)) {
@@ -990,7 +1099,7 @@ duomuApp.register(function* (shared) {
       shared.quoteIntoSession?.(sourceMsg.kind, { who: sourceMsg.who || "Agent", text: sourceMsg.text });
     }
   }
-  async function writeDraft(target, text, { fill, quote, title, dock, fields, onConfirm, confirmLabel, sourceMsg } = {}) {
+  async function writeDraft(target, text, { fill, quote, title, dock, fields, onConfirm, confirmLabel, sourceMsg, nativeQuote } = {}) {
     if (target.fallback) {
       if (shared.topicReaderName) shared.dismissRun();
       if (shared.view !== "collie") {
@@ -1008,14 +1117,41 @@ duomuApp.register(function* (shared) {
     const owner = draftOwner(form);
     await owner?.loading;
     if (input.disabled || input.readOnly || form.closest("[hidden]") || (owner && draftOwner(form) !== owner)) return false;
-    if (sourceMsg) applyMessageQuote(sourceMsg, target);
-    const value = model.quoteDraft(text, quote);
     if (fill && duomuPromptLibrary.fields(text).length) {
       if (dock && !dock.getClientRects().length) return false;
+      const deferQuote = !!(sourceMsg || nativeQuote);
+      const fillConfirm = deferQuote ? async (resolved) => {
+        await owner?.loading;
+        await owner?.writing;
+        if (input.disabled || input.readOnly || (owner && draftOwner(form) !== owner)) return;
+        if (sourceMsg) applyMessageQuote(sourceMsg, target);
+        const attachedNative = nativeQuote ? Boolean(await nativeQuote(target.form, !!target.fallback)) : false;
+        const effectiveQuote = attachedNative ? "" : quote;
+        if (typeof onConfirm === "function") {
+          await onConfirm(resolved, effectiveQuote);
+          return;
+        }
+        const finalValue = model.quoteDraft(resolved, effectiveQuote);
+        input.value = duomuPromptLibrary.append(input.value, finalValue);
+        const ev = new Event("input", { bubbles: true });
+        ev.promptHistoryRecall = true;
+        ev.promptLibraryInsert = true;
+        input.dispatchEvent(ev);
+        input.focus({ preventScroll: true });
+        const end = input.value.length;
+        try { input.setSelectionRange?.(end, end); } catch {}
+      } : onConfirm;
       const fillDialog = shared.openBuiltinPromptFill(
         { form, input, owner },
         text,
-        { title, quote, optionalLast: !fields?.length && title === model.label("plan"), fields, onConfirm, confirmLabel },
+        {
+          title,
+          quote: deferQuote ? "" : quote,
+          optionalLast: !fields?.length && title === model.label("plan"),
+          fields,
+          onConfirm: fillConfirm,
+          confirmLabel,
+        },
       );
       if (dock && fillDialog) {
         const cbox = dock.parentElement;
@@ -1030,9 +1166,15 @@ duomuApp.register(function* (shared) {
         fillDialog.addEventListener("close", () => observer.disconnect(), { once: true });
       }
     } else {
+      if (sourceMsg) applyMessageQuote(sourceMsg, target);
+      const attachedNative = nativeQuote ? Boolean(await nativeQuote(target.form, !!target.fallback)) : false;
+      const effectiveQuote = attachedNative ? "" : quote;
+      const value = model.quoteDraft(text, effectiveQuote);
       input.value = duomuPromptLibrary.append(input.value, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
       input.focus({ preventScroll: true });
+      const end = input.value.length;
+      try { input.setSelectionRange?.(end, end); } catch {}
     }
     return true;
   }
@@ -1066,7 +1208,8 @@ duomuApp.register(function* (shared) {
       const inboxMode = modeAttr === "ai" ? "ai" : modeAttr === "collie" ? "duomu" : "";
       if (inboxMode && !model.inboxChips(inboxMode, true).some((c) => c.promptId === id)) return;
     }
-    const context = { ...contextOf(kind), auth: shared.signOutVersion, inbox, asideForm };
+    const inboxTarget = captureInboxTarget(inbox);
+    const context = { ...contextOf(kind), auth: shared.signOutVersion, inbox, inboxTarget, asideForm };
     const question = model.instruction(id, context.kind);
     const mode = model.modeForSurface(id, surface);
     const fields = model.fieldsOf(id);
@@ -1095,7 +1238,9 @@ duomuApp.register(function* (shared) {
       await launchPreview(context, id, quote, question);
       return;
     }
-    const target = destination(context);
+    const target = opts.targetForm?.isConnected && !opts.targetForm.closest("[hidden]")
+      ? { form: opts.targetForm }
+      : destination(context);
     if (!target) return;
     const canDirectSend = mode === "send" && !opts.forceDraft && target.form?._sendText && !target.fallback && !target.inbox;
     if (canDirectSend && !hasFields) {
@@ -1115,10 +1260,11 @@ duomuApp.register(function* (shared) {
       dock,
       fields,
       sourceMsg: opts.sourceMsg,
+      nativeQuote: opts.nativeQuote,
       confirmLabel: canDirectSend ? tx("直接发送", "Send") : undefined,
-      onConfirm: canDirectSend ? async (resolved) => {
+      onConfirm: canDirectSend ? async (resolved, effectiveQuote = quote) => {
         try {
-          await target.form._sendText(model.quoteDraft(resolved, quote), { includeReply: !!opts.sourceMsg });
+          await target.form._sendText(model.quoteDraft(resolved, effectiveQuote), { includeReply: !!opts.sourceMsg });
         } catch (err) {
           shared.toast(err.message, "attn");
         }
@@ -1214,7 +1360,7 @@ duomuApp.register(function* (shared) {
         gifHtml = `<div class="pb-gif-box" data-pb-gif-ready="1">
           <img class="pb-gif-preview" src="${esc(run.gifArtifact.data_url)}" alt="${esc(tx("四幕介绍动图预览", "4-scene intro GIF preview"))}">
           <div class="pb-gif-meta">
-            <span>${esc(`${run.gifArtifact.name} · ${run.gifArtifact.frames || 4} 幕 · ${kb} KB`)}</span>
+            <span>${esc(`${run.gifArtifact.name} · ${run.gifArtifact.frames || 4} ${tx("幕", "scenes")} · ${kb} KB`)}</span>
             <a class="btn small ghost" href="${esc(run.gifArtifact.data_url)}" download="${esc(run.gifArtifact.name)}">${esc(tx("下载 GIF", "Download GIF"))}</a>
             <button type="button" class="btn small ghost" data-preview-action="gif-regen">${esc(tx("重新生成", "Regenerate"))}</button>
           </div>
@@ -1330,7 +1476,8 @@ duomuApp.register(function* (shared) {
         signal: request.signal,
         credentials: "same-origin",
       });
-      if (preview !== run || !dialog.open || !isCurrent(run.context)) return;
+      if (preview !== run || !dialog.open) return;
+      if (!isCurrent(run.context)) return close();
       const ct = (res.headers.get("Content-Type") || "").toLowerCase();
       if (!res.ok) {
         let data = {};
@@ -1402,7 +1549,8 @@ duomuApp.register(function* (shared) {
         } finally {
           reader.releaseLock();
         }
-        if (preview !== run || !dialog.open || !isCurrent(run.context)) return;
+        if (preview !== run || !dialog.open) return;
+        if (!isCurrent(run.context)) return close();
         // P1-2: Never treat a truncated stream (EOF without application-level done) as complete!
         if (!gotDone) {
           throw new Error(tx("预览流式中断，内容不完整，请重试", "Preview stream interrupted before completion — please retry"));
@@ -1417,7 +1565,8 @@ duomuApp.register(function* (shared) {
 
       // JSON response fallback (e.g. non-streaming servers or test stubs)
       const data = await res.json();
-      if (preview !== run || !dialog.open || !isCurrent(run.context)) return;
+      if (preview !== run || !dialog.open) return;
+      if (!isCurrent(run.context)) return close();
       run.reply = data.reply || "";
       run.engine = data.engine || "";
       run.modelName = data.model || "";
@@ -1575,8 +1724,8 @@ duomuApp.register(function* (shared) {
     const kind = asideForm ? "aside"
       : Object.keys(forms).find((key) => form?.matches(forms[key]))
       || ({ "super-thread": "super", "run-thread": runKind, thread: "pane", "x-thread": "ext" })[thread?.id];
-    const inbox = button.closest(".conv-cbox")?.querySelector("[data-conv-input], [data-gh-input]")
-      || button.closest(".conv-dock-body")?.querySelector("[data-conv-input], [data-gh-input]");
+    const inbox = button.closest(".conv-cbox")?.querySelector("[data-conv-input], [data-conv-draft-text], [data-gh-input], [data-doc-input]")
+      || button.closest(".conv-dock-body")?.querySelector("[data-conv-input], [data-conv-draft-text], [data-gh-input], [data-doc-input]");
     const surface = button.dataset.promptSurface || (inbox ? "inbox" : "");
     const effectiveMode = model.modeForSurface(id, surface);
     let quote = "";

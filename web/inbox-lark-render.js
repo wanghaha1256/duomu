@@ -7,10 +7,21 @@
     THUMBSUP: "👍", HEART: "❤️", LAUGH: "😂", THANKS: "🙏", EYES: "👀", PARTY: "🎉",
     OK: "👌", SMILE: "🙂", OnIt: "👀", SOB: "😭", CLAP: "👏", FIRE: "🔥",
   };
+  const AVATAR_TOKENS = [
+    "var(--lark-ava-0)", "var(--lark-ava-1)", "var(--lark-ava-2)",
+    "var(--lark-ava-3)", "var(--lark-ava-4)", "var(--lark-ava-5)",
+  ];
+  const avatarColor = (seed) => {
+    let h = 0;
+    const s = String(seed || "");
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return AVATAR_TOKENS[h % AVATAR_TOKENS.length];
+  };
   let esc;
   const rawID = (m) => m.source_id || m.id;
   const availableMessage = (m) => m?.id && (!m.id.startsWith("out:") || m.source_id) && !["system", "recalled"].includes(m.view?.kind);
   const canRecall = (m) => availableMessage(m) && m.mine && m.can_recall;
+  const canUrgent = (m) => availableMessage(m) && m.mine && !!m.can_urgent;
   const summary = (m) => duomuInboxMessage.legacyPreview(m?.text).replace(/\s+/g, " ").trim();
   const title = (m) => m?.view?.title || (m?.view?.forward ? m.view.subtitle : [...summary(m)].slice(0, 48).join("")) || tx("lark.topicFallback", "话题");
   const emojiCatalog = (lark) => new Map((lark?.emoji || []).map((e) => [e.key, e]));
@@ -162,10 +173,56 @@
       <button type="button" class="icon-btn" data-lark-cancel-reply aria-label="${cancel}" data-tip="${cancel}">${ico("x")}</button></div>` : "";
   }
 
+  async function resolveLinkedTarget(targetID, { detail, active, openTopic, readMessage, quoteMessage }) {
+    if (!detail?.lark || !active()) return null;
+    const topicMode = !!detail.lark.topic_mode;
+    const ordinaryGroup = detail.conv?.kind === "group" && !topicMode;
+    const msgs = detail.msgs || [];
+    const knownRoot = msgs.find((m) => isRoot(m) && rawID(m) === targetID);
+    if (knownRoot) {
+      const thread = await openTopic(targetID);
+      return thread ? { kind: "topic", thread } : null;
+    }
+    const knownComment = msgs.find((m) => isComment(m) && rawID(m) === targetID && m.thread_id && m.root_id);
+    if (knownComment) {
+      const thread = await openTopic(knownComment.root_id, { thread_id: knownComment.thread_id, message_id: targetID });
+      return thread ? { kind: "topic", thread, messageId: targetID } : null;
+    }
+    const knownMsg = ordinaryGroup && msgs.find((m) => availableMessage(m) && rawID(m) === targetID && !isRoot(m) && !isComment(m));
+    if (knownMsg) {
+      quoteMessage(knownMsg, detail.inboxLang);
+      return { kind: "message", message: knownMsg };
+    }
+    let topicErr = null;
+    try {
+      const thread = await openTopic(targetID);
+      if (thread) return { kind: "topic", thread };
+    } catch (err) {
+      topicErr = err;
+    }
+    if (!active()) return null;
+    if (!ordinaryGroup) {
+      if (topicErr) throw topicErr;
+      return null;
+    }
+    const msg = await readMessage(targetID);
+    if (!active() || !msg || !availableMessage(msg)) return null;
+    if (isRoot(msg)) {
+      const thread = await openTopic(targetID, { thread_id: msg.thread_id, message_id: targetID });
+      return thread ? { kind: "topic", thread } : null;
+    }
+    if (isComment(msg) && msg.root_id && msg.thread_id) {
+      const thread = await openTopic(msg.root_id, { thread_id: msg.thread_id, message_id: targetID });
+      return thread ? { kind: "topic", thread, messageId: targetID } : null;
+    }
+    quoteMessage(msg);
+    return { kind: "message", message: msg };
+  }
+
   window.duomuInboxLarkRender = {
     init: (escape) => { esc = escape; },
-    LIKE, rawID, availableMessage, canRecall, summary, title, emojiCatalog, emojiLabel, emojiIcon,
+    LIKE, rawID, availableMessage, canRecall, canUrgent, avatarColor, summary, title, emojiCatalog, emojiLabel, emojiIcon,
     reactionRenderer, messageAttrs, button, openButton, subscribeButton, isRoot, isComment, commentsIn, commentSummaries,
-    topicCard, topicFeed, topicDetail, messageIndex, messageQuote, messageReceipt, quoteHTML,
+    topicCard, topicFeed, topicDetail, messageIndex, messageQuote, messageReceipt, quoteHTML, resolveLinkedTarget,
   };
 })();

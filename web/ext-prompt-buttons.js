@@ -31,8 +31,13 @@
 
   function displayLabel(item) {
     if (!item) return "";
-    if (isEn()) return item.label_en && !item.modified ? item.label_en : (item.label || item.label_en || item.id);
-    return item.label || item.label_en || item.id;
+    if (window.duomuPromptButtons?.displayLabel) return window.duomuPromptButtons.displayLabel(item);
+    return isEn() ? (item.label_en || item.label || item.id) : (item.label || item.label_en || item.id);
+  }
+
+  function displayPromptText(item, kind) {
+    if (!item) return "";
+    return window.duomuPromptButtons?.displayPrompt?.(item, kind) ?? (kind && kind !== "super" && item.prompt_single ? item.prompt_single : (item.prompt || ""));
   }
 
   function modePill(mode) {
@@ -93,7 +98,8 @@
 
   function renderRow(item, idx, total) {
     const name = displayLabel(item);
-    const snippet = String(item.prompt || "").replace(/\s+/g, " ").trim();
+    const fullPrompt = displayPromptText(item);
+    const snippet = String(fullPrompt).replace(/\s+/g, " ").trim();
     const mounts = mountSummary(item);
     const orderControls = `<span class="pb-order-btns">
       <button type="button" class="icon-btn" data-pb-move="up" data-pb-id="${esc(item.id)}" ${idx === 0 ? "disabled" : ""} aria-label="${esc(tx("pb.moveUp", null, "上移"))}" title="${esc(tx("pb.moveUp", null, "上移"))}">${ico("chevron-up")}</button>
@@ -108,7 +114,7 @@
           ${mounts.map((t) => `<span class="pill plain">${esc(t)}</span>`).join("")}
           ${item.builtin && item.modified ? `<span class="pill info">${esc(tx("pb.modified", null, "已修改"))}</span>` : ""}
         </div>
-        <div class="pb-row-snippet" title="${esc(item.prompt || "")}">${esc(snippet)}</div>
+        <div class="pb-row-snippet" title="${esc(fullPrompt)}">${esc(snippet)}</div>
       </div>
       <div class="pb-row-acts">
         ${orderControls}
@@ -188,12 +194,12 @@
               <span class="pill plain">${esc(modePill(tpl.mode))}</span>
               ${mounts.map((t) => `<span class="pill plain">${esc(t)}</span>`).join("")}
             </div>
-            <div class="pb-row-snippet" title="${esc(tpl.prompt || "")}">${esc(summary)}</div>
+            <div class="pb-row-snippet" title="${esc(displayPromptText(tpl))}">${esc(summary)}</div>
           </div>
           <div class="pb-row-acts">
             ${st.added
               ? `<span class="pill ok">${esc(tx("pb.starterAdded", null, "已添加"))}</span>`
-              : `<button type="button" class="btn ghost small" data-pb-add-starter-paused="${esc(st.id)}"${capReached ? " disabled" : ""}>${esc(tx("pb.starterAddPaused", null, "先暂停添加"))}</button>
+              : `<button type="button" class="btn ghost small" data-pb-add-starter-paused="${esc(st.id)}"${capReached ? " disabled" : ""}>${esc(tx("pb.starterAddPaused", null, "添加但不启用"))}</button>
                  <button type="button" class="btn small" data-pb-add-starter="${esc(st.id)}"${capReached ? " disabled" : ""}>${esc(tx("pb.starterAdd", null, "立即启用"))}</button>`}
           </div>
         </div>`;
@@ -406,6 +412,23 @@
     const m = item.mounts || {};
     const dock = ["none", "top", "tools", "left", "right", "finder"].includes(m.dock) ? m.dock : "none";
     const inbox = m.inbox === "reply" ? "ai" : (m.inbox || "");
+    const rawLabel = item.label || "";
+    const rawPrompt = item.prompt || "";
+    const rawSingle = item.prompt_single || "";
+    const rawFields = Array.isArray(item.fields) ? item.fields.map((f) => ({ ...f, options: Array.isArray(f.options) ? [...f.options] : [] })) : [];
+    const shownLabel = isEn() ? displayLabel(item) : rawLabel;
+    const shownPrompt = isEn() ? displayPromptText(item, "super") : rawPrompt;
+    const shownSingle = isEn() && rawSingle ? displayPromptText(item, "pane") : rawSingle;
+    const localizedFields = isEn() ? (window.duomuPromptButtons?.displayFields?.(item) || rawFields) : rawFields;
+    const shownFields = Array.isArray(localizedFields)
+      ? localizedFields.map((f) => ({ ...f, options: Array.isArray(f.options) ? [...f.options] : [] }))
+      : [];
+    const enOrig = isEn() ? {
+      label: shownLabel !== rawLabel ? { raw: rawLabel, shown: shownLabel } : null,
+      prompt: shownPrompt !== rawPrompt ? { raw: rawPrompt, shown: shownPrompt } : null,
+      prompt_single: shownSingle !== rawSingle ? { raw: rawSingle, shown: shownSingle } : null,
+      fields: shownPrompt !== rawPrompt ? { raw: rawFields, shown: shownFields } : null,
+    } : null;
     return {
       id: item.id || "",
       builtin_id: item.builtin_id || "",
@@ -414,11 +437,11 @@
       modified: !!item.modified,
       enabled: item.enabled !== false,
       rank: item.rank || 0,
-      label: item.label || "",
+      label: shownLabel,
       label_en: item.label_en || "",
       show_label: !!item.show_label,
-      prompt: item.prompt || "",
-      prompt_single: item.prompt_single || "",
+      prompt: shownPrompt,
+      prompt_single: shownSingle,
       icon: item.icon || "sparkles",
       tone: item.tone || "analysis",
       mode: item.mode || "draft",
@@ -437,8 +460,70 @@
       when: item.when || "",
       match: item.match || "",
       follow: item.follow || "",
-      fields: Array.isArray(item.fields) ? item.fields.map((f) => ({ ...f, options: Array.isArray(f.options) ? [...f.options] : [] })) : [],
+      fields: shownFields,
+      _enOrig: enOrig,
     };
+  }
+
+  function canonicalFields(list) {
+    return (Array.isArray(list) ? list : []).map((f) => {
+      const type = f?.type === "textarea" || f?.type === "select" ? f.type : "text";
+      const options = type === "select" && Array.isArray(f?.options)
+        ? f.options.map((o) => String(o || "").trim()).filter(Boolean)
+        : [];
+      const defRaw = String(f?.default || "").trim();
+      const def = type === "select"
+        ? (options.includes(defRaw) ? defRaw : (options[0] || ""))
+        : defRaw;
+      return {
+        name: String(f?.name || "").trim(),
+        type,
+        options,
+        default: def,
+        optional: !!f?.optional,
+      };
+    });
+  }
+
+  function buildSavePayload(cur) {
+    const payload = { ...cur, mounts: { ...(cur.mounts || {}) }, fields: Array.isArray(cur.fields) ? cur.fields.map((f) => ({ ...f, options: Array.isArray(f.options) ? [...f.options] : [] })) : [] };
+    const orig = cur._enOrig;
+    delete payload._enOrig;
+    if (!orig) return payload;
+    if (orig.label) {
+      if (String(payload.label || "").trim() === String(orig.label.shown || "").trim()) {
+        payload.label = orig.label.raw;
+      } else {
+        payload.label_en = String(payload.label || "").trim();
+      }
+    }
+    if (orig.prompt && String(payload.prompt || "").trim() === String(orig.prompt.shown || "").trim()) {
+      payload.prompt = orig.prompt.raw;
+      if (orig.fields) {
+        const curCanon = canonicalFields(payload.fields);
+        const shownCanon = canonicalFields(orig.fields.shown);
+        if (JSON.stringify(curCanon) === JSON.stringify(shownCanon)) {
+          payload.fields = orig.fields.raw;
+        } else if (curCanon.length === orig.fields.raw.length && curCanon.every((f, i) => f.name === shownCanon[i]?.name)) {
+          payload.fields = curCanon.map((f, i) => {
+            const rawF = orig.fields.raw[i];
+            const shownF = shownCanon[i];
+            const mapped = { ...f, name: rawF.name };
+            if (f.type === "select" && rawF.type === "select" && Array.isArray(rawF.options) &&
+                JSON.stringify(f.options) === JSON.stringify(shownF.options)) {
+              mapped.options = [...rawF.options];
+              const idx = shownF.options.indexOf(f.default);
+              if (idx >= 0 && rawF.options[idx]) mapped.default = rawF.options[idx];
+            }
+            return mapped;
+          });
+        }
+      }
+    }
+    if (orig.prompt_single && String(payload.prompt_single || "").trim() === String(orig.prompt_single.shown || "").trim()) {
+      payload.prompt_single = orig.prompt_single.raw;
+    }
+    return payload;
   }
 
   function renderEditorHTML(draft, errText, knownTokens = []) {
@@ -883,7 +968,7 @@
             return;
           }
           try {
-            await mutate({ action: "save", item: draft }, btn);
+            await mutate({ action: "save", item: buildSavePayload(draft) }, btn);
             editorDlg.close();
             deps.toast(tx("pb.saved", null, "已保存快捷按钮"));
           } catch (err) {
@@ -1359,7 +1444,7 @@
           if (btn.hasAttribute("data-pb-reset-all")) {
             const ok = await deps.ask({
               title: tx("pb.resetAllTitle", null, "还原全部内置默认按钮？"),
-              text: tx("pb.resetAllText", null, "将恢复全部 16 个内置默认按钮的开关、提示词、图标和挂载位，不会删除你新建的自定义按钮。"),
+              text: tx("pb.resetAllText", null, "将恢复全部 15 个内置默认按钮的开关、提示词、图标和挂载位，不会删除你新建的自定义按钮。"),
               ok: tx("pb.resetAll", null, "全部还原默认"),
               warn: true,
             });
@@ -1398,7 +1483,7 @@
               const name = st?.template ? (isEn() ? (st.template.label_en || st.template.label) : st.template.label) : sid;
               deps.toast(enabled
                 ? tx("pb.starterAddedToast", { name }, `已添加「${name}」到自定义快捷按钮`)
-                : tx("pb.starterAddedPausedToast", { name }, `已添加「${name}」（当前暂停）`));
+                : tx("pb.starterAddedPausedToast", { name }, `已添加「${name}」（未启用）`));
             } catch (err) {
               deps.toast(err.message, "attn");
             }

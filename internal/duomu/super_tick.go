@@ -79,7 +79,7 @@ func (sp *Super) agentList(ctx context.Context) ([]Agent, bool) {
 	return list, err == nil
 }
 
-// byName is the named agents in list: Collie's workers, and the Router as routerName.
+// byName is the named agents in list: Duomu's workers, and the Router as routerName.
 func (sp *Super) byName(list []Agent) map[string]liveAgent {
 	m := map[string]liveAgent{}
 	router := sp.routerAgent()
@@ -92,7 +92,7 @@ func (sp *Super) byName(list []Agent) map[string]liveAgent {
 		name := *a.Name
 		switch name {
 		case router:
-			if !isRouterAgent(a, router, machine, cwd) {
+			if !sp.isRouterAgent(a, router, machine, cwd) {
 				continue
 			}
 			name = routerName
@@ -370,6 +370,9 @@ func (sp *Super) tick(parent context.Context) {
 		}
 	}
 	routerAlive := router.Pane != ""
+	if routerAlive && sp.listedRouterPaneLocked() == router.Pane {
+		sp.routerMissingPaneWarnKey = ""
+	}
 	sp.mu.Unlock()
 
 	for _, trigID := range expiredMediaIDs {
@@ -448,6 +451,7 @@ func (sp *Super) tick(parent context.Context) {
 				continue // delivered as soon as its computer answers again
 			}
 			if target == routerName {
+				sp.warnMissingRouterPane(len(list))
 				sp.ensureRouter(ctx)
 			} else {
 				sp.rerouteToRouter(target, list)

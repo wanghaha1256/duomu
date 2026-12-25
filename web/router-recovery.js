@@ -67,9 +67,9 @@
     const phase = fallback?.phase;
     if (!phase || (phase === "same_alias_active" && fallback.same_alias_banner_dismiss)) return null;
     const button = (...args) => actionButton(esc, ...args);
-    const probe = (style) => button("probe-primary", t("probe"), style);
+    const probe = (style = "ghost ta-biz") => button("probe-primary", t("probe"), style);
     const skipProbe = !!fallback.primary_probe_unsupported;
-    const skipRestore = () => button("restore", t("skipProbeRestore"), "primary", "", "", true);
+    const skipRestore = (style = "ghost ta-biz") => button("restore", t("skipProbeRestore"), style, "", "", true);
     const at = recoveryDate(fallback.primary_cooldown_end);
     if (phase === "rotating_same_alias" || phase === "same_alias_active") {
       const rotating = phase === "rotating_same_alias";
@@ -79,28 +79,41 @@
         : t("countFinite", { n: fallback.same_alias_attempts || 1, max: max || 1 });
       const spare = fallback.first_spare;
       const actions = [
-        !rotating && spare?.id ? button("recover", t("useBackup", { n: spare.number || 1 }), "", spare.id) : "",
-        rotating ? "" : `<button type="button" class="icon-btn" data-fallback-action="dismiss" aria-label="${esc(globalThis.DuomuI18n.t("common.close"))}">${ico("x")}</button>`,
+        !rotating && spare?.id ? button("recover", t("useBackup", { n: spare.number || 1 }), "ghost ta-biz", spare.id) : "",
       ];
-      return { tone: "info", dot: rotating ? "working" : "done", text: t(rotating ? "rotating" : "rotated", { count }), actions };
+      return {
+        sev: "info", tone: "info", dot: rotating ? "working" : "done", dismissible: !rotating,
+        text: t(rotating ? "rotating" : "rotated", { count }), actions,
+      };
     }
-    if (phase === "switching") return { tone: "info", dot: "working", text: t("switching"), actions: [] };
+    if (phase === "switching") return { sev: "info", tone: "info", dot: "working", dismissible: false, text: t("switching"), actions: [] };
     if (phase === "primary_ready" && !recoveryDate(fallback.ready_dismissed_at)) {
       const primary = targetName(fallback.primary, labels);
-      return { tone: "ready", dot: "online", text: primary ? t("ready", { primary }) : t("readyNoTarget"),
-        actions: [skipProbe ? skipRestore() : button("restore", t("probeRestore"), "primary"), button("dismiss", t("continue"))] };
+      return {
+        sev: "info", tone: "ready", dot: "online", dismissible: false,
+        text: primary ? t("ready", { primary }) : t("readyNoTarget"),
+        actions: [skipProbe ? skipRestore("ghost ta-biz") : button("restore", t("probeRestore"), "ghost ta-biz"), button("dismiss", t("continue"), "ghost ta-biz")],
+      };
     }
     if (phase === "active" || phase === "primary_ready") {
       const backup = backupName(fallback, labels);
       const cooling = phase === "active" && at;
-      return { tone: cooling ? "active" : "neutral", dot: cooling ? "quota-cooling" : "idle",
+      return {
+        sev: "info", tone: cooling ? "active" : "neutral", dot: cooling ? "quota-cooling" : "idle", dismissible: false,
         text: cooling ? t("active", { backup, at }) : t("activeNoDate", { backup }),
-        actions: skipProbe ? [skipRestore()] : [probe(), button("restore", t("restore"), "primary")] };
+        actions: skipProbe ? [skipRestore("ghost ta-biz")] : [probe("ghost ta-biz"), button("restore", t("restore"), "ghost ta-biz")],
+      };
     }
     if (phase === "exhausted") {
       const recoveryAt = recoveryDate(fallback.recent_recovery_at);
-      return { tone: "danger", dot: "error", text: recoveryAt ? t("exhaustedUntil", { at: recoveryAt }) : t("exhausted"),
-        actions: [`<button type="button" class="btn small danger" data-router-settings data-fallback-settings-link>${esc(t("settings"))}</button>`, skipProbe ? skipRestore() : probe("primary")] };
+      return {
+        sev: "fatal", tone: "danger", dot: "error", dismissible: false,
+        text: recoveryAt ? t("exhaustedUntil", { at: recoveryAt }) : t("exhausted"),
+        actions: [
+          `<button type="button" class="btn small ghost danger ta-biz" data-router-settings data-fallback-settings-link>${esc(t("settings"))}</button>`,
+          skipProbe ? skipRestore("primary danger") : probe("primary danger"),
+        ],
+      };
     }
     return null;
   }
@@ -124,6 +137,163 @@
       + (current ? `<div class="reply-opts">${actions}${picker}</div>` : settled) + "</div></div>";
   }
 
+  function convShortKind(k) {
+    return k === "antigravity" ? "agy" : String(k || "");
+  }
+
+  function convTargetKey(target) {
+    if (!target || !target.kind) return "";
+    const alias = String(target.alias || "").trim();
+    const model = alias ? "" : String(target.model || "");
+    return [convShortKind(target.kind), String(target.machine || ""), alias, model].join("|");
+  }
+
+  function convTargetName(target, labels = {}, machineName) {
+    const kind = labels[target?.kind] || labels[convShortKind(target?.kind)] || target?.kind || "";
+    const detail = target?.alias || target?.model || "";
+    const machine = target?.machine && typeof machineName === "function" ? machineName(target.machine) : (target?.machine || "");
+    return [kind, detail, machine].filter(Boolean).join(" · ");
+  }
+
+  function convRetryButton({ worker = "", trigger = "", ext = "", conv = "", esc, ico, classes = "btn small ghost" }) {
+    if (!trigger) return "";
+    const label = globalThis.DuomuI18n?.t("conv.retryChannel") ?? "换通道重试";
+    const chev = typeof ico === "function" ? ico("chevron-down") : "";
+    const extAttr = ext ? ` data-ext="${esc(ext)}"` : "";
+    const convAttr = conv ? ` data-conv="${esc(conv)}"` : "";
+    return `<button type="button" class="${classes}" data-conv-retry-menu="${esc(worker)}" data-trigger="${esc(trigger)}"${extAttr}${convAttr} aria-haspopup="menu" aria-expanded="false">${esc(label)}${chev}</button>`;
+  }
+
+  function convRetryActions({ event, esc, ico }) {
+    const trigger = event?.retry_trigger;
+    if (!trigger) return "";
+    const worker = event?.role === "collie" ? (event.ref || "") : "";
+    const ext = event?.retry_ext || "";
+    const conv = event?.retry_conv || "";
+    return `<div class="router-recovery-actions conv-retry-actions">${convRetryButton({ worker, trigger, ext, conv, esc, ico })}</div>`;
+  }
+
+  function convRetryEventRow({ event, tag, contents, anchor, text, workerState = "", esc, ico }) {
+    if (!event?.retry_trigger) return "";
+    return `<div class="event error" ${anchor}>${contents}`
+      + `<div>${linkEventText(tag, text)}${workerState}${convRetryActions({ event, esc, ico })}</div></div>`;
+  }
+
+  function convRetryOptions({ sup, worker, ext = "", conv = "", labels = {}, machineName, now = Date.now() }) {
+    const tr = (key, vars, fallback) => globalThis.DuomuI18n?.t
+      ? globalThis.DuomuI18n.t(key, vars, fallback)
+      : fallback;
+    const fb = sup?.router?.fallback || null;
+    const router = sup?.router || null;
+    const convId = conv || worker?.conv || "";
+    const baseConvId = convId ? String(convId).split("#")[0] : "";
+    const extId = ext || (baseConvId ? baseConvId.split(":")[0] : "");
+    const dispatch = (convId && sup?.conv_dispatch?.[convId])
+      || (baseConvId && sup?.conv_dispatch?.[baseConvId])
+      || (extId && sup?.conv_dispatch?.[extId])
+      || sup?.worker_default
+      || null;
+    const workerKey = worker ? convTargetKey({
+      kind: worker.kind,
+      machine: worker.machine,
+      alias: worker.alias,
+      model: Array.isArray(worker.run) ? worker.run[0] : worker.model,
+    }) : "";
+    const items = [];
+    const seenIds = new Set();
+    const sameNote = () => tr("conv.channelCurrentNew", null, "当前通道·新会话");
+    const pushItem = (item) => {
+      if (!item || !item.id || seenIds.has(item.id)) return;
+      seenIds.add(item.id);
+      items.push(item);
+    };
+
+    const activePhase = fb?.phase === "active" || fb?.phase === "primary_ready";
+    if (activePhase && fb?.current?.kind) {
+      const name = convTargetName(fb.current, labels, machineName);
+      const backup = tr("fallback.backup", { n: fb.current_slot_number || 1 }, `备用 #${fb.current_slot_number || 1}`);
+      const full = name ? `${backup}（${name}）` : backup;
+      const enFull = name ? `${backup} (${name})` : backup;
+      const shown = globalThis.DuomuI18n?.isEn?.() ? enFull : full;
+      const key = convTargetKey(fb.current);
+      pushItem({
+        id: "active",
+        label: tr("conv.channelActive", { name: shown }, `当前活跃 · ${shown}`),
+        sub: key && key === workerKey ? sameNote() : "",
+        key,
+      });
+    }
+
+    const dispatchKey = dispatch?.kind ? convTargetKey(dispatch) : "";
+    if (dispatch?.kind) {
+      const name = convTargetName(dispatch, labels, machineName);
+      pushItem({
+        id: "default",
+        label: tr("conv.channelDispatch", { name }, `派活通道 · ${name}`),
+        sub: dispatchKey && dispatchKey === workerKey ? sameNote() : "",
+        key: dispatchKey,
+      });
+    }
+
+    const primaryTarget = fb?.primary?.kind ? fb.primary : (router?.kind ? {
+      kind: router.kind,
+      machine: router.machine || "",
+      alias: router.alias || "",
+      model: router.launch_model || router.model || "",
+    } : null);
+    const primaryKey = primaryTarget ? convTargetKey(primaryTarget) : "";
+    if (primaryTarget && (!dispatchKey || primaryKey !== dispatchKey)) {
+      const name = convTargetName(primaryTarget, labels, machineName);
+      const coolEnd = fb?.primary_cooldown_end ? Date.parse(fb.primary_cooldown_end) : 0;
+      const sub = coolEnd > now
+        ? tr("conv.channelCooling", { at: recoveryDate(fb.primary_cooldown_end) }, `冷却至 ${recoveryDate(fb.primary_cooldown_end)}`)
+        : (primaryKey && primaryKey === workerKey ? sameNote() : "");
+      pushItem({
+        id: "primary",
+        label: tr("conv.channelPrimary", { name }, `主通道 · ${name}`),
+        sub,
+        key: primaryKey,
+      });
+    }
+
+    const slots = Array.isArray(fb?.slots) ? fb.slots : [];
+    let backupCount = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      if (!slot?.id) continue;
+      backupCount++;
+      if (activePhase && fb.current_slot_id === slot.id) continue;
+      const num = slot.number || i + 1;
+      const name = slot.kind ? convTargetName(slot, labels, machineName) : (slot.label || slot.id);
+      const key = convTargetKey(slot);
+      const coolEnd = slot.cooldown_end ? Date.parse(slot.cooldown_end) : 0;
+      let sub = "";
+      if (slot.status === "limited" && coolEnd > now) {
+        sub = tr("conv.channelCooling", { at: recoveryDate(slot.cooldown_end) }, `冷却至 ${recoveryDate(slot.cooldown_end)}`);
+      } else if (key && key === workerKey) {
+        sub = sameNote();
+      } else if (slot.status === "healthy") {
+        sub = tr("conv.channelHealthy", null, "可用");
+      }
+      pushItem({
+        id: slot.id,
+        label: tr("conv.channelBackup", { n: num, name }, `备用 #${num} · ${name}`),
+        sub,
+        key,
+      });
+    }
+
+    if (backupCount === 0) {
+      pushItem({
+        id: "__settings__",
+        label: tr("conv.channelSettings", null, "配置备用通道…"),
+        sub: "",
+        isSettings: true,
+      });
+    }
+    return items;
+  }
+
   window.duomuRouterRecovery = {
     SWITCH_RETRY_MARKER,
     hasSwitchRetryHint,
@@ -134,5 +304,9 @@
     backupName,
     failoverBar,
     quotaCard,
+    convRetryButton,
+    convRetryActions,
+    convRetryEventRow,
+    convRetryOptions,
   };
 })();

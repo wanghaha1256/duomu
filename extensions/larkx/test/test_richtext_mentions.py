@@ -55,6 +55,15 @@ class OutgoingMentions(unittest.TestCase):
                 self.assert_mentions(rt, [("all", display)])
                 self.assertEqual(rt.innerText, display)
 
+    def test_post_broadcast_requires_explicit_opt_in_and_user_id(self):
+        tag = '<at user_id="all">Everyone</at>'
+        alias = '<at id="all">Alias</at>'
+        self.assert_mentions(richtext.build(U.L, tag), [])
+        rich = richtext.build(U.L, f"**{tag}** {alias}\n> {tag}\n`{tag}`", allow_broadcast=True)
+        self.assert_mentions(rich, [("all", "@Everyone")])
+        self.assertEqual(rich.innerText, f"@Everyone {alias}\n{tag}\n{tag}")
+        self.assertEqual(dict(rich.elements.dictionary[rich.atIds[0]].style), richtext.BOLD)
+
     def test_repeated_mentions_with_styles_and_links(self):
         alice = '<at id="123">Alice</at>'
         bob = '<at id="456">@Bob</at>'

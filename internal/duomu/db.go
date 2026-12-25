@@ -65,6 +65,10 @@ CREATE INDEX IF NOT EXISTS entries_search_thread_n ON entries(thread, n)
     WHERE json_valid(data)
       AND data->>'role' IN ('user', 'collie')
       AND COALESCE(json_extract(data, '$.removed'), 0) = 0;
+CREATE INDEX IF NOT EXISTS entries_search_thread_at_n ON entries(thread, at, n)
+    WHERE json_valid(data)
+      AND data->>'role' IN ('user', 'collie')
+      AND COALESCE(json_extract(data, '$.removed'), 0) = 0;
 CREATE INDEX IF NOT EXISTS entries_auto_pick_receipts ON entries(data->>'$.auto_pick.receipt_seq')
     WHERE ` + autoPickFiredWhere + ` AND data->>'$.auto_pick.receipt_seq' IS NOT NULL;
 CREATE INDEX IF NOT EXISTS entries_watch_batch ON entries(` + watchEntryBatchExpr + `)
@@ -168,6 +172,14 @@ CREATE TABLE IF NOT EXISTS lark_perm_requests (
     remark     TEXT NOT NULL DEFAULT '',
     applied_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ext_trigger_answers (
+    conv       TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
+    ref        TEXT NOT NULL DEFAULT '',
+    state      TEXT NOT NULL DEFAULT '',
+    at         INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (conv, trigger_id)
+);
 `
 
 const searchDocumentSchema = `
@@ -185,6 +197,14 @@ CREATE TABLE IF NOT EXISTS search_docs (
 );
 CREATE INDEX IF NOT EXISTS search_docs_kind ON search_docs(kind);
 CREATE INDEX IF NOT EXISTS search_docs_ts ON search_docs(ts);
+CREATE INDEX IF NOT EXISTS search_docs_kind_ts_doc ON search_docs(kind, ts DESC, doc_id DESC);
+CREATE INDEX IF NOT EXISTS search_docs_session_browse ON search_docs(
+    kind,
+    COALESCE(json_extract(route_json, '$.machine'), ''),
+    COALESCE(json_extract(route_json, '$.kind'), ''),
+    COALESCE(json_extract(route_json, '$.session'), ''),
+    COALESCE(json_extract(route_json, '$.session_key'), '')
+) WHERE kind = 'session_turn';
 CREATE TABLE IF NOT EXISTS search_session_state (
     session_key    TEXT PRIMARY KEY,
     machine        TEXT NOT NULL DEFAULT '',
@@ -451,6 +471,14 @@ func migrateSearchDocsRowID(db *sql.DB) error {
 		`DROP TABLE search_docs_legacy`,
 		`CREATE INDEX IF NOT EXISTS search_docs_kind ON search_docs(kind)`,
 		`CREATE INDEX IF NOT EXISTS search_docs_ts ON search_docs(ts)`,
+		`CREATE INDEX IF NOT EXISTS search_docs_kind_ts_doc ON search_docs(kind, ts DESC, doc_id DESC)`,
+		`CREATE INDEX IF NOT EXISTS search_docs_session_browse ON search_docs(
+			kind,
+			COALESCE(json_extract(route_json, '$.machine'), ''),
+			COALESCE(json_extract(route_json, '$.kind'), ''),
+			COALESCE(json_extract(route_json, '$.session'), ''),
+			COALESCE(json_extract(route_json, '$.session_key'), '')
+		) WHERE kind = 'session_turn'`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
@@ -1672,7 +1700,7 @@ func loadAgentRuns(db *sql.DB, h *Herdr) {
 	})
 }
 
-// loadAgentNames restores the names Collie gave its agents (see Herdr.named)
+// loadAgentNames restores the names Duomu gave its agents (see Herdr.named)
 // and keeps them saved in the kv table.
 func loadAgentNames(db *sql.DB, h *Herdr) {
 	m := map[string]string{}

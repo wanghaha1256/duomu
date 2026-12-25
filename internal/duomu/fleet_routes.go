@@ -34,11 +34,10 @@ func (h *Herdr) forgetRememberedName(pane, name string) {
 	if pane == "" || h.names[name] == pane {
 		delete(h.names, name)
 	}
-	for loc, lp := range h.located {
-		if loc.name == name && (pane == "" || lp == pane) {
-			delete(h.located, loc)
-		}
-	}
+	h.removeLocatedLocked(
+		func(loc agentLocation) bool { return loc.name == name },
+		func(lp string) bool { return pane == "" || lp == pane },
+	)
 	h.bumpNameRevLocked(name)
 	if changed {
 		h.persistNamesLocked()
@@ -67,11 +66,10 @@ func (h *Herdr) forgetRememberedNameOnMachine(machine, name string, rawNamed map
 	if pane, ok := h.names[name]; ok && machineOf(pane) == machine && !rawNamed[pane] {
 		delete(h.names, name)
 	}
-	for loc, lp := range h.located {
-		if loc.name == name && loc.machine == machine && !rawNamed[lp] {
-			delete(h.located, loc)
-		}
-	}
+	h.removeLocatedLocked(
+		func(loc agentLocation) bool { return loc.name == name && loc.machine == machine },
+		func(lp string) bool { return !rawNamed[lp] },
+	)
 	h.bumpNameRevLocked(name)
 	if changed {
 		h.persistNamesLocked()
@@ -86,11 +84,10 @@ func (h *Herdr) forgetLiveName(pane, name string) {
 	if h.names[name] == pane {
 		delete(h.names, name)
 	}
-	for loc, lp := range h.located {
-		if loc.name == name && lp == pane {
-			delete(h.located, loc)
-		}
-	}
+	h.removeLocatedLocked(
+		func(loc agentLocation) bool { return loc.name == name },
+		func(lp string) bool { return lp == pane },
+	)
 }
 
 // hasName reports whether some live-sampled agent currently holds name.
@@ -102,6 +99,11 @@ func (h *Herdr) hasName(name string) bool {
 	}
 	for loc := range h.located {
 		if loc.name == name {
+			return true
+		}
+	}
+	for loc, entries := range h.locatedEntries {
+		if loc.name == name && len(entries) > 0 {
 			return true
 		}
 	}
@@ -126,6 +128,7 @@ func (h *Herdr) applyAgentListRoutes(merged []json.RawMessage, rawNames, fullLiv
 
 	var names map[string]string
 	var located map[agentLocation]string
+	var locatedEntries map[agentLocation][]locatedPane
 	var livePaneName map[string]string
 	if fullLive {
 		names = map[string]string{}
@@ -135,6 +138,14 @@ func (h *Herdr) applyAgentListRoutes(merged []json.RawMessage, rawNames, fullLiv
 		for loc, pane := range h.located {
 			if !liveMachines[loc.machine] || h.nameRev[loc.name] > startNameSeq {
 				located[loc] = pane
+			}
+		}
+		for loc, entries := range h.locatedEntries {
+			if len(entries) > 0 && (!liveMachines[loc.machine] || h.nameRev[loc.name] > startNameSeq) {
+				if locatedEntries == nil {
+					locatedEntries = map[agentLocation][]locatedPane{}
+				}
+				locatedEntries[loc] = append([]locatedPane(nil), entries...)
 			}
 		}
 		livePaneName = map[string]string{}
@@ -159,12 +170,16 @@ func (h *Herdr) applyAgentListRoutes(merged []json.RawMessage, rawNames, fullLiv
 		if fullLive {
 			names[name] = pane
 			if cwd, _ := a["cwd"].(string); cwd != "" && a["agent"] != nil {
-				located[agentLocation{name, paneMachine, cwd}] = pane
+				if norm := h.normalizePathLocked(paneMachine, cwd); norm != "" {
+					putLocatedEntry(located, &locatedEntries, agentLocation{name, paneMachine, norm}, pane, cwd)
+				}
 			}
 		} else if partialLive && liveMachines[paneMachine] {
 			livePaneName[pane] = name
 			if cwd, _ := a["cwd"].(string); cwd != "" && a["agent"] != nil {
-				located[agentLocation{name, paneMachine, cwd}] = pane
+				if norm := h.normalizePathLocked(paneMachine, cwd); norm != "" {
+					putLocatedEntry(located, &locatedEntries, agentLocation{name, paneMachine, norm}, pane, cwd)
+				}
 			}
 		}
 	}
@@ -182,13 +197,21 @@ func (h *Herdr) applyAgentListRoutes(merged []json.RawMessage, rawNames, fullLiv
 				located[loc] = pane
 			}
 		}
-		h.names, h.located = names, located
+		for loc, entries := range h.locatedEntries {
+			if h.nameRev[loc.name] > startNameSeq && len(entries) > 0 {
+				if locatedEntries == nil {
+					locatedEntries = map[agentLocation][]locatedPane{}
+				}
+				locatedEntries[loc] = append([]locatedPane(nil), entries...)
+			}
+		}
+		h.names, h.located, h.locatedEntries = names, located, locatedEntries
 	} else if partialLive {
 		for name, pane := range h.names {
 			if liveMachines[machineOf(pane)] && h.nameRev[name] <= startNameSeq && livePaneName[pane] != name {
 				delete(h.names, name)
 			}
 		}
-		h.located = located
+		h.located, h.locatedEntries = located, locatedEntries
 	}
 }

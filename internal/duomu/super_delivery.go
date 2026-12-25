@@ -68,7 +68,7 @@ func (sp *Super) unavailableReceiptsLocked(list []*Trigger, reason, pane string)
 		r.State, r.Reason, r.PaneID, r.Finished = "failed", reason, pane, receiptTime()
 		if t.Source == "router" {
 			// Keep the original destination's result while routing the same
-			// trigger back to Collie for follow-up.
+			// trigger back to Duomu for follow-up.
 			r.RoutedBack = true
 			r.Reason += "，已转回 Duomu"
 			t.Targets = replace(t.Targets, r.Target, routerName)
@@ -118,6 +118,23 @@ func (sp *Super) deliveryPrompt(target, bin string, list []*Trigger, lark larkDe
 	return sp.deliveryPromptWithNonce(target, bin, list, lark, fresh, words, "")
 }
 
+// displayTriggerFrom formats a trigger's From field for event headers.
+// Only internal hub/router-originated trigger sources map legacy router aliases
+// ("collie", "router", "duomu") to "Duomu"; worker names (e.g. a worker named
+// "router" or "duomu") and external/webhook senders (e.g. GitHub user "collie")
+// are preserved verbatim.
+func displayTriggerFrom(source, from string) string {
+	if from == "" {
+		return ""
+	}
+	switch source {
+	case "system", "router", taskFollowupSource, inboxDraftResultSource, extFeedbackSource, autoPickSource:
+		return displayRouterActor(from)
+	default:
+		return from
+	}
+}
+
 func (sp *Super) deliveryPromptWithNonce(target, bin string, list []*Trigger, lark larkDelivery, fresh bool, words int, nonce string) string {
 	return sp.deliveryPromptWithTail(target, bin, list, lark, fresh, words, nonce, coldDeliveryTail{})
 }
@@ -151,8 +168,8 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 			b.WriteString(t.Source)
 		} else {
 			fmt.Fprintf(&b, "%s · %s", t.Thread, t.Source)
-			if t.From != "" {
-				fmt.Fprintf(&b, " · from %s", t.From)
+			if from := displayTriggerFrom(t.Source, t.From); from != "" {
+				fmt.Fprintf(&b, " · from %s", from)
 			}
 			if t.Title != "" {
 				fmt.Fprintf(&b, "「%s」", t.Title)
@@ -331,6 +348,11 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 			}
 		}
 	}
+	if t := policy; t.Source == larkSource || t.WatchOriginSource == larkSource {
+		if sp.s != nil && sp.s.ext != nil {
+			lark.instructions = sp.s.ext.larkInstructions()
+		}
+	}
 	if t := policy; t.Source == larkBotSource || t.WatchOriginSource == larkBotSource {
 		botThread := t.Thread
 		if t.WatchOriginSource == larkBotSource && t.WatchOriginThread != "" {
@@ -380,6 +402,26 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 	sp.deliverWithCompact(ctx, target, list, true)
 }
 
+func (sp *Super) warnMissingRouterPane(queued int) {
+	sp.mu.Lock()
+	machine, name := sp.routerOnLocked(), sp.routerAgentLocked()
+	cwd := sp.routerCwd(machine)
+	key := machine + "\x00" + name + "\x00" + cwd
+	if sp.routerMissingPaneWarnKey == key {
+		sp.mu.Unlock()
+		return
+	}
+	sp.routerMissingPaneWarnKey = key
+	sp.mu.Unlock()
+	log.Printf("router delivery skipped: no listed pane for name=%q machine=%q cwd=%q (%d queued trigger(s))", name, machine, cwd, queued)
+}
+
+func (sp *Super) clearMissingRouterPaneWarn() {
+	sp.mu.Lock()
+	sp.routerMissingPaneWarnKey = ""
+	sp.mu.Unlock()
+}
+
 func (sp *Super) deliverWithoutCompact(ctx context.Context, target string, list []*Trigger) {
 	sp.deliverWithCompact(ctx, target, list, false)
 }
@@ -423,7 +465,13 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 		}
 	}
 	if pane == "" || len(list) == 0 {
+		if target == routerName && pane == "" && len(list) > 0 {
+			sp.warnMissingRouterPane(len(list))
+		}
 		return
+	}
+	if target == routerName {
+		sp.clearMissingRouterPaneWarn()
 	}
 	private := list[0].Source == wbAskSource
 	if !private {

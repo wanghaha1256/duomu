@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1621,5 +1622,340 @@ func TestSessionSearchSparseCaseSensitiveBeyondCandidateWindow(t *testing.T) {
 	cancel()
 	if _, _, err := loadSessionSearchStateContext(canceledCtx, sp.db, sessKey); !errors.Is(err, context.Canceled) {
 		t.Fatalf("loadSessionSearchStateContext cancelled err = %v, want context.Canceled", err)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func TestSessionSearchBackfillCompletionLogScope(t *testing.T) {
+	srv, _ := newTestSessionSearchServer(t)
+	projDir := filepath.Join(srv.home, "claude-home", "projects", "backfill-log-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTurn := func(path string, ts time.Time, text string, appendFile bool) {
+		t.Helper()
+		line := fmt.Sprintf(`{"type":"user","cwd":"/projects/demo","timestamp":%q,"message":{"content":%q}}`+"\n",
+			ts.UTC().Format(time.RFC3339), text)
+		flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		if appendFile {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		}
+		f, err := os.OpenFile(path, flags, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(line); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().Add(-time.Minute)
+	sess1 := filepath.Join(projDir, "11111111-1111-1111-1111-000000000001.jsonl")
+	writeTurn(sess1, now, "initial_backfill_marker_one", false)
+
+	var logs syncLogBuffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// 1. Initial backfill pass logs completion once.
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("initial pass unexpectedly requested catch-up")
+	}
+	if !strings.Contains(logs.String(), "search: backfill pass complete discovered=1 updated=1 pending=0") {
+		t.Fatalf("initial backfill completion log missing: %q", logs.String())
+	}
+
+	// 2. Routine incremental update after initial pass stays silent while still indexing.
+	logs.Reset()
+	writeTurn(sess1, now.Add(5*time.Second), "routine_incremental_marker_two", true)
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("routine incremental pass unexpectedly requested catch-up")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("routine incremental pass unexpectedly logged backfill completion: %q", logs.String())
+	}
+	res, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "routine_incremental_marker_two"})
+	if err != nil || len(res.Results) != 1 {
+		t.Fatalf("incremental turn not indexed: len=%d err=%v", len(res.Results), err)
+	}
+
+	// 3. Draining a real pending backlog logs completion again once pending reaches 0.
+	logs.Reset()
+	writeTurn(sess1, now.Add(10*time.Second), "backlog_marker_three", true)
+	sess2 := filepath.Join(projDir, "11111111-1111-1111-1111-000000000002.jsonl")
+	writeTurn(sess2, now.Add(15*time.Second), "backlog_marker_four", false)
+	idx := srv.getSessionIndexer()
+	idx.candCacheMu.Lock()
+	idx.candCacheAt = time.Time{}
+	idx.candCacheMu.Unlock()
+	idx.diskCacheMu.Lock()
+	idx.diskCacheAt = time.Time{}
+	idx.diskCacheMu.Unlock()
+
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, 1); !more {
+		t.Fatalf("capped pass with 2 dirty sessions should leave pending backfill")
+	}
+	if idx.pendingBackfill.Load() == 0 {
+		t.Fatalf("expected non-zero pendingBackfill after capped pass")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("incomplete capped pass unexpectedly logged completion: %q", logs.String())
+	}
+
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, 1); more {
+		t.Fatalf("final catch-up pass should finish pending backfill")
+	}
+	if idx.pendingBackfill.Load() != 0 {
+		t.Fatalf("expected pendingBackfill=0 after catch-up, got %d", idx.pendingBackfill.Load())
+	}
+	if !strings.Contains(logs.String(), "search: backfill pass complete discovered=2 updated=2 pending=0") {
+		t.Fatalf("backlog drain completion log missing: %q", logs.String())
+	}
+
+	// 4. Subsequent incremental pass after backlog drain returns to silent.
+	logs.Reset()
+	writeTurn(sess2, now.Add(20*time.Second), "post_drain_incremental_marker_five", true)
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("post-drain incremental pass unexpectedly requested catch-up")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("post-drain incremental pass unexpectedly logged completion: %q", logs.String())
+	}
+	res2, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "post_drain_incremental_marker_five"})
+	if err != nil || len(res2.Results) != 1 {
+		t.Fatalf("post-drain incremental turn not indexed: len=%d err=%v", len(res2.Results), err)
+	}
+}
+
+func TestSessionSearchBackfillLogsAfterInitialSQLiteFailureRecovery(t *testing.T) {
+	srv, sp := newTestSessionSearchServer(t)
+	projDir := filepath.Join(srv.home, "claude-home", "projects", "backfill-recover-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTurn := func(path string, ts time.Time, text string, appendFile bool) {
+		t.Helper()
+		line := fmt.Sprintf(`{"type":"user","cwd":"/projects/demo","timestamp":%q,"message":{"content":%q}}`+"\n",
+			ts.UTC().Format(time.RFC3339), text)
+		flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		if appendFile {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		}
+		f, err := os.OpenFile(path, flags, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(line); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().Add(-time.Minute)
+	sess1 := filepath.Join(projDir, "22222222-2222-2222-2222-000000000001.jsonl")
+	writeTurn(sess1, now, "sqlite_failure_recovery_marker_one", false)
+
+	var logs syncLogBuffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// 1. First pass encounters a SQLite read failure on search_session_state.
+	if _, err := sp.db.Exec(`ALTER TABLE search_session_state RENAME TO search_session_state_offline`); err != nil {
+		t.Fatal(err)
+	}
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("failed initial pass unexpectedly requested catch-up")
+	}
+	if !strings.Contains(logs.String(), "search: session index ") {
+		t.Fatalf("expected SQLite read error log on failed pass, got: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("failed initial pass unexpectedly logged backfill completion: %q", logs.String())
+	}
+
+	// 2. SQLite recovers; recovery pass indexes all sessions and logs completion.
+	if _, err := sp.db.Exec(`ALTER TABLE search_session_state_offline RENAME TO search_session_state`); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("recovery pass unexpectedly requested catch-up")
+	}
+	if !strings.Contains(logs.String(), "search: backfill pass complete discovered=1 updated=1 pending=0") {
+		t.Fatalf("recovery pass missing backfill completion log: %q", logs.String())
+	}
+	res, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "sqlite_failure_recovery_marker_one"})
+	if err != nil || len(res.Results) != 1 {
+		t.Fatalf("recovered session not indexed: len=%d err=%v", len(res.Results), err)
+	}
+
+	// 3. Subsequent routine incremental update stays silent while still indexing.
+	logs.Reset()
+	writeTurn(sess1, now.Add(5*time.Second), "sqlite_failure_recovery_marker_two", true)
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("incremental pass after recovery unexpectedly requested catch-up")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("incremental pass after recovery unexpectedly logged completion: %q", logs.String())
+	}
+	res2, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "sqlite_failure_recovery_marker_two"})
+	if err != nil || len(res2.Results) != 1 {
+		t.Fatalf("incremental turn after recovery not indexed: len=%d err=%v", len(res2.Results), err)
+	}
+}
+
+func TestSessionSearchBackfillLogsOnCleanPassAfterPartialDiscovery(t *testing.T) {
+	srv, _ := newTestSessionSearchServer(t)
+	projDir := filepath.Join(srv.home, "claude-home", "projects", "partial-discovery-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexRoot := filepath.Join(srv.home, "codex-home")
+	if err := os.MkdirAll(codexRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Placing a regular file at codex-home/sessions forces ENOTDIR so Codex
+	// discovery marks incompleteKinds["codex"]=true on every OS/user.
+	badCodexSessions := filepath.Join(codexRoot, "sessions")
+	if err := os.WriteFile(badCodexSessions, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTurn := func(path string, ts time.Time, text string, appendFile bool) {
+		t.Helper()
+		line := fmt.Sprintf(`{"type":"user","cwd":"/projects/demo","timestamp":%q,"message":{"content":%q}}`+"\n",
+			ts.UTC().Format(time.RFC3339), text)
+		flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		if appendFile {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		}
+		f, err := os.OpenFile(path, flags, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(line); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().Add(-time.Minute)
+	sess1 := filepath.Join(projDir, "33333333-3333-3333-3333-000000000001.jsonl")
+	writeTurn(sess1, now, "partial_discovery_marker_one", false)
+
+	var logs syncLogBuffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// 1. Pass 1 indexes source A (Claude) while source B (Codex) is incomplete.
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("partial discovery pass unexpectedly requested catch-up")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("incomplete cross-source pass unexpectedly logged backfill completion: %q", logs.String())
+	}
+	idx := srv.getSessionIndexer()
+	if !idx.initialPassDone.Load() {
+		t.Fatalf("expected initialPassDone=true after non-yielding pass")
+	}
+	res1, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "partial_discovery_marker_one"})
+	if err != nil || len(res1.Results) != 1 {
+		t.Fatalf("source A session not indexed on partial pass: len=%d err=%v", len(res1.Results), err)
+	}
+
+	// 2. Source B recovers with 0 new sessions (this pass has updated=0):
+	// first clean pass must still log completion for the accumulated updates.
+	if err := os.Remove(badCodexSessions); err != nil {
+		t.Fatal(err)
+	}
+	idx.candCacheMu.Lock()
+	idx.candCacheAt = time.Time{}
+	idx.candCacheMu.Unlock()
+	idx.diskCacheMu.Lock()
+	idx.diskCacheAt = time.Time{}
+	idx.diskCacheMu.Unlock()
+	logs.Reset()
+
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("first clean pass unexpectedly requested catch-up")
+	}
+	if !strings.Contains(logs.String(), "search: backfill pass complete discovered=1 updated=1 pending=0") {
+		t.Fatalf("first clean pass with updated=0 missed accumulated backfill completion log: %q", logs.String())
+	}
+
+	// 3. Subsequent routine incremental update stays silent while still indexing.
+	logs.Reset()
+	writeTurn(sess1, now.Add(5*time.Second), "partial_discovery_marker_two", true)
+	if more := srv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch); more {
+		t.Fatalf("routine incremental pass unexpectedly requested catch-up")
+	}
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("routine incremental pass unexpectedly logged completion: %q", logs.String())
+	}
+	res2, err := srv.SearchSessions(context.Background(), sessionSearchRequest{Query: "partial_discovery_marker_two"})
+	if err != nil || len(res2.Results) != 1 {
+		t.Fatalf("incremental turn not indexed: len=%d err=%v", len(res2.Results), err)
+	}
+
+	// 4. Empty instance with no sessions never logs completion, even after discovery recovers.
+	emptySrv, _ := newTestSessionSearchServer(t)
+	emptyCodexRoot := filepath.Join(emptySrv.home, "codex-home")
+	if err := os.MkdirAll(emptyCodexRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	badEmptyCodex := filepath.Join(emptyCodexRoot, "sessions")
+	if err := os.WriteFile(badEmptyCodex, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	emptySrv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch)
+	if err := os.Remove(badEmptyCodex); err != nil {
+		t.Fatal(err)
+	}
+	emptyIdx := emptySrv.getSessionIndexer()
+	emptyIdx.candCacheMu.Lock()
+	emptyIdx.candCacheAt = time.Time{}
+	emptyIdx.candCacheMu.Unlock()
+	emptyIdx.diskCacheMu.Lock()
+	emptyIdx.diskCacheAt = time.Time{}
+	emptyIdx.diskCacheMu.Unlock()
+	emptySrv.runSessionSearchIndexPassBatch(2*time.Second, false, searchSessionBgCatchupBatch)
+	if strings.Contains(logs.String(), "search: backfill pass complete") {
+		t.Fatalf("empty instance unexpectedly logged backfill completion: %q", logs.String())
 	}
 }

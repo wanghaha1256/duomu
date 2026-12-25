@@ -197,7 +197,7 @@
   const larkOffline = new URLSearchParams(location.search).has("lark-offline");
   // ?lark-pending models a connector still starting (no fault): no reconnect label.
   const larkPending = new URLSearchParams(location.search).has("lark-pending");
-  const endedWorker = { ...workers[0], name: "verify-pagination", task: "补齐订单分页回归用例，核对空页边界", status: "gone", ended: true, pane_id: "", session: "s3", created_at: ago(60 * 23) };
+  const endedWorker = { ...workers[0], name: "verify-pagination", task: "补齐订单分页回归用例，核对空页边界", status: "gone", ended: true, pane_id: "", session: "s3", created_at: ago(60 * 23), ended_at: ago(60 * 20), busy_since: "", report_at: "", last_report: "" };
   const blockedWorker = { name: "codex-1", kind: "codex", task: "确认订单页码越界时的处理方案", thread: "chat:main", pane_id: "w3:p1", workspace_id: "w3", machine: "", created_at: ago(30), status: "blocked" };
   if (workerPreview) {
     workers.push(endedWorker, blockedWorker);
@@ -536,6 +536,7 @@
   }
 
   let failoverProbeUnsupported = failoverQuery.get("failoverProbe") === "unsupported";
+  let failoverResetHint = failoverQuery.get("failoverResetHint") || "";
   function demoFailoverView() {
     if (!failoverDemo) return {};
     const fallback = {
@@ -546,9 +547,13 @@
       same_alias_banner_dismiss: failoverDismissed, ready_dismissed_at: failoverDismissed ? ago(0) : "",
       primary_probe_unsupported: failoverProbeUnsupported,
       primary_cooldown_end: failoverPhase === "primary_ready" ? ago(60) : primaryReset,
+      ...(failoverResetHint ? { reset_hint: failoverResetHint } : {}),
       recovery_entry_id: failoverPhase === "exhausted" ? quotaEntry.id : "", recent_recovery_at: soonestReset,
       first_spare: { id: failoverChain[0].id, number: 1 },
-      slots: failoverChain.map((slot, i) => ({ id: slot.id, status: i === 2 ? "limited" : "healthy", ...(i === 2 ? { cooldown_end: soonestReset } : {}) })),
+      slots: failoverChain.map((slot, i) => ({
+        id: slot.id, kind: slot.kind, machine: slot.machine || "", alias: slot.alias || "", model: slot.model || "",
+        number: i + 1, status: i === 2 ? "limited" : "healthy", ...(i === 2 ? { cooldown_end: soonestReset } : {}),
+      })),
     };
     return { kind: fallback.current.kind, alias: fallback.current.alias, machine: fallback.current.machine, fallback };
   }
@@ -568,9 +573,15 @@
     router: { alive: true, status: routerStatus, human_turn: routerStatus === "working", pane_id: "w1:p1", kind: "claude", context: 23, used: 230000, window: 1000000, effort: "medium", rotate_at: 70, machine: "macbook", alias: "ccl5", ...demoFailoverView() },
     entries, read: readPosition(), pending: computePending(), other_pending: failoverDemo ? [] : computePending(false, false),
     inbox_pending: failoverDemo ? [] : computeInboxPending(), pinned: failoverDemo ? [] : computePinned(),
-    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title, workbench: true, prompt_buttons: promptButtonsExt.setting.enabled, prompt_buttons_rev: demoPromptButtonsState.revision,
+    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title,
+    worker_default: { kind: settings.settings.worker_kind || "claude", machine: settings.settings.worker_machine || "", alias: settings.settings.worker_alias || "", model: settings.settings.worker_model || "" },
+    conv_dispatch: {
+      larkx: { kind: settings.settings.worker_kind || "claude", machine: "", alias: settings.settings.worker_alias || "", model: settings.settings.worker_model || "" },
+      "lark-bot": { kind: settings.settings.worker_kind || "claude", machine: "", alias: settings.settings.worker_alias || "", model: settings.settings.worker_model || "" },
+    },
+    workbench: true, prompt_buttons: promptButtonsExt.setting.enabled, prompt_buttons_rev: demoPromptButtonsState.revision,
     quiet_chat: !!settings.settings.quiet_chat,
-    resource_alerts: failoverDemo ? [] : demoResourceAlerts,
+    resource_alerts: demoResourceAlerts,
     ext_links: { larkx: larkOffline ? "error" : larkPending ? "pending" : "healthy", "lark-bot": larkOffline ? "error" : "healthy" },
     follow: failoverDemo ? null : { next: new Date(new Date().setHours(33, 0, 0, 0)).toISOString(), next_text: "复查首页暗色模式的回归测试" }, // a check-again tomorrow 09:00
   });
@@ -812,13 +823,70 @@
       detail: { source: "闲置会话自动归档", action: "移入归档，不删除会话", basis: "会话状态与同版本自动归档核查记录", raw: "闲置达到设置时限" },
     }),
   ];
-  let demoResourceAlerts = new URLSearchParams(location.search).has("resource-alert") ? [{
-    id: "resource:demo", dismiss_id: "resource:demo", machine_id: "hub", machine: "hub", kind: "resource_critical", severity: "danger",
-    summary: "hub 资源危险（已暂停新派活）", reason: "可用内存 2.1 GiB / 32.0 GiB (6.6%)", since: ago(3),
-  }] : [];
+  const demoAlertSince = (offsetMin) => new Date(Date.UTC(2026, 11, 23, 7, 15 - offsetMin, 0)).toISOString();
+  const demoAllResourceAlerts = () => [
+    {
+      id: "resource:demo", dismiss_id: "resource:demo", machine_id: "hub", machine: "hub", kind: "resource_critical", severity: "danger",
+      summary: "hub 资源危险（已暂停新派活）", reason: "可用内存 2.1 GiB / 32.0 GiB (6.6%)", since: demoAlertSince(3),
+    },
+    {
+      id: "small-model:gw:mini", dismiss_id: "small-model:gw:mini", machine_id: "hub", machine: "hub", kind: "small_model_fail", severity: "danger",
+      summary: "小模型调用失败：gateway-a / fast-mini", reason: "连续失败 3 次（15:18–15:21）", since: demoAlertSince(5),
+    },
+    {
+      id: "cache:hub:router", dismiss_id: "cache:hub:router", machine_id: "hub", machine: "hub", kind: "cache_low", severity: "warn",
+      summary: "Router 会话提示词缓存命中率 14%，连续 20 次低于 80%", reason: "hub；建议手动检查网关或账号", since: demoAlertSince(8),
+    },
+  ];
+  const resourceAlertParam = new URLSearchParams(location.search).get("resource-alert");
+  let demoResourceAlerts = resourceAlertParam === "all"
+    ? demoAllResourceAlerts()
+    : resourceAlertParam !== null
+      ? [demoAllResourceAlerts()[0]]
+      : [];
   window.demoResourceAlerts = (visible) => {
-    demoResourceAlerts = visible ? [{ id: "resource:demo", dismiss_id: "resource:demo", machine_id: "hub", machine: "hub", kind: "resource_critical", severity: "danger", summary: "hub 资源危险（已暂停新派活）", reason: "可用内存 2.1 GiB / 32.0 GiB (6.6%)", since: new Date().toISOString() }] : [];
+    if (Array.isArray(visible)) demoResourceAlerts = visible;
+    else if (visible === "all") demoResourceAlerts = demoAllResourceAlerts();
+    else demoResourceAlerts = visible ? [{ id: "resource:demo", dismiss_id: "resource:demo", machine_id: "hub", machine: "hub", kind: "resource_critical", severity: "danger", summary: "hub 资源危险（已暂停新派活）", reason: "可用内存 2.1 GiB / 32.0 GiB (6.6%)", since: new Date().toISOString() }] : [];
     pushAll();
+  };
+  window.demoFailoverPhase = (phase) => {
+    failoverPhase = phase;
+    failoverGeneration++;
+    pushAll();
+  };
+  window.demoFailoverResetHint = (hint) => {
+    failoverResetHint = String(hint || "");
+    pushAll();
+  };
+  window.demoEmptySuperFrame = () => {
+    for (const s of streams) {
+      if (s.path === "/api/events") s.emit("super", {});
+    }
+  };
+  window.demoSSERestarting = (graceMs = 45000) => {
+    for (const s of streams) {
+      if (s.path === "/api/events") {
+        s.emit("restarting", { reason: "upgrade", grace_ms: graceMs });
+      }
+    }
+  };
+  window.demoSSEDisconnect = () => {
+    for (const s of streams) {
+      if (s.path === "/api/events") {
+        s.readyState = 0;
+        s.onerror?.({});
+      }
+    }
+  };
+  window.demoSSEReconnect = () => {
+    for (const s of streams) {
+      if (s.path === "/api/events") {
+        s.readyState = 1;
+        s.onopen?.({});
+        s.prime();
+      }
+    }
   };
 
   const larkThread = "ext:larkx:oc_1#m2";
@@ -1202,6 +1270,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       ] }, channel: { format: "markdown" } },
     configuration: { type: "object", properties: { region: { type: "string", title: "站点", default: "feishu", enum: ["feishu", "lark"], "x-labels": ["飞书", "Lark（国际版）"] },
       personal_tone: { type: "string", title: "个人口吻", description: "AI 帮回草稿和代你起草飞书消息时参考的个人表达习惯，留空则不额外约束。", default: "", "x-multiline": true, "x-placeholder": "例如：简短直接、少用感叹号、熟人偏口语…" },
+      instructions: { type: "string", title: "附加规则", description: "随飞书请求送入目标助手及对应会话记录，勿填密钥；留空不生效。", default: "", "x-multiline": true, "x-collie-only": true, "x-placeholder": "例如：允许自动处理的范围、答复约定…" },
       self_mention: { type: "boolean", title: "@自己唤起", description: "你在消息里 @ 自己，也算唤起 agent。", default: true, "x-ui-hidden": true },
       group_topics: { type: "boolean", title: "群话题各开对话", description: "群里每个话题各用一段对话。", default: true },
       read_back: { type: "boolean", title: "在 Duomu 里读过的同步为飞书已读", description: "普通会话同步浏览到的位置和「读到这里」。右滑标为已读或点「全部已读」会在飞书读到会话末尾。会改你在飞书上的未读状态。话题群的已读只记在 Duomu。", default: false, "x-read-back": true },
@@ -1713,17 +1782,17 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     { id: "r14", conv: "larkx:oc_5", at: ago(35), sender_name: "林悦", avatar: face("#be123c", "林"), text: "我测了下线上老版本也是这么算的，不影响现有下单和结算主链路。" },
     { id: "r15", conv: "larkx:oc_5", at: ago(28), sender_name: "周涛", avatar: face("#0369a1", "周"), text: "同意，先把复合索引和分页稳定性灰上去，total_count 改动单独走一个 PR。" },
     { id: "r16", conv: "larkx:oc_5", at: ago(22), sender_name: "孙凯", avatar: face("#047857", "孙"), text: "华东一区和华南一区两个 k8s 集群的副本数都确认好了，灰度开关已就绪。" },
-    { id: "receipt-full", conv: "larkx:oc_5", at: ago(21), mine: true, human: true, text: "回滚预案已确认，我会在这里同步灰度结果。" },
-    { id: "receipt-part", conv: "larkx:oc_5", at: ago(18), mine: true, human: true, text: "10% 灰度已开启，先观察 15 分钟。" },
+    { id: "receipt-full", conv: "larkx:oc_5", at: ago(21), mine: true, human: true, can_urgent: true, text: "回滚预案已确认，我会在这里同步灰度结果。" },
+    { id: "receipt-part", conv: "larkx:oc_5", at: ago(18), mine: true, human: true, can_urgent: true, can_recall: true, at_user_ids: ["u_sun", "u_xu", "u_lin"], text: "10% 灰度已开启，先观察 15 分钟。" },
     { id: "r17", conv: "larkx:oc_5", at: ago(15), sender_name: "赵六", avatar: face("#b45309", "赵"), text: "对，那个先不动，等这波稳定后放 v1.4.1。确认下 @你 今晚 20:00 方便一起看下吗？" },
     { id: "r18", conv: "larkx:oc_5", at: ago(7), sender_name: "陈敏", avatar: face("#7c3aed", "陈"), text: "灰度工单审批刚过，我把 10% 流量规则和回滚按钮都贴在值班群置顶了。" },
     { id: "r19", conv: "larkx:oc_5", at: ago(2), sender_name: "陈敏", avatar: face("#7c3aed", "陈"), text: "好的，我先切 10% 流量看看报错率，大家准备好了群里吱一声。" },
-    { id: "receipt-none", conv: "larkx:oc_5", at: ago(1), mine: true, human: true, text: "我把发布记录也补到值班文档了。" },
+    { id: "receipt-none", conv: "larkx:oc_5", at: ago(1), mine: true, human: true, can_urgent: true, can_recall: true, text: "我把发布记录也补到值班文档了。" },
   ];
   inboxMsgs["larkx:oc_2"] = [
-    { id: "l-old-1", conv: "larkx:oc_2", at: ago(25 * 60), mine: true, text: "方案文档补了验收标准，评审前可以先看最后一节。" },
+    { id: "l-old-1", conv: "larkx:oc_2", at: ago(25 * 60), mine: true, can_urgent: true, text: "方案文档补了验收标准，评审前可以先看最后一节。" },
     { id: "l-old-2", conv: "larkx:oc_2", at: ago(25 * 60 - 12), sender_name: "李四", avatar: face("#0f766e", "李"), text: "好，我也把接口测试的结果整理出来。" },
-    { id: "l-old-3", conv: "larkx:oc_2", at: ago(25 * 60 - 20), mine: true, text: "多谢，我会放到评审材料里。" },
+    { id: "l-old-3", conv: "larkx:oc_2", at: ago(25 * 60 - 20), mine: true, can_urgent: true, can_recall: true, text: "多谢，我会放到评审材料里。" },
     { id: "l1", conv: "larkx:oc_2", at: ago(180), sender_name: "李四", avatar: face("#0f766e", "李"), text: "明天的方案评审原定上午 10 点，会议室还没约到。" },
     { id: "l2", conv: "larkx:oc_2", at: ago(1), sender_name: "李四", avatar: face("#0f766e", "李"), text: "明天的评审改到下午了吗" },
   ];
@@ -1915,6 +1984,20 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (method === "POST" && body.settings) { settings.settings = body.settings; pushAll(); }
       return json(settings);
     }
+    if (p === "/api/super/conv/retry-channel" && method === "POST") {
+      const ch = String(body.channel_id || "default");
+      const trig = String(body.trigger_id || "");
+      const wName = String(body.worker || "");
+      const targetWorker = workers.find((x) => x.name === wName || (trig && x.failed_trigger === trig));
+      if (targetWorker) {
+        targetWorker.recovery = "";
+        targetWorker.failed_trigger = "";
+        targetWorker.last_error = "";
+        targetWorker.status = "working";
+        pushAll();
+      }
+      return json({ ok: true, trigger_id: trig, channel_id: ch, channel: ch });
+    }
     if (p.startsWith("/api/super/router/fallback/") && method === "POST") {
       const action = p.split("/").at(-1);
       const pool = body.settings?.router_alias === failoverPrimary.alias;
@@ -1980,6 +2063,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           return json({
             format: "duomu-prompt-buttons",
             version: 1,
+            defaults_version: 2,
             exported_at: new Date().toISOString(),
             preview_engine: demoPromptButtonsState.preview_engine,
             preview_provider_id: demoPromptButtonsState.preview_provider_id,
@@ -2089,9 +2173,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           }
           const seenB = new Set(), seenC = new Set();
           const next = [];
+          const retiredBuiltins = new Set(["reply"]);
           for (const rawItem of cfg.items) {
             const item = JSON.parse(JSON.stringify(rawItem));
             if (item.builtin_id) {
+              if (retiredBuiltins.has(item.builtin_id)) continue;
               if (!defMap.has(item.builtin_id) || seenB.has(item.builtin_id)) return json({ error: `无效或重复的内置 ID: ${item.builtin_id}` }, 400);
               seenB.add(item.builtin_id);
             } else {
@@ -2361,7 +2447,6 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const withWorkers = q.get("workers") === "1";
       const browse = q.get("browse") === "1";
       const taskQ = (q.has("task_q") ? q.get("task_q") : rawQ).trim();
-      const browseTasks = browse && !rawQ && !q.has("task_q");
       const legacyOnly = !browse && !rawQ && !q.has("task_q");
       const lim = Math.min(50, Math.max(1, parseInt(q.get("limit") || "30", 10) || 30));
       const offset = Number(q.get("cursor")) || 0;
@@ -2389,25 +2474,60 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const sn = rawQ ? (snipOf(cleanOne(e, false)) ?? snipOf(cleanOne(e, true))) : snipOf(cleanOne(e, false), []);
         if (sn !== null) hits.push({ id: e.id, role: e.role, at: e.at, snippet: sn });
       }
-      hits.sort((a, b) => new Date(b.at) - new Date(a.at));
+      const idN = (id) => Number(id?.slice(1)) || 0;
+      const taskStatus = (q.get("task_status") || "").trim().toLowerCase();
+      const cmpTimeDesc = (a, b) => globalThis.duomuTime?.compareExact
+        ? globalThis.duomuTime.compareExact(b, a)
+        : (Date.parse(b) || 0) - (Date.parse(a) || 0);
+      hits.sort((a, b) => cmpTimeDesc(a.at, b.at) || idN(b.id) - idN(a.id) || String(b.id).localeCompare(String(a.id)));
+      const latestTime = (...vals) => {
+        let best = "";
+        for (const v of vals) {
+          if (!v) continue;
+          const valid = globalThis.duomuTime?.parseExact ? !!globalThis.duomuTime.parseExact(v) : (Number.isFinite(Date.parse(v)) && Date.parse(v) > 0);
+          if (!valid) continue;
+          if (!best || cmpTimeDesc(best, v) > 0) best = v;
+        }
+        return best;
+      };
+      const matchesTaskStatus = (w, live, ended) => {
+        if (!taskStatus) return true;
+        if (taskStatus === "history") return !!ended;
+        const rawSt = live?.status || w.status;
+        const st = rawSt === "blocked" && (live ? live.quiet_ask : w.quiet_ask) ? "working"
+          : rawSt === "blocked" && (live ? live.ask_muted : w.ask_muted) ? "muted-wait"
+          : (w.recovery && ["idle", "done", "unknown"].includes(rawSt) ? w.recovery : rawSt);
+        const isEnded = !!(w.ended || ended || ["done", "gone", "failed"].includes(st));
+        if (taskStatus === "ended") return isEnded;
+        const isBlocked = !isEnded && (st === "blocked" || st === "muted-wait");
+        if (taskStatus === "blocked") return isBlocked;
+        if (taskStatus === "active") return !isEnded && !isBlocked;
+        return true;
+      };
       const rawTasks = !withWorkers ? [] : workers.flatMap((w) => {
         if (w.conv || (w.thread && w.thread !== "chat:main")) return [];
         if (legacyOnly && !w.ended) return [];
         const live = !w.ended && agents.find((a) => a.pane_id === w.pane_id);
         const ended = w.ended && history.find((h) => h.name === w.name && h.session === w.session);
         if (!live && !ended) return [];
+        if (!matchesTaskStatus(w, live, ended)) return [];
         const title = live?.topic || ended?.title || w.name;
         const brief = [w.name !== title ? w.name : "", w.task].filter(Boolean).join(" · ");
         if (snipOf([title, brief].join(" · "), taskTerms) === null) return [];
         const snippet = snipOf(brief, taskTerms.filter((term) => brief.toLowerCase().includes(term))) || brief.slice(0, 140);
-        return [{ name: w.name, title, snippet, at: (browseTasks || legacyOnly) && ended ? ended.ended : w.created_at, pane_id: live?.pane_id, history_id: ended?.id }];
+        return [{
+          name: w.name,
+          title,
+          snippet,
+          at: latestTime(w.created_at, w.report_at, w.busy_since, w.ended_at, ended?.ended),
+          pane_id: live?.pane_id,
+          history_id: ended?.id,
+        }];
       });
-      const byRecency = (a, b) => new Date(b.at) - new Date(a.at) || a.name.localeCompare(b.name);
-      const tasks = browseTasks
-        ? [...rawTasks.filter((t) => !t.history_id).sort(byRecency).slice(0, 25),
-           ...rawTasks.filter((t) => !!t.history_id).sort(byRecency).slice(0, 25)]
-        : rawTasks.sort(byRecency).slice(0, 50);
-      return json({ query: rawQ, results: hits.slice(offset, offset + lim), total: hits.length, has_more: hits.length > offset + lim, next_cursor: String(offset + lim), workers: tasks });
+      const byRecency = (a, b) => cmpTimeDesc(a.at, b.at) || a.name.localeCompare(b.name);
+      const tasks = rawTasks.sort(byRecency).slice(0, 50);
+      const hasMore = hits.length > offset + lim;
+      return json({ query: rawQ, results: hits.slice(offset, offset + lim), total: hits.length, has_more: hasMore, next_cursor: hasMore ? String(offset + lim) : "", workers: tasks });
     }
     if (p === "/api/super/lark") return json({ ready: true, who: "Alex" });
     if (p === "/api/super/threads/delete" && method === "POST") {
@@ -2427,7 +2547,11 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (p === "/api/super/resource-alert/mute" && method === "POST") {
       const until = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-      demoResourceAlerts = demoResourceAlerts.map((alert) => ({ ...alert, muted_until: until }));
+      demoResourceAlerts = demoResourceAlerts.map((alert) => {
+        const sameMachine = !body.machine_id || alert.machine_id === body.machine_id;
+        const sameKind = !body.kind || alert.kind === body.kind;
+        return sameMachine && sameKind ? { ...alert, muted_until: until } : alert;
+      });
       pushAll();
       return json({ ok: true, muted_until: until });
     }
@@ -2731,7 +2855,15 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (q.get("preview") === "1") return json({ conv, msgs: c.on ? msgs.slice(-8).map(({ text }) => ({ text: text.slice(0, 320) })) : [], local_preview: true });
       const history = c.id === "larkx:oc_5" ? { group_reads: groupReads }
         : c.id === "larkx:oc_2" ? { peer_reads: { "l-old-1": true, "l-old-3": false } } : undefined;
-      return json({ conv, msgs, outbox: {}, history });
+      const lark = c.ext === "larkx" ? {
+        emoji: [
+          { key: "THUMBSUP", label: "赞" }, { key: "HEART", label: "爱心" },
+          { key: "LAUGH", label: "大笑" }, { key: "THANKS", label: "感谢" },
+          { key: "EYES", label: "在看" }, { key: "PARTY", label: "庆祝" },
+        ],
+        recent_emoji: ["THUMBSUP", "HEART", "EYES", "PARTY"],
+      } : undefined;
+      return json({ conv, msgs, outbox: {}, history, ...(lark && { lark }) });
     }
     if (p === "/api/inbox/lark-action" && method === "POST" && body.action === "get_user_profile") {
       const english = body.lang === "en";
@@ -2750,6 +2882,53 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     if (p === "/api/inbox/lark-action" && method === "POST" && body.action === "readers") {
       const counts = body.id === "larkx:oc_5" && Object.hasOwn(groupReads, body.message_id) && groupReads[body.message_id];
       return json(counts ? { group_readers: { read: groupReaders.slice(0, counts.read), unread: groupReaders.slice(counts.read) } } : {});
+    }
+    if (p === "/api/inbox/lark-action" && method === "POST" && body.action === "members") {
+      const c = inboxConvs.find((row) => row.id === body.id && row.ext === "larkx" && row.kind === "group");
+      if (!c) return json({ error: "仅支持飞书群聊查询成员" }, 400);
+      const roster = [
+        { id: "u_sun", name: "孙凯", pinyin: "sunkai sk", recent: true, sms_phone: true },
+        { id: "u_xu", name: "许宁", pinyin: "xuning xn", recent: true, sms_phone: false },
+        { id: "u_lin", name: "林悦", pinyin: "linyue ly", recent: true, sms_phone: true },
+        { id: "u_chen", name: "陈敏", pinyin: "chenmin cm", recent: true, sms_phone: true },
+        { id: "u_zhou", name: "周涛", pinyin: "zhoutao zt", sms_phone: false },
+        { id: "u_zhao", name: "赵六", pinyin: "zhaoliu zl", sms_phone: true },
+        { id: "u_he", name: "何晴", pinyin: "heqing hq", sms_phone: true },
+        { id: "u_long", name: "欧阳明日·发布保障值班工程师", pinyin: "ouyangmingri oymr", sms_phone: true },
+      ];
+      const qStr = String(body.query || "").trim().toLowerCase();
+      const filtered = qStr ? roster.filter((m) => `${m.name} ${m.pinyin} ${m.id}`.toLowerCase().includes(qStr)) : roster;
+      return json({ members: filtered, total: roster.length, can_at_all: true });
+    }
+    if (p === "/api/inbox/lark-action" && method === "POST" && body.action === "urgent_targets") {
+      const c = inboxConvs.find((row) => row.id === body.id && row.ext === "larkx");
+      if (!c) return json({ error: "找不到这个飞书会话" }, 404);
+      if (c.kind === "dm") {
+        return json({ urgent_targets: { kind: "dm", can_urgent: true, read_state_known: true, peer: { id: "u_peer_" + c.chat, name: c.name || c.chat, unread: true, sms_phone: true }, unread_ids: ["u_peer_" + c.chat], read_ids: [] } });
+      }
+      const isAtMsg = body.message_id === "receipt-part";
+      const members = [
+        { id: "u_sun", name: "孙凯", pinyin: "sunkai sk", mentioned: isAtMsg, unread: true, sms_phone: true },
+        { id: "u_xu", name: "许宁", pinyin: "xuning xn", mentioned: isAtMsg, unread: true, sms_phone: false, sms_phone_reason: "setting_off" },
+        { id: "u_lin", name: "林悦", pinyin: "linyue ly", mentioned: isAtMsg, unread: false, sms_phone: true },
+        { id: "u_chen", name: "陈敏", pinyin: "chenmin cm", mentioned: false, unread: true, sms_phone: true },
+        { id: "u_zhou", name: "周涛", pinyin: "zhoutao zt", mentioned: false, unread: true, sms_phone: false, sms_phone_reason: "setting_off" },
+        { id: "u_long", name: "欧阳明日·发布保障值班工程师", pinyin: "ouyangmingri oymr", mentioned: false, unread: true, sms_phone: true },
+        { id: "u_zhao", name: "赵六", pinyin: "zhaoliu zl", mentioned: false, unread: false, sms_phone: true },
+        { id: "u_he", name: "何晴", pinyin: "heqing hq", mentioned: false, unread: false, sms_phone: true },
+      ];
+      return json({
+        urgent_targets: {
+          kind: "group", can_urgent: true, read_state_known: true, members,
+          at_user_ids: isAtMsg ? ["u_sun", "u_xu", "u_lin"] : [],
+          unread_ids: members.filter((m) => m.unread).map((m) => m.id),
+          read_ids: members.filter((m) => !m.unread).map((m) => m.id),
+        },
+      });
+    }
+    if (p === "/api/inbox/lark-action" && method === "POST" && body.action === "urgent") {
+      const uids = Array.isArray(body.user_ids) ? body.user_ids : [];
+      return json({ urgent: { status: "ok", type: body.urgent_type || "app", chatter_ids: uids, skipped_ids: [] } });
     }
     if (p === "/api/inbox/reply" && method === "POST") {
       const c = inboxConvs.find((x) => x.id === body.id);

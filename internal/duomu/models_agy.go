@@ -4,13 +4,25 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	modelErrNotInstalled  = "not_installed"
+	modelErrAuthRequired  = "auth_required"
+	modelErrNetworkError  = "network_error"
+	modelErrCommandFailed = "command_failed"
 )
 
 // Antigravity names a model with its thinking level ("gemini-3.8-flash-high",
@@ -20,10 +32,26 @@ import (
 // Codex's is. settings.json keeps the default by its display name.
 
 var (
-	agyModelRe   = regexp.MustCompile(`^([[:alnum:]][[:alnum:]._-]*)(?:[ ]*\t[ \t]*| {2,})(\S.*)$`)
-	agyModelANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-	agyLevelRe   = regexp.MustCompile(`^(.+)-(` + strings.Join(effortOrder, "|") + `)$`)
-	agyNameRe    = regexp.MustCompile(`^(.+) \((?i:(` + strings.Join(effortOrder, "|") + `))\)$`)
+	agyModelRe         = regexp.MustCompile(`^([[:alnum:]][[:alnum:]._-]*)(?:[ ]*\t[ \t]*| {2,})(\S.*)$`)
+	agyModelANSI       = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	agyLevelRe         = regexp.MustCompile(`^(.+)-(` + strings.Join(effortOrder, "|") + `)$`)
+	agyNameRe          = regexp.MustCompile(`^(.+) \((?i:(` + strings.Join(effortOrder, "|") + `))\)$`)
+	agyProxyHTTP407Re  = regexp.MustCompile(`(?i)\b(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:error|code))?|status(?:\s*_?\s*code)?|code|response)[\s:=]+\(?407\)?\b`)
+	agyConnectStatusRe = regexp.MustCompile(`(?i)\bCONNECT(?:\s+(?:[\w.-]+|\[[\w:.%-]+\]):\d+)?(?:\s*:\s*|\s+)(?:HTTP/\d(?:\.\d)?\s+)?([1-5]\d{2})\b`)
+	// Matches explicit proxy-response / CONNECT-tunnel failure lines (Go
+	// proxyconnect, curl, Node tunnel/undici, Python urllib3) without matching
+	// outbound request headers (e.g. Proxy-Authorization) or proxy config logs
+	// printed alongside a genuine upstream 401/403.
+	agyProxyResponseErrRe = regexp.MustCompile(`(?i)(?:` +
+		`\bproxyconnect\b|` +
+		`\bproxyerror\b|` +
+		`\bproxy-authenticate\b|` +
+		`\bproxy[\s-]+auth(?:entication)?\s+(?:required|failed|error|rejected|invalid)\b|` +
+		`\btunnel(?:ing)?\s+(?:connection|socket)\s*(?::\s*)?(?:401|403|407|forbidden|unauthorized|failed|could not be established)\b|` +
+		`\bconnect\s+tunnel\s+failed\b|` +
+		`\b(?:received\s+http\s+code|http(?:/\d(?:\.\d)?)?\s+(?:code|status)?|status(?:\s*_?\s*code)?)\s*[:=]?\s*(?:401|403|407)\s+from\s+proxy\b|` +
+		`\b(?:error\s+connecting\s+to\s+proxy|cannot\s+connect\s+to\s+proxy|proxy\s+connect\s+(?:aborted|failed|rejected))\b` +
+		`)`)
 )
 
 // agySplit: the model and level an Antigravity model id names ("" when it
@@ -63,31 +91,180 @@ var agyListCache = struct {
 }{}
 
 func agyVariants(ctx context.Context, home string) []ModelOpt {
+	variants, _, _ := probeAgyVariants(ctx, home, nil)
+	return variants
+}
+
+func probeAgyVariants(ctx context.Context, home string, aliasFallback func() map[string]string) ([]ModelOpt, string, string) {
 	bin := findBin("agy", home)
 	if bin == "" {
-		return nil
+		return nil, modelErrNotInstalled, agyModelErrorSummary(modelErrNotInstalled)
 	}
-	out, err := exec.CommandContext(ctx, bin, "models").Output()
+	cmd := exec.CommandContext(ctx, bin, "models")
+	if home != "" {
+		if fi, err := os.Stat(home); err == nil && fi.IsDir() {
+			cmd.Dir = home
+		}
+	}
+	env := buildAgyProbeEnv(ctx, runtime.GOOS, home, asideEnv(os.Environ()), nil, aliasFallback)
+	cmd.Env = setEnvKV(env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	var stdout, stderr cappedBuf
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	var err error
+	if err = cmd.Start(); err == nil {
+		pgid := cmd.Process.Pid
+		defer func() {
+			if pgid > 0 {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		}()
+		err = cmd.Wait()
+	}
+	outStr := stdout.String()
 	if err != nil {
-		return nil
+		code := classifyAgyModelsFailure(ctx, outStr, stderr.String(), err)
+		return nil, code, agyModelErrorSummary(code)
 	}
-	list := parseAgyModels(string(out))
+	list := parseAgyModels(outStr)
 	if len(list) > 0 {
 		agyListCache.Lock()
 		agyListCache.list = list
 		agyListCache.Unlock()
+		return list, "", ""
 	}
-	return list
+	code := classifyAgyModelsFailure(ctx, outStr, stderr.String(), nil)
+	return nil, code, agyModelErrorSummary(code)
+}
+
+func classifyAgyModelsFailure(ctx context.Context, stdout, stderr string, runErr error) string {
+	if errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist) {
+		return modelErrNotInstalled
+	}
+	if ctx.Err() == context.DeadlineExceeded || errors.Is(runErr, context.DeadlineExceeded) {
+		return modelErrNetworkError
+	}
+	combined := stderr + "\n" + stdout
+	lower := strings.ToLower(combined)
+	if isAgyProxyError(combined) {
+		return modelErrNetworkError
+	}
+	if isAgyAuthError(combined) ||
+		strings.Contains(lower, "gnome-keyring") ||
+		strings.Contains(lower, "secret service") ||
+		strings.Contains(lower, "keyring") ||
+		strings.Contains(lower, "keychain") ||
+		strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "please login") ||
+		strings.Contains(lower, "sign in") {
+		return modelErrAuthRequired
+	}
+	for _, needle := range []string{
+		"proxyconnect",
+		"proxy",
+		"dial tcp",
+		"connection refused",
+		"connection reset",
+		"no such host",
+		"network is unreachable",
+		"i/o timeout",
+		"timed out",
+		"timeout",
+		"tls:",
+		"x509:",
+		"econnrefused",
+		"etimedout",
+		"enotfound",
+		"could not resolve",
+		"failed to connect",
+		"unable to connect",
+		"socket hang up",
+		"fetch failed",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(lower, needle) {
+			return modelErrNetworkError
+		}
+	}
+	if strings.TrimSpace(stdout) == "[]" {
+		return modelErrAuthRequired
+	}
+	return modelErrCommandFailed
+}
+
+// isAgyProxyError recognizes proxy-layer / CONNECT-tunnel authentication and
+// rejection errors per line before account auth checks so proxy failures are
+// not misclassified as signed-out credentials, while mixed logs containing
+// proxy config plus a genuine upstream 401/403 still classify as auth_required.
+func isAgyProxyError(combined string) bool {
+	for _, line := range strings.Split(combined, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, m := range agyConnectStatusRe.FindAllStringSubmatch(line, -1) {
+			if m[1][0] != '2' {
+				return true
+			}
+		}
+		if code, ok := extractExplicitHTTPStatus(line); ok && code == http.StatusProxyAuthRequired {
+			return true
+		}
+		if line == "407" || agyProxyHTTP407Re.MatchString(line) || agyProxyResponseErrRe.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// agyModelErrorSummary returns a fixed, credential-free summary for each
+// structured failure code so raw stderr/proxy URLs never cross the API boundary.
+func agyModelErrorSummary(code string) string {
+	switch code {
+	case modelErrNotInstalled:
+		return "未找到对应的 Agent CLI"
+	case modelErrAuthRequired:
+		return "未登录或凭据不可用，请重新登录"
+	case modelErrNetworkError:
+		return "网络或代理连接失败，请检查代理配置"
+	case modelErrCommandFailed:
+		return "模型探测命令执行失败"
+	default:
+		return ""
+	}
 }
 
 func parseAgyModels(out string) []ModelOpt {
 	var list []ModelOpt
 	for _, line := range strings.Split(agyModelANSI.ReplaceAllString(out, ""), "\n") {
 		if m := agyModelRe.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			list = append(list, ModelOpt{ID: m[1], Label: m[2]})
+			id, label := m[1], m[2]
+			if looksLikeAgyDiagnosticLine(id, label) {
+				continue
+			}
+			list = append(list, ModelOpt{ID: id, Label: label})
 		}
 	}
 	return list
+}
+
+func looksLikeAgyDiagnosticLine(id, label string) bool {
+	lowerID := strings.ToLower(id)
+	switch lowerID {
+	case "error", "err", "fatal", "warn", "warning", "panic", "traceback":
+		return true
+	}
+	lowerLabel := strings.ToLower(label)
+	return strings.Contains(label, "://") ||
+		strings.Contains(lowerLabel, "bearer ") ||
+		strings.Contains(lowerLabel, "ya29.")
 }
 
 // agyKnownVariants: the list as last asked, without asking.
@@ -127,9 +304,16 @@ func agyDefault(home string, list []ModelOpt) string {
 }
 
 func (s *Server) agyModels(ctx context.Context, info *ModelInfo) bool {
-	variants := agyVariants(ctx, s.home)
+	variants, errCode, errMsg := probeAgyVariants(ctx, s.home, func() map[string]string {
+		return s.agyAliasProxyEnv(ctx)
+	})
 	s.fillAgyModels(info, variants)
-	return len(variants) > 0
+	if len(variants) == 0 {
+		info.ErrorCode = errCode
+		info.Error = errMsg
+		return false
+	}
+	return true
 }
 
 func (s *Server) fillAgyModels(info *ModelInfo, variants []ModelOpt) {

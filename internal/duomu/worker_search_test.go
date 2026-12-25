@@ -113,7 +113,7 @@ func TestWorkerSearchSnippetWithEmptyBrief(t *testing.T) {
 	}
 }
 
-func TestSuperSearchBrowseOrdersActiveBeforeNewerEndedAndPagesMessages(t *testing.T) {
+func TestSuperSearchBrowseOrdersByTimeAcrossLiveAndEndedAndPagesMessages(t *testing.T) {
 	sp, _, call := newPendingTestEnv(t)
 	now := time.Now()
 	history.Lock()
@@ -171,8 +171,8 @@ func TestSuperSearchBrowseOrdersActiveBeforeNewerEndedAndPagesMessages(t *testin
 	if strings.Contains(page1.Results[0].Snippet, "**") || !strings.Contains(page1.Results[0].Snippet, "最新回复") {
 		t.Fatalf("browse snippet should be cleaned plain text: %q", page1.Results[0].Snippet)
 	}
-	if len(page1.Workers) != 2 || page1.Workers[0].PaneID != "pane-live" || page1.Workers[1].HistoryID != "h-newer" {
-		t.Fatalf("browse must order live workers before newer archived workers: %+v", page1.Workers)
+	if len(page1.Workers) != 2 || page1.Workers[0].HistoryID != "h-newer" || page1.Workers[1].PaneID != "pane-live" {
+		t.Fatalf("browse must order workers purely by timestamp desc (newer archived before older live): %+v", page1.Workers)
 	}
 
 	page2 := get("q=&workers=1&browse=1&limit=1&cursor=" + url.QueryEscape(page1.NextCursor))
@@ -204,7 +204,7 @@ func TestBrowseChatUsesEntriesThreadIndexWithoutTempBTree(t *testing.T) {
 	}
 	sp.mu.Unlock()
 
-	rows, err := sp.db.Query("EXPLAIN QUERY PLAN "+browseEntriesThreadSQL, mainThread, int64(1<<62), 10)
+	rows, err := sp.db.Query("EXPLAIN QUERY PLAN "+browseEntriesThreadSQL, mainThread, int64(1<<62), int64(1<<62), 10)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN failed: %v", err)
 	}
@@ -219,8 +219,8 @@ func TestBrowseChatUsesEntriesThreadIndexWithoutTempBTree(t *testing.T) {
 		plans = append(plans, detail)
 	}
 	joined := strings.Join(plans, "\n")
-	if !strings.Contains(joined, "entries_search_thread_n") || strings.Contains(joined, "TEMP B-TREE") || strings.Contains(joined, "SCAN ") {
-		t.Fatalf("browse query must use partial index entries_search_thread_n without temp B-tree or scan:\n%s", joined)
+	if !strings.Contains(joined, "entries_search_thread_at_n") || strings.Contains(joined, "TEMP B-TREE") || strings.Contains(joined, "SCAN ") {
+		t.Fatalf("browse query must use partial index entries_search_thread_at_n without temp B-tree or scan:\n%s", joined)
 	}
 
 	p1, err := sp.BrowseChat(mainThread, 2, "")
@@ -296,15 +296,16 @@ func TestBrowseChatSparseEventHeavyThreadUsesPartialIndex(t *testing.T) {
 	}
 }
 
-func TestSuperSearchBrowsePreservesArchivedWithFiftyActiveWorkers(t *testing.T) {
+func TestSuperSearchBrowseMixesLiveAndArchivedByGlobalRecency(t *testing.T) {
 	sp, _, call := newPendingTestEnv(t)
 	now := time.Now()
 	history.Lock()
 	oldList, oldLoaded := history.list, history.loaded
 	history.loaded = true
 	history.list = []*Ended{
-		{ID: "h-remote-1", Name: "archived-one", Title: "远端归档任务", Machine: "node-b", Session: "s-arch-1", Kind: "claude", Ended: now.Add(-time.Minute)},
-		{ID: "h-remote-2", Name: "archived-two", Title: "远端归档任务二", Machine: "node-b", Session: "s-arch-2", Kind: "claude", Ended: now.Add(-2 * time.Minute)},
+		{ID: "h-newest", Name: "archived-newest", Title: "最新归档任务", Machine: "node-b", Session: "s-arch-1", Kind: "claude", Ended: now.Add(-1500 * time.Millisecond)},
+		{ID: "h-middle", Name: "archived-middle", Title: "中间归档任务", Machine: "node-b", Session: "s-arch-2", Kind: "claude", Ended: now.Add(-20 * time.Second)},
+		{ID: "h-oldest", Name: "archived-oldest", Title: "更早归档任务", Machine: "node-b", Session: "s-arch-3", Kind: "claude", Ended: now.Add(-2 * time.Hour)},
 	}
 	history.Unlock()
 	t.Cleanup(func() {
@@ -314,7 +315,7 @@ func TestSuperSearchBrowsePreservesArchivedWithFiftyActiveWorkers(t *testing.T) 
 	})
 
 	sp.mu.Lock()
-	sp.st.Workers = make(map[string]*Worker, 57)
+	sp.st.Workers = make(map[string]*Worker, 58)
 	for i := 0; i < 55; i++ {
 		name := "live-worker-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26)))
 		sp.st.Workers[name] = &Worker{
@@ -322,13 +323,17 @@ func TestSuperSearchBrowsePreservesArchivedWithFiftyActiveWorkers(t *testing.T) 
 			Kind: "codex", CreatedAt: now.Add(-time.Duration(i) * time.Second), Thread: mainThread,
 		}
 	}
-	sp.st.Workers["archived-one"] = &Worker{
-		Name: "archived-one", Task: "已归档任务一", Machine: "node-b", Session: "s-arch-1",
+	sp.st.Workers["archived-newest"] = &Worker{
+		Name: "archived-newest", Task: "已归档最新", Machine: "node-b", Session: "s-arch-1",
 		Kind: "claude", Ended: true, CreatedAt: now.Add(-time.Hour), Thread: mainThread,
 	}
-	sp.st.Workers["archived-two"] = &Worker{
-		Name: "archived-two", Task: "已归档任务二", Machine: "node-b", Session: "s-arch-2",
+	sp.st.Workers["archived-middle"] = &Worker{
+		Name: "archived-middle", Task: "已归档中间", Machine: "node-b", Session: "s-arch-2",
 		Kind: "claude", Ended: true, CreatedAt: now.Add(-2 * time.Hour), Thread: mainThread,
+	}
+	sp.st.Workers["archived-oldest"] = &Worker{
+		Name: "archived-oldest", Task: "已归档最旧", Machine: "node-b", Session: "s-arch-3",
+		Kind: "claude", Ended: true, CreatedAt: now.Add(-3 * time.Hour), Thread: mainThread,
 	}
 	sp.mu.Unlock()
 
@@ -340,18 +345,410 @@ func TestSuperSearchBrowsePreservesArchivedWithFiftyActiveWorkers(t *testing.T) 
 	if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	liveCount, archCount := 0, 0
-	for _, w := range got.Workers {
-		if w.HistoryID != "" {
-			archCount++
-		} else {
-			liveCount++
+	if len(got.Workers) != maxSearchLimit {
+		t.Fatalf("browse=1 returned %d workers, want %d", len(got.Workers), maxSearchLimit)
+	}
+	// Global recency must interleave archived-newest between live-aa (0s)/live-ab (1s) and live-ac (2s),
+	// without per-group truncation pushing newer live workers out for 2h-old archived-oldest.
+	if got.Workers[0].Name != "live-worker-aa" || got.Workers[1].Name != "live-worker-ab" || got.Workers[2].Name != "archived-newest" {
+		t.Fatalf("top 3 workers = [%s, %s, %s], want [live-worker-aa, live-worker-ab, archived-newest]",
+			got.Workers[0].Name, got.Workers[1].Name, got.Workers[2].Name)
+	}
+	for i := 1; i < len(got.Workers); i++ {
+		if got.Workers[i].At.After(got.Workers[i-1].At) {
+			t.Fatalf("workers not monotonically descending at %d: %v after %v", i, got.Workers[i].At, got.Workers[i-1].At)
+		}
+		if got.Workers[i].Name == "archived-oldest" {
+			t.Fatalf("2h-old archived worker should not displace fresher workers under global time cap")
 		}
 	}
-	if liveCount == 0 || archCount != 2 {
-		t.Fatalf("browse=1 with 55 live workers returned live=%d archived=%d, want live>0 and archived=2", liveCount, archCount)
+}
+
+func TestWorkerSearchUsesLatestActivityTimeAndHandlesZeroTimestamps(t *testing.T) {
+	sp, _, call := newPendingTestEnv(t)
+	now := time.Now().Truncate(time.Second)
+	history.Lock()
+	oldList, oldLoaded := history.list, history.loaded
+	history.loaded = true
+	history.list = []*Ended{
+		{ID: "h-recent-end", Name: "ended-recent", Title: "同步任务回归", Session: "s-end", Kind: "claude", Ended: now.Add(-2 * time.Minute)},
 	}
-	if len(got.Workers) > maxSearchLimit {
-		t.Fatalf("browse=1 returned %d workers > maxSearchLimit %d", len(got.Workers), maxSearchLimit)
+	history.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list, history.loaded = oldList, oldLoaded
+		history.Unlock()
+	})
+
+	sp.mu.Lock()
+	sp.st.Workers = map[string]*Worker{
+		"live-reported": {
+			Name: "live-reported", Task: "同步任务回报", PaneID: "pane-rep", Session: "s-rep",
+			Kind: "codex", CreatedAt: now.Add(-2 * time.Hour), ReportAt: now.Add(-1 * time.Minute), Thread: mainThread,
+		},
+		"ended-recent": {
+			Name: "ended-recent", Task: "同步任务结束", Session: "s-end",
+			Kind: "claude", Ended: true, CreatedAt: now.Add(-4 * time.Hour), Thread: mainThread,
+		},
+		"live-zero-ts": {
+			Name: "live-zero-ts", Task: "同步任务无时间", PaneID: "pane-zero", Session: "s-zero",
+			Kind: "codex", Thread: mainThread,
+		},
+		"tie-b": {
+			Name: "tie-b", Task: "同步任务同秒B", PaneID: "pane-tb", Session: "s-tb",
+			Kind: "codex", CreatedAt: now.Add(-5 * time.Minute), Thread: mainThread,
+		},
+		"tie-a": {
+			Name: "tie-a", Task: "同步任务同秒A", PaneID: "pane-ta", Session: "s-ta",
+			Kind: "codex", CreatedAt: now.Add(-5 * time.Minute), Thread: mainThread,
+		},
+	}
+	sp.mu.Unlock()
+
+	r := call(http.MethodGet, "/api/super/search?q="+url.QueryEscape("同步任务")+"&workers=1", nil)
+	if r.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
+	}
+	var got SearchResult
+	if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, w := range got.Workers {
+		names = append(names, w.Name)
+	}
+	want := []string{"live-reported", "ended-recent", "tie-a", "tie-b", "live-zero-ts"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("query worker order = %v, want %v (hits=%+v)", names, want, got.Workers)
+	}
+	if !got.Workers[0].At.Equal(now.Add(-1 * time.Minute)) {
+		t.Fatalf("live-reported At = %v, want ReportAt %v", got.Workers[0].At, now.Add(-1*time.Minute))
+	}
+	if !got.Workers[1].At.Equal(now.Add(-2 * time.Minute)) {
+		t.Fatalf("ended-recent At = %v, want Ended %v", got.Workers[1].At, now.Add(-2*time.Minute))
+	}
+	if !got.Workers[4].At.IsZero() {
+		t.Fatalf("live-zero-ts At = %v, want zero time last", got.Workers[4].At)
+	}
+}
+
+func TestSuperSearchLooseCJKChatPreservesGlobalDescendingTimeAcrossPages(t *testing.T) {
+	sp, _, call := newPendingTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	sp.mu.Lock()
+	sp.st.Entries = []*Entry{
+		// Older entry has much higher BM25 frequency + topic match for loose CJK bigrams "甲乙" / "丙丁",
+		// while newer entries match fewer occurrences. Under scope=chat, chronological DESC must win.
+		{ID: "e1", Role: "collie", Thread: mainThread, Topic: "甲乙 丙丁", Text: "甲乙 甲乙 甲乙 丙丁 丙丁 甲乙 丙丁 旧高相关", At: now.Add(-60 * 24 * time.Hour)},
+		{ID: "e2", Role: "user", Thread: mainThread, Text: "甲乙 中间时间消息", At: now.Add(-5 * time.Minute)},
+		{ID: "e3", Role: "collie", Thread: mainThread, Text: "丙丁 最新时间消息", At: now.Add(-1 * time.Minute)},
+	}
+	sp.dirty = true
+	sp.mu.Unlock()
+	sp.flush()
+
+	fetch := func(cursor string) SearchResult {
+		t.Helper()
+		u := "/api/super/search?q=" + url.QueryEscape("甲乙丙丁") + "&limit=1"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		r := call(http.MethodGet, u, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", u, r.Code, r.Body.String())
+		}
+		var out SearchResult
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	p1 := fetch("")
+	if len(p1.Results) != 1 || p1.Results[0].ID != "e3" || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("loose CJK page1 = %+v, want e3 with cursor", p1)
+	}
+	// Insert a newer matching message between page 1 and page 2: keyset cursor must not duplicate e3 or reverse time.
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries, &Entry{ID: "e4", Role: "user", Thread: mainThread, Text: "甲乙 翻页期间新消息", At: now})
+	sp.dirty = true
+	sp.mu.Unlock()
+	sp.flush()
+
+	p2 := fetch(p1.NextCursor)
+	if len(p2.Results) != 1 || p2.Results[0].ID != "e2" || !p2.HasMore || p2.NextCursor == "" {
+		t.Fatalf("loose CJK page2 = %+v, want e2 with cursor", p2)
+	}
+	p3 := fetch(p2.NextCursor)
+	if len(p3.Results) != 1 || p3.Results[0].ID != "e1" || p3.HasMore {
+		t.Fatalf("loose CJK page3 = %+v, want e1 with hasMore=false", p3)
+	}
+}
+
+func TestBrowseChatOrdersByTimeDescendingEvenWhenEntryIDsOutOfOrder(t *testing.T) {
+	sp, _, _ := newPendingTestEnv(t)
+	base := time.Now().UTC().Truncate(time.Second)
+	sp.mu.Lock()
+	sp.st.Entries = []*Entry{
+		{ID: "e1", Role: "user", Thread: mainThread, Text: "ID最小但时间最新", At: base.Add(-1 * time.Minute)},
+		{ID: "e2", Role: "collie", Thread: mainThread, Text: "时间最旧", At: base.Add(-5 * time.Minute)},
+		{ID: "e3", Role: "user", Thread: mainThread, Text: "同秒最早", At: base.Add(-2 * time.Minute)},
+		{ID: "e4", Role: "collie", Thread: mainThread, Text: "同秒500ms", At: base.Add(-2*time.Minute + 500*time.Millisecond)},
+		{ID: "e5", Role: "user", Thread: mainThread, Text: "同秒100ms但ID最大", At: base.Add(-2*time.Minute + 100*time.Millisecond)},
+	}
+	sp.dirty = true
+	sp.mu.Unlock()
+	sp.flush()
+
+	var got []string
+	var times []time.Time
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		res, err := sp.BrowseChat(mainThread, 2, cursor)
+		if err != nil {
+			t.Fatalf("BrowseChat page %d: %v", page, err)
+		}
+		for _, hit := range res.Results {
+			got = append(got, hit.ID)
+			times = append(times, hit.At)
+		}
+		if !res.HasMore {
+			break
+		}
+		if res.NextCursor == "" {
+			t.Fatalf("page %d hasMore=true without cursor", page)
+		}
+		cursor = res.NextCursor
+	}
+	want := []string{"e1", "e4", "e5", "e3", "e2"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("BrowseChat cross-page order = %v, want %v", got, want)
+	}
+	for i := 1; i < len(times); i++ {
+		if times[i].After(times[i-1]) {
+			t.Fatalf("BrowseChat time reversal at %d: %v after %v", i, times[i], times[i-1])
+		}
+	}
+}
+
+func TestSuperSearchTaskStatusFilterBeforeTruncation(t *testing.T) {
+	sp, _, call := newPendingTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	history.Lock()
+	oldList, oldLoaded := history.list, history.loaded
+	history.loaded = true
+	history.list = []*Ended{
+		{ID: "h-arch-1", Name: "arch-one", Title: "归档任务一", Machine: "node-b", Session: "s-arch-1", Kind: "claude", Ended: now.Add(-2 * time.Hour)},
+		{ID: "h-arch-2", Name: "arch-two", Title: "归档任务二", Machine: "node-b", Session: "s-arch-2", Kind: "claude", Ended: now.Add(-3 * time.Hour)},
+	}
+	history.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list, history.loaded = oldList, oldLoaded
+		history.Unlock()
+	})
+
+	sp.mu.Lock()
+	sp.st.Workers = make(map[string]*Worker, 58)
+	for i := 0; i < 55; i++ {
+		name := "live-active-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26)))
+		sp.st.Workers[name] = &Worker{
+			Name: name, Task: "近期活跃任务", PaneID: "pane-" + name, Session: "s-" + name,
+			Kind: "codex", Status: "working", CreatedAt: now.Add(-time.Hour),
+			ReportAt: now.Add(-time.Duration(i+1) * time.Second), Thread: mainThread,
+		}
+	}
+	sp.st.Workers["blocked-old"] = &Worker{
+		Name: "blocked-old", Task: "老的待确认任务", PaneID: "pane-blocked", Session: "s-blocked",
+		Kind: "codex", Status: "blocked", CreatedAt: now.Add(-4 * time.Hour), Thread: mainThread,
+	}
+	sp.st.Entries = []*Entry{
+		{
+			ID: "e-blocked-ask", Role: "collie", Thread: mainThread, At: now.Add(-4 * time.Hour),
+			Ask: &DialogAsk{Pane: "pane-blocked", Sig: "sig-blocked-old"},
+		},
+	}
+	sp.st.Workers["arch-one"] = &Worker{
+		Name: "arch-one", Task: "归档回归一", Machine: "node-b", Session: "s-arch-1",
+		Kind: "claude", Ended: true, CreatedAt: now.Add(-5 * time.Hour), Thread: mainThread,
+	}
+	sp.st.Workers["arch-two"] = &Worker{
+		Name: "arch-two", Task: "归档回归二", Machine: "node-b", Session: "s-arch-2",
+		Kind: "claude", Ended: true, CreatedAt: now.Add(-6 * time.Hour), Thread: mainThread,
+	}
+	sp.mu.Unlock()
+
+	queryWorkers := func(raw string) []WorkerSearchHit {
+		t.Helper()
+		r := call(http.MethodGet, "/api/super/search?"+raw, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET /api/super/search?%s = %d: %s", raw, r.Code, r.Body.String())
+		}
+		var out SearchResult
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Workers
+	}
+
+	archived := queryWorkers("q=&workers=1&task_q=&task_status=history")
+	if len(archived) != 2 || archived[0].HistoryID != "h-arch-1" || archived[1].HistoryID != "h-arch-2" {
+		t.Fatalf("task_status=history squeezed out by 55 active workers: got %+v", archived)
+	}
+	ended := queryWorkers("q=&workers=1&task_q=&task_status=ended")
+	if len(ended) != 2 || ended[0].HistoryID != "h-arch-1" || ended[1].HistoryID != "h-arch-2" {
+		t.Fatalf("task_status=ended squeezed out by 55 active workers: got %+v", ended)
+	}
+	blocked := queryWorkers("q=&workers=1&task_q=&task_status=blocked")
+	if len(blocked) != 1 || blocked[0].Name != "blocked-old" {
+		t.Fatalf("task_status=blocked squeezed out by 55 active workers: got %+v", blocked)
+	}
+}
+
+func TestSuperSearchSubMillisecondOrderAcrossBrowseAndQueryPages(t *testing.T) {
+	sp, _, call := newPendingTestEnv(t)
+	base := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	// Same millisecond: e2 has larger n=2 but earlier (+100µs), e1 has smaller n=1 but newer (+900µs).
+	sp.mu.Lock()
+	sp.st.Entries = []*Entry{
+		{ID: "e1", Role: "user", Thread: mainThread, Text: "微秒精度回归 新消息九百", At: base.Add(900 * time.Microsecond)},
+		{ID: "e2", Role: "collie", Thread: mainThread, Text: "微秒精度回归 旧消息一百", At: base.Add(100 * time.Microsecond)},
+	}
+	sp.dirty = true
+	sp.mu.Unlock()
+	sp.flush()
+
+	fetch := func(raw string) SearchResult {
+		t.Helper()
+		r := call(http.MethodGet, "/api/super/search?"+raw, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET /api/super/search?%s = %d: %s", raw, r.Code, r.Body.String())
+		}
+		var out SearchResult
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Empty browse: page 1 must return +900µs (e1), page 2 must return +100µs (e2).
+	b1 := fetch("q=&browse=1&limit=1")
+	if len(b1.Results) != 1 || b1.Results[0].ID != "e1" || !b1.HasMore || b1.NextCursor == "" {
+		t.Fatalf("browse sub-ms page1 = %+v, want e1 (+900us) with cursor", b1)
+	}
+	b2 := fetch("q=&browse=1&limit=1&cursor=" + url.QueryEscape(b1.NextCursor))
+	if len(b2.Results) != 1 || b2.Results[0].ID != "e2" || b2.HasMore {
+		t.Fatalf("browse sub-ms page2 = %+v, want e2 (+100us) with hasMore=false", b2)
+	}
+
+	// Keyword search: page 1 must return +900µs (e1), page 2 must return +100µs (e2).
+	q1 := fetch("q=" + url.QueryEscape("微秒精度回归") + "&limit=1")
+	if len(q1.Results) != 1 || q1.Results[0].ID != "e1" || !q1.HasMore || q1.NextCursor == "" {
+		t.Fatalf("query sub-ms page1 = %+v, want e1 (+900us) with cursor", q1)
+	}
+	q2 := fetch("q=" + url.QueryEscape("微秒精度回归") + "&limit=1&cursor=" + url.QueryEscape(q1.NextCursor))
+	if len(q2.Results) != 1 || q2.Results[0].ID != "e2" || q2.HasMore {
+		t.Fatalf("query sub-ms page2 = %+v, want e2 (+100us) with hasMore=false", q2)
+	}
+}
+
+func TestSuperSearchActiveStatusIncludesQuietAskWorkerBodyKeyword(t *testing.T) {
+	sp, _, call := newPendingTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sp.mu.Lock()
+	sp.st.Workers = map[string]*Worker{
+		"quiet-ask-worker": {
+			Name:      "quiet-ask-worker",
+			Task:      "排查静默确认专属正文关键词",
+			PaneID:    "pane-quiet-1",
+			Session:   "s-quiet-1",
+			Kind:      "codex",
+			Status:    "blocked",
+			CreatedAt: now.Add(-10 * time.Minute),
+			Thread:    mainThread,
+		},
+		"defer-ask-worker": {
+			Name:      "defer-ask-worker",
+			Task:      "排查延迟静默专属正文关键词",
+			PaneID:    "pane-defer-1",
+			Session:   "s-defer-1",
+			Kind:      "codex",
+			Status:    "blocked",
+			CreatedAt: now.Add(-10 * time.Minute),
+			Thread:    mainThread,
+		},
+		"human-ask-worker": {
+			Name:      "human-ask-worker",
+			Task:      "排查人工确认专属正文关键词",
+			PaneID:    "pane-human-1",
+			Session:   "s-human-1",
+			Kind:      "codex",
+			Status:    "blocked",
+			CreatedAt: now.Add(-10 * time.Minute),
+			Thread:    mainThread,
+		},
+	}
+	sp.st.Entries = []*Entry{
+		{
+			ID:     "e1",
+			Role:   "collie",
+			Thread: mainThread,
+			At:     now.Add(-1 * time.Minute),
+			Ask: &DialogAsk{
+				Pane:       "pane-quiet-1",
+				Sig:        "sig-quiet-1",
+				GraceUntil: now.Add(time.Minute),
+			},
+		},
+		{
+			ID:     "e2",
+			Role:   "collie",
+			Thread: mainThread,
+			At:     now.Add(-1 * time.Minute),
+			Ask: &DialogAsk{
+				Pane: "pane-human-1",
+				Sig:  "sig-human-1",
+			},
+		},
+	}
+	sp.mu.Unlock()
+
+	queryWorkers := func(raw string) []WorkerSearchHit {
+		t.Helper()
+		r := call(http.MethodGet, "/api/super/search?"+raw, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET /api/super/search?%s = %d: %s", raw, r.Code, r.Body.String())
+		}
+		var out SearchResult
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Workers
+	}
+
+	// Without status filter, body keyword finds the quiet-ask worker.
+	unfiltered := queryWorkers("q=&workers=1&task_q=" + url.QueryEscape("静默确认专属正文关键词"))
+	if len(unfiltered) != 1 || unfiltered[0].Name != "quiet-ask-worker" {
+		t.Fatalf("unfiltered body query = %+v, want [quiet-ask-worker]", unfiltered)
+	}
+	// With task_status=active, quiet-ask worker must match snapshot's "working"/active bucket.
+	active := queryWorkers("q=&workers=1&task_q=" + url.QueryEscape("静默确认专属正文关键词") + "&task_status=active")
+	if len(active) != 1 || active[0].Name != "quiet-ask-worker" {
+		t.Fatalf("task_status=active missed quiet-ask worker: got %+v", active)
+	}
+	// Bypass worker blocked without an explicit human ask yet is also quiet_ask=true in snapshot.
+	activeDefer := queryWorkers("q=&workers=1&task_q=" + url.QueryEscape("延迟静默专属正文关键词") + "&task_status=active")
+	if len(activeDefer) != 1 || activeDefer[0].Name != "defer-ask-worker" {
+		t.Fatalf("task_status=active missed defer-ask worker: got %+v", activeDefer)
+	}
+	// With task_status=blocked, quiet-ask worker must NOT appear, while human-blocked worker MUST appear.
+	blockedQuiet := queryWorkers("q=&workers=1&task_q=" + url.QueryEscape("静默确认专属正文关键词") + "&task_status=blocked")
+	if len(blockedQuiet) != 0 {
+		t.Fatalf("task_status=blocked should exclude quiet-ask worker: got %+v", blockedQuiet)
+	}
+	blockedHuman := queryWorkers("q=&workers=1&task_q=" + url.QueryEscape("人工确认专属正文关键词") + "&task_status=blocked")
+	if len(blockedHuman) != 1 || blockedHuman[0].Name != "human-ask-worker" {
+		t.Fatalf("task_status=blocked missed human-blocked worker: got %+v", blockedHuman)
 	}
 }

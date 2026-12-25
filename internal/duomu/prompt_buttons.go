@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	promptButtonsConfigVersion  = 1
-	promptButtonsExportFormat   = "duomu-prompt-buttons"
+	promptButtonsConfigVersion   = 1
+	promptButtonsDefaultsVersion = 2
+	promptButtonsExportFormat    = "duomu-prompt-buttons"
 	promptButtonsConfigFilename = "prompt-buttons.json"
 	maxCustomPromptButtons      = 32
 	maxPromptButtonLabelRunes   = 60
@@ -110,6 +111,7 @@ type PromptButtonConfig struct {
 // disk at ~/.duomu/prompt-buttons.json.
 type PromptButtonsConfig struct {
 	Version           int                  `json:"version"`
+	DefaultsVersion   int                  `json:"defaults_version,omitempty"`
 	Revision          uint64               `json:"revision"`
 	PreviewEngine     string               `json:"preview_engine,omitempty"`      // "" (router) | "small-model"
 	PreviewProviderID string               `json:"preview_provider_id,omitempty"` // optional small-model provider id
@@ -122,6 +124,7 @@ type PromptButtonsConfig struct {
 type promptButtonsImportPayload struct {
 	Format            string                `json:"format"`
 	Version           int                   `json:"version"`
+	DefaultsVersion   int                   `json:"defaults_version,omitempty"`
 	PreviewEngine     string                `json:"preview_engine,omitempty"`
 	PreviewProviderID string                `json:"preview_provider_id,omitempty"`
 	PreviewModel      string                `json:"preview_model,omitempty"`
@@ -192,6 +195,221 @@ type promptButtonsState struct {
 
 const promptPlanMarker = "<!-- duomu:plan.ready -->"
 
+var retiredBuiltinPromptButtons = map[string]bool{
+	"reply": true,
+}
+
+type legacyBuiltinDefault struct {
+	rank int
+	mode string
+}
+
+var legacyBuiltinDefaults = map[string]legacyBuiltinDefault{
+	"continue":  {rank: 5, mode: "draft"},
+	"plan":      {rank: 10},
+	"summary":   {rank: 20, mode: "draft"},
+	"diff":      {rank: 30},
+	"debug":     {rank: 40},
+	"plain":     {rank: 50},
+	"explain":   {rank: 55},
+	"translate": {rank: 60},
+	"compare":   {rank: 70},
+	"review":    {rank: 80},
+	"start":     {rank: 90},
+	"edit":      {rank: 110, mode: "fill"},
+	"code":      {rank: 120},
+	"tasks":     {rank: 140},
+	"pr":        {rank: 150},
+}
+
+const legacyDefaultEditPrompt = "请只针对引用的这一段进行修改，要求：{{?修改要求}}。\n" +
+	"注意：\n" +
+	"1. 严格保持其余上下文和风格不变，不要顺手重构未提及的部分；\n" +
+	"2. 修改后简要说明改了哪里以及为什么这样改。"
+
+func isLegacyDefaultEditFields(fields []PromptButtonField) bool {
+	if len(fields) == 0 {
+		return true
+	}
+	return len(fields) == 1 &&
+		fields[0].Name == "修改要求" &&
+		(fields[0].Type == "" || fields[0].Type == "text") &&
+		!fields[0].Optional &&
+		fields[0].Default == "" &&
+		len(fields[0].Options) == 0
+}
+
+func promptButtonMatchesLegacyDefaultContent(ov, def PromptButtonConfig, legacy legacyBuiltinDefault) bool {
+	cmpOv := clonePromptButton(ov)
+	cmpOv.Enabled = def.Enabled
+	cmpOv.Rank = def.Rank
+	cmpOv.Prompt = strings.TrimSpace(cmpOv.Prompt)
+	cmpOv.PromptSingle = strings.TrimSpace(cmpOv.PromptSingle)
+	if cmpOv.PromptSingle == "" && def.PromptSingle != "" {
+		cmpOv.PromptSingle = def.PromptSingle
+	}
+	if cmpOv.Mounts.Inbox == "reply" {
+		cmpOv.Mounts.Inbox = "ai"
+	}
+
+	want := clonePromptButton(def)
+	if legacy.mode != "" {
+		want.Mode = legacy.mode
+	}
+	if def.BuiltinID == "edit" {
+		want.Prompt = legacyDefaultEditPrompt
+		if isLegacyDefaultEditFields(cmpOv.Fields) {
+			cmpOv.Fields = nil
+			want.Fields = nil
+		}
+	}
+	return promptButtonsEqualContent(cmpOv, want)
+}
+
+// migratePromptButtonsConfig upgrades legacy configs (DefaultsVersion < 2) once
+// without ever relying on rank heuristics for v2+ configs. Once DefaultsVersion
+// reaches promptButtonsDefaultsVersion, user reorders and explicit mode edits
+// (e.g. summary at rank=20 with mode="draft") are never altered.
+func migratePromptButtonsConfig(cfg PromptButtonsConfig) PromptButtonsConfig {
+	out := clonePromptButtonsConfig(cfg)
+	if out.DefaultsVersion >= promptButtonsDefaultsVersion {
+		if len(out.Items) > 0 {
+			out.Items = slices.DeleteFunc(out.Items, func(it PromptButtonConfig) bool {
+				return retiredBuiltinPromptButtons[strings.TrimSpace(it.BuiltinID)]
+			})
+		}
+		return out
+	}
+
+	defaults := defaultPromptButtons()
+	defaultsOn := out.DefaultsEnabled == nil || *out.DefaultsEnabled
+	defByID := make(map[string]PromptButtonConfig, len(defaults))
+	for _, d := range defaults {
+		defByID[d.BuiltinID] = d
+	}
+
+	overrideByBuiltin := make(map[string]PromptButtonConfig, len(defaults))
+	var custom []PromptButtonConfig
+	for _, item := range out.Items {
+		bid := strings.TrimSpace(item.BuiltinID)
+		if bid != "" {
+			if retiredBuiltinPromptButtons[bid] {
+				continue
+			}
+			if _, ok := defByID[bid]; ok {
+				overrideByBuiltin[bid] = item
+			}
+			continue
+		}
+		custom = append(custom, item)
+	}
+
+	// Any non-identity reorder in legacy v0/v1 moves at least one built-in to a
+	// rank that matches neither its legacy default rank nor its new v2 default rank.
+	hasLegacyReorder := false
+	for bid, ov := range overrideByBuiltin {
+		def := defByID[bid]
+		legacy, ok := legacyBuiltinDefaults[bid]
+		if !ok || ov.Rank <= 0 {
+			continue
+		}
+		if ov.Rank != legacy.rank && ov.Rank != def.Rank {
+			hasLegacyReorder = true
+			break
+		}
+	}
+
+	// Migrate untouched legacy built-in content/mode (edit, continue, summary).
+	for bid, ov := range overrideByBuiltin {
+		def := defByID[bid]
+		legacy, hasLegacy := legacyBuiltinDefaults[bid]
+		if bid == "edit" &&
+			strings.TrimSpace(ov.Prompt) == legacyDefaultEditPrompt &&
+			ov.Mode == "fill" &&
+			isLegacyDefaultEditFields(ov.Fields) {
+			ov.Prompt = def.Prompt
+			ov.Mode = def.Mode
+			ov.Fields = nil
+		}
+		if hasLegacy && legacy.mode != "" && ov.Mode == legacy.mode &&
+			promptButtonMatchesLegacyDefaultContent(ov, def, legacy) {
+			ov.Mode = def.Mode
+		}
+		overrideByBuiltin[bid] = ov
+	}
+
+	nextItems := make([]PromptButtonConfig, 0, len(overrideByBuiltin)+len(custom))
+	if !hasLegacyReorder {
+		for _, def := range defaults {
+			ov, ok := overrideByBuiltin[def.BuiltinID]
+			if !ok {
+				continue
+			}
+			if legacy, hasLegacy := legacyBuiltinDefaults[def.BuiltinID]; hasLegacy && (ov.Rank == 0 || ov.Rank == legacy.rank) {
+				ov.Rank = def.Rank
+			}
+			nextItems = append(nextItems, ov)
+		}
+	} else {
+		type legacyEntry struct {
+			def      PromptButtonConfig
+			ov       PromptButtonConfig
+			hasOv    bool
+			sortRank int
+		}
+		entries := make([]legacyEntry, 0, len(defaults))
+		for _, def := range defaults {
+			ov, hasOv := overrideByBuiltin[def.BuiltinID]
+			sortRank := def.Rank
+			if legacy, ok := legacyBuiltinDefaults[def.BuiltinID]; ok {
+				sortRank = legacy.rank
+			}
+			if hasOv && ov.Rank > 0 {
+				sortRank = ov.Rank
+			}
+			entries = append(entries, legacyEntry{
+				def:      def,
+				ov:       ov,
+				hasOv:    hasOv,
+				sortRank: sortRank,
+			})
+		}
+		slices.SortStableFunc(entries, func(a, b legacyEntry) int {
+			if a.sortRank != b.sortRank {
+				if a.sortRank < b.sortRank {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.def.BuiltinID, b.def.BuiltinID)
+		})
+		for i, e := range entries {
+			newRank := (i + 1) * 10
+			var item PromptButtonConfig
+			if e.hasOv {
+				item = e.ov
+			} else {
+				item = clonePromptButton(e.def)
+				if !defaultsOn {
+					item.Enabled = false
+				}
+			}
+			item.ID = e.def.BuiltinID
+			item.BuiltinID = e.def.BuiltinID
+			item.Builtin = true
+			item.Rank = newRank
+			if !e.hasOv && newRank == e.def.Rank {
+				continue
+			}
+			nextItems = append(nextItems, item)
+		}
+	}
+	nextItems = append(nextItems, custom...)
+	out.Items = nextItems
+	out.DefaultsVersion = promptButtonsDefaultsVersion
+	return out
+}
+
 func isComposerDock(dock string) bool {
 	switch dock {
 	case "top", "tools", "left", "right":
@@ -207,13 +425,13 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "continue",
 			BuiltinID: "continue",
 			Enabled:   true,
-			Rank:      5,
+			Rank:      10,
 			Label:     "是的，继续",
 			LabelEn:   "Yes, continue",
 			Prompt:    "是的，继续",
 			Icon:      "play",
 			Tone:      "analysis",
-			Mode:      "draft",
+			Mode:      "send",
 			Mounts:    PromptButtonMounts{Dock: "top"},
 			Builtin:   true,
 		},
@@ -221,7 +439,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "plan",
 			BuiltinID: "plan",
 			Enabled:   true,
-			Rank:      10,
+			Rank:      20,
 			Label:     "拆方案",
 			LabelEn:   "Break down a plan",
 			Prompt: "请围绕「{{?目标}}」先做只读调研并给出可落地的分步方案：\n" +
@@ -245,7 +463,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "summary",
 			BuiltinID: "summary",
 			Enabled:   true,
-			Rank:      20,
+			Rank:      30,
 			Label:     "总结进展",
 			LabelEn:   "Summarize progress",
 			Prompt: "请仅依据当前主会话已有记录和已验证结果，用 Duomu 富文本块做一次「多件事并行」进展汇报（今天做了什么、进展如何、什么在排队、有什么卡点），不同事项不要混成一段：\n" +
@@ -263,7 +481,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 				"6. 缺少证据的内容标为「待确认」，保留准确的代码/模块/命令名；只读回复，不要改动文件。",
 			Icon:    "layout-list",
 			Tone:    "analysis",
-			Mode:    "draft",
+			Mode:    "send",
 			Mounts:  PromptButtonMounts{Dock: "top"},
 			Follow:  "brief.ready",
 			Builtin: true,
@@ -272,7 +490,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "diff",
 			BuiltinID: "diff",
 			Enabled:   true,
-			Rank:      30,
+			Rank:      40,
 			Label:     "看改动风险",
 			LabelEn:   "Review change risks",
 			Prompt: "请只读检查当前工作区的未提交改动（git status / git diff），输出一份简短审查摘要：\n" +
@@ -290,7 +508,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "debug",
 			BuiltinID: "debug",
 			Enabled:   true,
-			Rank:      40,
+			Rank:      50,
 			Label:     "排查失败",
 			LabelEn:   "Investigate failure",
 			Prompt: "请只读分析刚才任务失败的根因：\n" +
@@ -308,7 +526,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "plain",
 			BuiltinID: "plain",
 			Enabled:   true,
-			Rank:      50,
+			Rank:      60,
 			Label:     "大白话重讲",
 			LabelEn:   "Explain in plain language",
 			Prompt: "请把这条回复用好懂、直接的大白话重新讲一遍：\n" +
@@ -326,7 +544,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "explain",
 			BuiltinID: "explain",
 			Enabled:   true,
-			Rank:      55,
+			Rank:      70,
 			Label:     "解释这段",
 			LabelEn:   "Explain selection",
 			Prompt: "请结合技术或业务语境，用清晰直白的语言解释选中的这段内容：\n" +
@@ -344,7 +562,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "translate",
 			BuiltinID: "translate",
 			Enabled:   true,
-			Rank:      60,
+			Rank:      80,
 			Label:     "翻译",
 			LabelEn:   "Translate",
 			Prompt: "请直接翻译这段内容（自动判定语言：原文以中文为主则译为自然地道的英文；原文以英文或其他外语为主则译为自然准确的简体中文）：\n" +
@@ -361,7 +579,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "compare",
 			BuiltinID: "compare",
 			Enabled:   true,
-			Rank:      70,
+			Rank:      90,
 			Label:     "对比方案",
 			LabelEn:   "Compare options",
 			Prompt: "请基于目标消息或选中内容中提到的多个备选方案，在独立预览中整理一份 Duomu 原生 RichText 对比方案（只分析，不要修改文件）：\n" +
@@ -379,7 +597,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "review",
 			BuiltinID: "review",
 			Enabled:   true,
-			Rank:      80,
+			Rank:      100,
 			Label:     "挑刺复核",
 			LabelEn:   "Critique the answer",
 			Prompt: "请站在挑刺评审的角度复核刚才这条回复：\n" +
@@ -397,7 +615,7 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "start",
 			BuiltinID: "start",
 			Enabled:   true,
-			Rank:      90,
+			Rank:      110,
 			Label:     "按此开工",
 			LabelEn:   "Start from this plan",
 			Prompt: "确认按这份方案开始执行：\n" +
@@ -416,27 +634,21 @@ func defaultPromptButtons() []PromptButtonConfig {
 			ID:        "edit",
 			BuiltinID: "edit",
 			Enabled:   true,
-			Rank:      110,
+			Rank:      120,
 			Label:     "只改这一段",
 			LabelEn:   "Edit only this passage",
-			Prompt: "请只针对引用的这一段进行修改，要求：{{?修改要求}}。\n" +
-				"注意：\n" +
-				"1. 严格保持其余上下文和风格不变，不要顺手重构未提及的部分；\n" +
-				"2. 修改后简要说明改了哪里以及为什么这样改。",
-			Icon:   "pen-line",
-			Tone:   "language",
-			Mode:   "fill",
-			Mounts: PromptButtonMounts{Dock: "none", Selection: true, SelectionIn: []string{"chat", "file"}},
-			Fields: []PromptButtonField{
-				{Name: "修改要求", Type: "text"},
-			},
-			Builtin: true,
+			Prompt:    "只改这一段",
+			Icon:      "pen-line",
+			Tone:      "language",
+			Mode:      "draft",
+			Mounts:    PromptButtonMounts{Dock: "none", Selection: true, SelectionIn: []string{"chat", "file"}},
+			Builtin:   true,
 		},
 		{
 			ID:        "code",
 			BuiltinID: "code",
 			Enabled:   true,
-			Rank:      120,
+			Rank:      130,
 			Label:     "查代码与命令风险",
 			LabelEn:   "Review code and command risks",
 			Prompt: "请只读检查这段代码或命令的潜在风险：\n" +
@@ -447,29 +659,6 @@ func defaultPromptButtons() []PromptButtonConfig {
 			Tone:    "review",
 			Mode:    "preview",
 			Mounts:  PromptButtonMounts{Dock: "none", Code: true},
-			Builtin: true,
-		},
-		{
-			ID:        "reply",
-			BuiltinID: "reply",
-			Enabled:   true,
-			Rank:      130,
-			Label:     "拟回复草稿",
-			LabelEn:   "Draft a reply",
-			Prompt: "请根据选中的外部消息，以我的口吻用「{{?语气}}」的风格起草一条可直接发送的回复草稿：\n" +
-				"1. 先直接回应对方最关心的问题或结论，再写清下一步；\n" +
-				"2. 若缺少关键信息，代我提出 1 个具体明确的反问；\n" +
-				"3. 严禁擅自承诺未确认的排期、指标或结论，也不要带 AI 腔和多余客套；\n" +
-				"4. 只输出回复正文，绝不代发。\n" +
-				"我的核心意思（选填）：{{?我的核心意思}}",
-			Icon:   "message-square-reply",
-			Tone:   "language",
-			Mode:   "preview",
-			Mounts: PromptButtonMounts{Dock: "none", Selection: true, SelectionIn: []string{"doc", "inbox"}, Inbox: "ai"},
-			Fields: []PromptButtonField{
-				{Name: "语气", Type: "select", Options: []string{"自然简洁", "正式礼貌", "友好委婉", "坚定拒绝"}, Default: "自然简洁"},
-				{Name: "我的核心意思", Type: "textarea", Optional: true},
-			},
 			Builtin: true,
 		},
 		{
@@ -940,7 +1129,10 @@ func (s *Server) ensurePromptButtonsLoadedLocked() *promptButtonsState {
 	}
 	st := &promptButtonsState{
 		loaded: true,
-		cfg:    PromptButtonsConfig{Version: promptButtonsConfigVersion},
+		cfg: PromptButtonsConfig{
+			Version:         promptButtonsConfigVersion,
+			DefaultsVersion: promptButtonsDefaultsVersion,
+		},
 	}
 	if p := s.promptButtonsFilePath(); p != "" {
 		data, err := os.ReadFile(p)
@@ -950,7 +1142,7 @@ func (s *Server) ensurePromptButtonsLoadedLocked() *promptButtonsState {
 				if parsed.Version == 0 {
 					parsed.Version = promptButtonsConfigVersion
 				}
-				st.cfg = parsed
+				st.cfg = migratePromptButtonsConfig(parsed)
 			} else {
 				log.Printf("prompt-buttons: parse %s: %v", p, jerr)
 				st.loadErr = "本地配置文件格式损坏，已按默认配置运行；请先导入备份或还原默认后再修改"
@@ -970,9 +1162,14 @@ func (s *Server) loadPromptButtonsLocked() PromptButtonsConfig {
 
 func (s *Server) savePromptButtonsLocked(cfg PromptButtonsConfig) error {
 	cfg.Version = promptButtonsConfigVersion
+	cfg.DefaultsVersion = promptButtonsDefaultsVersion
 	cfg.Revision++
 	if cfg.Items == nil {
 		cfg.Items = []PromptButtonConfig{}
+	} else {
+		cfg.Items = slices.DeleteFunc(slices.Clone(cfg.Items), func(it PromptButtonConfig) bool {
+			return retiredBuiltinPromptButtons[strings.TrimSpace(it.BuiltinID)]
+		})
 	}
 	if p := s.promptButtonsFilePath(); p != "" {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -1027,6 +1224,7 @@ func (s *Server) promptButtonsPreviewPrefs() promptButtonsPreviewPrefs {
 }
 
 func mergePromptButtons(cfg PromptButtonsConfig) (merged []PromptButtonConfig, defaults []PromptButtonConfig, customCount int) {
+	cfg = migratePromptButtonsConfig(cfg)
 	defaults = defaultPromptButtons()
 	defaultsOn := cfg.DefaultsEnabled == nil || *cfg.DefaultsEnabled
 
@@ -1170,13 +1368,17 @@ func (s *Server) superPromptButtonsGet(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.Query().Get("export") == "1" {
-		items := cfg.Items
-		if items == nil {
-			items = []PromptButtonConfig{}
+		items := make([]PromptButtonConfig, 0, len(cfg.Items))
+		for _, it := range cfg.Items {
+			if retiredBuiltinPromptButtons[strings.TrimSpace(it.BuiltinID)] {
+				continue
+			}
+			items = append(items, it)
 		}
 		exportPayload := map[string]any{
 			"format":              promptButtonsExportFormat,
 			"version":             promptButtonsConfigVersion,
+			"defaults_version":    promptButtonsDefaultsVersion,
 			"exported_at":         time.Now().UTC().Format(time.RFC3339),
 			"preview_engine":      cfg.PreviewEngine,
 			"preview_provider_id": cfg.PreviewProviderID,
@@ -1471,7 +1673,11 @@ func (s *Server) superPromptButtonsPost(w http.ResponseWriter, r *http.Request) 
 			in.BuiltinID = builtinID
 			in.ID = builtinID
 			if in.Rank == 0 {
-				in.Rank = def.Rank
+				if idx := slices.IndexFunc(cfg.Items, func(it PromptButtonConfig) bool { return it.BuiltinID == builtinID }); idx >= 0 && cfg.Items[idx].Rank > 0 {
+					in.Rank = cfg.Items[idx].Rank
+				} else {
+					in.Rank = def.Rank
+				}
 			}
 			if in.LabelEn == "" {
 				in.LabelEn = def.LabelEn
@@ -1668,6 +1874,9 @@ func (s *Server) superPromptButtonsPost(w http.ResponseWriter, r *http.Request) 
 			rawItem.ID = strings.TrimSpace(rawItem.ID)
 			isBuiltin := rawItem.BuiltinID != ""
 			if isBuiltin {
+				if retiredBuiltinPromptButtons[rawItem.BuiltinID] {
+					continue
+				}
 				if _, ok := defaultMap[rawItem.BuiltinID]; !ok {
 					mutErr = fmt.Errorf("第 %d 项引用了未知的内置预设 ID %q", i+1, rawItem.BuiltinID)
 					break
@@ -1717,6 +1926,15 @@ func (s *Server) superPromptButtonsPost(w http.ResponseWriter, r *http.Request) 
 		}
 		if mutErr != nil {
 			break
+		}
+		if inCfg.DefaultsVersion < promptButtonsDefaultsVersion {
+			migrated := migratePromptButtonsConfig(PromptButtonsConfig{
+				Version:         inCfg.Version,
+				DefaultsVersion: inCfg.DefaultsVersion,
+				DefaultsEnabled: inCfg.DefaultsEnabled,
+				Items:           nextItems,
+			})
+			nextItems = migrated.Items
 		}
 		cfg.PreviewEngine = inCfg.PreviewEngine
 		cfg.PreviewProviderID = strings.TrimSpace(inCfg.PreviewProviderID)

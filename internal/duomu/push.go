@@ -40,8 +40,10 @@ type pushNote struct {
 	Choices []string          `json:"choices,omitempty"`
 	// Shown even with a page in front of you: the settings page's test,
 	// pressed with that page open.
-	Always    bool   `json:"always,omitempty"`
-	dialogSig string // set after reading a non-worker dialog
+	Always         bool       `json:"always,omitempty"`
+	dialog         *pushedAsk // set after reading a non-worker dialog
+	routerDialog   bool       // set when dialog belongs to the Router pane
+	routerAgyQuota bool       // set when dialog is an AGY Router quota-exhaustion prompt
 }
 
 // pushResult is how a subscription's latest push went. The hub keeps no
@@ -60,23 +62,25 @@ type webPush struct {
 	mu   sync.Mutex
 	subs map[string]*pushSub   // by endpoint
 	last map[string]pushResult // by endpoint
-	// Dialogs in sessions that aren't Collie's workers (theirs are entries):
+	// Dialogs in sessions that aren't Duomu's workers (theirs are entries):
 	// what each pane was at the last look, the ones that have since stopped on
 	// a dialog, and the dialog each last notified about.
 	status  map[string]string
 	dialogs map[string]time.Time
-	pushed  map[string]pushedAsk
+	pushed  map[string]*pushedAsk
 }
 
 type pushedAsk struct {
-	sig string
-	at  time.Time
+	sig       string
+	at        time.Time
+	attempted bool // at least one transport has taken the note for delivery
+	deferred  bool // Router failover took ownership before either transport sent
 }
 
 const (
 	pushTitle = "Duomu"
 	// pushSettle: a dialog waits this long before it is pushed, so one that
-	// Collie answers itself (a folder trust prompt) never reaches you.
+	// Duomu answers itself (a folder trust prompt) never reaches you.
 	pushSettle = 3 * time.Second
 	// pushRepeatWindow: the same dialog back this soon after its push
 	// (a status flicker) was already notified.
@@ -86,7 +90,7 @@ const (
 
 func newWebPush(db *sql.DB) (*webPush, error) {
 	wp := &webPush{db: db, client: &http.Client{Timeout: pushTimeout}, subs: map[string]*pushSub{}, last: map[string]pushResult{},
-		status: map[string]string{}, dialogs: map[string]time.Time{}, pushed: map[string]pushedAsk{}}
+		status: map[string]string{}, dialogs: map[string]time.Time{}, pushed: map[string]*pushedAsk{}}
 	var raw string
 	switch err := db.QueryRow(`SELECT v FROM kv WHERE k='vapid'`).Scan(&raw); {
 	case err == nil:
@@ -286,6 +290,11 @@ func (wp *webPush) watchForAnswered(list []Agent, notify bool, answered map[stri
 			delete(wp.dialogs, p) // answered, or gone, before it went out
 		}
 	}
+	for pane, dialog := range wp.pushed {
+		if dialog.deferred && next[pane] != "blocked" {
+			delete(wp.pushed, pane)
+		}
+	}
 }
 
 func (wp *webPush) blockedPanes() []string {
@@ -335,30 +344,32 @@ func (wp *webPush) takeDialogs() []string {
 	return out
 }
 
-// repeat reports whether the dialog sig on pane was just pushed, and if not,
-// records that it is being pushed now.
-func (wp *webPush) repeat(pane, sig string) bool {
+// reserveDialog deduplicates queued and recently delivered dialogs. A deferred
+// reservation can be replaced after the current screen has been read again.
+func (wp *webPush) reserveDialog(pane, sig string, routerAgyQuota bool) *pushedAsk {
 	wp.mu.Lock()
 	defer wp.mu.Unlock()
-	if p, ok := wp.pushed[pane]; ok && sig != "" && p.sig == sig && time.Since(p.at) < pushRepeatWindow {
-		return true
+	if p := wp.pushed[pane]; p != nil {
+		if p.deferred {
+			if !routerAgyQuota || sig != p.sig {
+				if sig != "" {
+					delete(wp.pushed, pane) // the screen now shows a different dialog
+				}
+				return nil
+			}
+		} else if sig != "" && p.sig == sig && time.Since(p.at) < pushRepeatWindow {
+			return nil
+		}
 	}
 	for k, p := range wp.pushed {
-		if time.Since(p.at) > pushRepeatWindow {
+		if !p.deferred && time.Since(p.at) > pushRepeatWindow {
 			delete(wp.pushed, k)
 		}
 	}
-	wp.pushed[pane] = pushedAsk{sig, time.Now()}
-	return false
-}
-
-// dialogStillPending is the final check for dialog notes that waited
-// behind earlier network sends after the screen was read.
-func (wp *webPush) dialogStillPending(pane, sig string) bool {
-	wp.mu.Lock()
-	defer wp.mu.Unlock()
-	p, notified := wp.pushed[pane]
-	return notified && p.sig == sig && wp.status[pane] == "blocked"
+	p := &pushedAsk{sig: sig, at: time.Now()}
+	wp.pushed[pane] = p
+	delete(wp.dialogs, pane)
+	return p
 }
 
 // answered: you answered pane's dialog (a notification's button, the page's
@@ -450,11 +461,6 @@ func (sp *Super) dialogNotes(ctx context.Context, panes []string) []pushNote {
 	}
 	skip := map[string]bool{}
 	sp.mu.Lock()
-	failoverEnabled := sp.st.Settings.RouterFailover.Enabled
-	switchingOldPane := ""
-	if failoverEnabled && sp.routerFallback.Intent != nil && sp.routerFallback.Intent.State != coldSwitchAwaitingReceipt {
-		switchingOldPane = sp.routerFallback.Intent.OldPane
-	}
 	for _, pane := range panes {
 		skip[pane] = pane == sp.privateAskPane || sp.workerByPaneLocked(pane) != ""
 	}
@@ -462,35 +468,83 @@ func (sp *Super) dialogNotes(ctx context.Context, panes []string) []pushNote {
 	var out []pushNote
 	for _, pane := range panes {
 		v, ok := views[pane]
-		if !ok || v.Status != "blocked" || skip[pane] || (v.IsRouter && switchingOldPane != "" && pane == switchingOldPane) {
+		if !ok || v.Status != "blocked" || skip[pane] {
 			continue
 		}
 		var choices []string
 		sig := ""
+		isRouterAgyQuota := false
 		if screen, err := sp.s.herdr.ReadAsk(ctx, pane); err != nil {
 			log.Printf("push: reading %s's dialog: %v", pane, err)
 		} else if a, ok := visibleApproval(screen); ok {
-			if v.IsRouter && failoverEnabled && externalKinds[v.Kind] == "agy" {
-				if _, isQuota := agyQuotaExhaustedDialog(a); isQuota {
-					continue
-				}
+			if v.IsRouter && externalKinds[v.Kind] == "agy" {
+				_, isRouterAgyQuota = agyQuotaExhaustedDialog(a)
 			}
 			choices, sig = choiceLabels(a), askSig(a)
 		}
 		sp.mu.Lock()
-		muted := sp.suppressAskNotifyLocked(pane, sig)
+		muted := (v.IsRouter && sp.routerSwitchingOldPaneLocked(pane)) ||
+			(isRouterAgyQuota && sp.suppressRouterQuotaDialogPushLocked(pane)) ||
+			sp.suppressAskNotifyLocked(pane, sig)
+		var dialog *pushedAsk
+		if !muted {
+			dialog = sp.push.reserveDialog(pane, sig, isRouterAgyQuota)
+		}
 		sp.mu.Unlock()
-		if muted || sp.push.repeat(pane, sig) {
+		if dialog == nil {
 			continue
 		}
 		n := notice{task: sp.s.sessionTitle(v), options: choices}
-		p := pushNote{Title: pushTitle, Body: n.line(), Tag: pane, Hash: "#/d/pane/" + url.PathEscape(pane), dialogSig: sig}
+		p := pushNote{
+			Title:          pushTitle,
+			Body:           n.line(),
+			Tag:            pane,
+			Hash:           "#/d/pane/" + url.PathEscape(pane),
+			dialog:         dialog,
+			routerDialog:   v.IsRouter,
+			routerAgyQuota: isRouterAgyQuota,
+		}
 		if len(choices) > 0 {
 			p.Choices, p.Answer = choices, map[string]string{"pane": pane, "sig": sig}
 		}
 		out = append(out, p)
 	}
 	return out
+}
+
+// routerSwitchingOldPaneLocked reports whether failover is actively tearing
+// down pane as the old Router pane of an in-flight cold switch. While paused,
+// tickRouterFallback does not advance the switch, so pushes must not be dropped.
+func (sp *Super) routerSwitchingOldPaneLocked(pane string) bool {
+	if !sp.st.Settings.RouterFailover.Enabled || sp.st.Settings.Paused {
+		return false
+	}
+	intent := sp.routerFallback.Intent
+	return intent != nil && intent.State != coldSwitchAwaitingReceipt && intent.OldPane == pane
+}
+
+// suppressRouterQuotaDialogPushLocked reports whether Router failover owns an
+// Antigravity quota-exhaustion dialog on pane (ready to take over, actively
+// probing/switching, or already exhausted with a recovery decision card). When
+// failover is disabled or blocked by a protection window (paused, handover,
+// dream, manual switch, etc.), return false so the push still reaches the user.
+func (sp *Super) suppressRouterQuotaDialogPushLocked(pane string) bool {
+	if !sp.st.Settings.RouterFailover.Enabled {
+		return false
+	}
+	if sp.routerCanHandleQuotaDialogLocked(pane) {
+		return true
+	}
+	if sp.routerFallback.Phase == fallbackExhausted {
+		return true
+	}
+	if sp.st.Settings.Paused {
+		return false
+	}
+	if sp.routerFallback.CascadeProbe && (sp.routerFallback.CascadePane == "" || sp.routerFallback.CascadePane == pane) {
+		return true
+	}
+	return sp.routerSwitchingOldPaneLocked(pane)
 }
 
 // autoNameRe: a handle herdr made up ("claude-2"), which says nothing

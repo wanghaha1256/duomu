@@ -25,7 +25,12 @@ duomuApp.register(function* (shared) {
     get handleInboxToolbar() { return handleInboxToolbar; },
   };
 
-  const openDocLink = window.duomuInboxDocs?.bind((...args) => (0, shared.api)(...args), markInboxReminderUsed, (...args) => (0, shared.toast)(...args));
+  const openDocLink = window.duomuInboxDocs?.bind(
+    (...args) => (0, shared.api)(...args),
+    markInboxReminderUsed,
+    (...args) => (0, shared.toast)(...args),
+    () => typeof shared.syncPromptButtons === "function" && shared.syncPromptButtons(),
+  );
 
   let inboxOpenSeq = 0;
   function openInboxConv(id, pushStep = true, preview = false) {
@@ -35,11 +40,14 @@ duomuApp.register(function* (shared) {
     shared.inboxPreviewSelection = preview;
     const prevConv = shared.inboxList.forOpen(shared.inboxList.present(autoData.inbox)?.convs?.find((x) => x.id === id));
     const hadUnread = prevConv?.unread > 0 ? prevConv.unread : 0;
-    const switching = id !== shared.inboxCur;
+    const prevId = shared.inboxCur;
+    const switching = id !== prevId;
     shared.inboxCur = id;
     shared.inboxCfgOpen = false;
     shared.inboxSentBanner = "";
     if (switching) {
+      if (prevId) globalThis.duomuInboxMention?.clear?.(prevId);
+      globalThis.duomuInboxMention?.clear?.(id);
       shared.inboxJumpBack = null;
       const cached = shared.inboxDetails.get(id), previous = cached?.detail.conv;
       // Both endpoints expose the same conversation fields. Use the entire
@@ -79,6 +87,7 @@ duomuApp.register(function* (shared) {
     const legacySeen = !preview && prevConv && prevConv.ext !== "larkx";
     if (legacySeen) shared.inboxList.seen(id);
     (0, shared.drawAuto)(autoData.inbox);
+    if (switching && typeof shared.syncPromptButtons === "function") shared.syncPromptButtons();
     const openDoc = !preview && (!prevConv || prevConv.kind === "doc");
     return (0, shared.loadConv)(!activeInboxLink?.topic, openDoc).then(async () => {
       if (!active()) return;
@@ -123,11 +132,13 @@ duomuApp.register(function* (shared) {
       history.back();
       return;
     }
+    const prevId = shared.inboxCur;
     inboxOpenSeq++;
     inboxDraftSeq++;
     shared.inboxPreviewSelection = false;
     shared.inboxJumpBack = null;
     shared.inboxCur = ""; shared.inboxDetail = shared.inboxPreview = null; shared.inboxCfgOpen = false; shared.inboxSentBanner = ""; shared.inboxDraft = null; shared.inboxInput = "";
+    if (prevId) globalThis.duomuInboxMention?.clear?.(prevId);
     shared.inboxLark.reset();
     (0, shared.resetInboxReads)();
     shared.inboxOlderPrefetch.cancel();
@@ -139,6 +150,7 @@ duomuApp.register(function* (shared) {
     shared.inboxFilterScrolls.clear();
     (0, shared.syncInboxChrome)();
     if (redraw && (0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
+    if (typeof shared.syncPromptButtons === "function") shared.syncPromptButtons();
   }
   function syncInboxConv() {
     if (activeInboxLink) {
@@ -197,6 +209,7 @@ duomuApp.register(function* (shared) {
     const restoreDraft = (via) => {
       const text = draft.text || previousText;
       shared.inboxDraft = text ? { conv: id, text, loading: false, footer: draft.footer, via: via || previous?.via, ...reminderMeta } : null;
+      if (!text) globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
       if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
     };
     shared.inboxDraft = draft;
@@ -222,6 +235,7 @@ duomuApp.register(function* (shared) {
         return;
       }
       shared.inboxDraft = { conv: id, id: res.id || "", text: res.draft || "", loading: false, footer: draft.footer, via: res.via || "", ...reminderMeta };
+      globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
       if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
     } catch (err) {
       if (!active()) return;
@@ -250,6 +264,7 @@ duomuApp.register(function* (shared) {
     shared.memReveal = "";
     if (activeInboxLink) endInboxLink();
     if (shared.current) { shared.current = null; (0, shared.replaceHash)("#/auto"); shared.store.set("last", "#/auto"); } // leaving an automation subpage
+    if (typeof shared.syncPromptButtons === "function") shared.syncPromptButtons();
   }, (saved) => (0, shared.openAuto)(saved));
 
   // The follow-up line under 自动化 opens the open tasks (top of 记忆).
@@ -377,6 +392,10 @@ duomuApp.register(function* (shared) {
       shared.inboxMode = "reply";
       loaded = openInboxConv(conv, false);
       if (link.topic) {
+        link.topicError = "";
+        link.topicReady = false;
+        link.topicThread = "";
+        link.targetMessageId = "";
         try {
           await loaded;
           if (!active() || shared.inboxCur !== conv) return;
@@ -384,9 +403,25 @@ duomuApp.register(function* (shared) {
             linkedDoc = await openDocLink(shared.inboxDetail, link.topic);
             if (!linkedDoc || !active()) return;
           } else {
-            if (!(await shared.inboxLark.openLinkedTopic(link.topic, active))) throw new Error((globalThis.DuomuI18n?.t("inbox.topicNotFound") ?? "找不到这个飞书话题"));
+            const resolved = shared.inboxLark.openLinkedTarget
+              ? await shared.inboxLark.openLinkedTarget(link.topic, active)
+              : (await shared.inboxLark.openLinkedTopic(link.topic, active)) ? { kind: "topic", thread: shared.inboxTopicContext } : null;
+            if (!resolved) {
+              const notFound = shared.inboxDetail?.conv?.kind === "group" && !shared.inboxDetail?.lark?.topic_mode
+                ? (globalThis.DuomuI18n?.t("inbox.targetNotFound") ?? "找不到这条飞书消息或话题")
+                : (globalThis.DuomuI18n?.t("inbox.topicNotFound") ?? "找不到这个飞书话题");
+              throw new Error(notFound);
+            }
             if (!active()) return;
-            link.topicThread = shared.inboxTopicContext;
+            link.topicReady = true;
+            link.topicThread = resolved.kind === "topic" ? (resolved.thread || shared.inboxTopicContext) : "";
+            link.targetMessageId = resolved.kind === "message" ? (resolved.message?.id || "") : (resolved.messageId || "");
+            (0, shared.drawAuto)(autoData.inbox);
+            if (link.targetMessageId) {
+              const list = (0, shared.$)("#inbox-detail .conv-msgs");
+              const row = list?.querySelector(`[data-msg-id="${CSS.escape(link.targetMessageId)}"]`);
+              if (row) (0, shared.highlightInboxMessage)(list, row);
+            }
           }
         } catch (err) {
           if (active()) {
@@ -418,9 +453,11 @@ duomuApp.register(function* (shared) {
         if (hasAI) {
           shared.inboxMode = "ai";
           shared.inboxDraft = { conv, text: res.draft, loading: false, footer: !!(res.watch_rule_id && !res.watch_no_ai_footer), via: "Duomu", source: "reminder", reminderId: link.draft };
+          globalThis.duomuInboxMention?.clear?.(conv, "aiDraft");
         } else {
           shared.inboxMode = "reply";
           shared.inboxInput = res.draft;
+          globalThis.duomuInboxMention?.clear?.(conv, "reply");
         }
         link.prefilled = true;
         link.watchRuleID = res.watch_rule_id || "";

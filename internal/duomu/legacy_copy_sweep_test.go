@@ -232,4 +232,55 @@ func TestLegacyActorMappingAcrossDecisionsAPNSActivityAndWorkerShow(t *testing.T
 	if !strings.Contains(shown, "by Duomu") || strings.Contains(shown, "by collie") {
 		t.Fatalf("showWorker output leaked legacy creator:\n%s", shown)
 	}
+
+	// CLI search formatting maps legacy stored entry role "collie" to "Duomu".
+	hitLine := formatSearchHit(1, SearchHit{
+		ID:      "e99",
+		Kind:    searchKindEntry,
+		Role:    "collie",
+		At:      now,
+		Snippet: "summary",
+	})
+	if !strings.Contains(hitLine, "(Duomu)") || strings.Contains(hitLine, "(collie)") {
+		t.Fatalf("formatSearchHit leaked legacy role: %q", hitLine)
+	}
+
+	// Event delivery header maps internal hub/router sources to "from Duomu",
+	// while preserving worker names ("router", "duomu") and external/webhook
+	// senders (e.g. GitHub user "collie") verbatim.
+	deliveryCases := []struct {
+		name   string
+		source string
+		thread string
+		from   string
+		want   string
+	}{
+		{name: "system/routerName", source: "system", thread: mainThread, from: routerName, want: " · from Duomu · "},
+		{name: "system/watchdog", source: "system", thread: mainThread, from: "watchdog", want: " · from watchdog · "},
+		{name: "router/collie", source: "router", thread: mainThread, from: "collie", want: " · from Duomu · "},
+		{name: "task-followup/collie", source: taskFollowupSource, thread: mainThread, from: routerName, want: " · from Duomu · "},
+		{name: "inbox-draft-result/collie", source: inboxDraftResultSource, thread: mainThread, from: "collie", want: " · from Duomu · "},
+		{name: "ext-feedback/collie", source: extFeedbackSource, thread: mainThread, from: "collie", want: " · from Duomu · "},
+		{name: "auto-pick/collie", source: autoPickSource, thread: mainThread, from: "collie", want: " · from Duomu · "},
+		{name: "worker/router", source: "worker", thread: mainThread, from: "router", want: " · from router · "},
+		{name: "worker/duomu", source: "worker", thread: mainThread, from: "duomu", want: " · from duomu · "},
+		{name: "webhook:github/collie", source: "webhook:github", thread: "github:org/repo#1", from: "collie", want: " · from collie · "},
+		{name: "ext:larkx/collie", source: "ext:larkx", thread: "ext:larkx:oc_1", from: "collie", want: " · from collie · "},
+		{name: "chat/you", source: "chat", thread: mainThread, from: "you", want: " · from you · "},
+	}
+	for _, tc := range deliveryCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sp.deliveryPrompt("worker-1", "duomu", []*Trigger{{
+				ID:     "t99",
+				Thread: tc.thread,
+				Source: tc.source,
+				From:   tc.from,
+				Text:   "hello",
+				At:     now,
+			}}, larkDelivery{}, false, 0)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("deliveryPrompt(%s, from=%q) missing %q:\n%s", tc.source, tc.from, tc.want, got)
+			}
+		})
+	}
 }

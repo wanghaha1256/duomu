@@ -220,10 +220,37 @@ duomuApp.register(function* (shared) {
   }
 
   function normSup(s, { live = true } = {}) {
+    const prev = shared.sup && typeof shared.sup === "object" ? shared.sup : null;
+    const sameRef = prev === s;
+    const hasAlertsField = Array.isArray(s.resource_alerts);
+    const rawRouter = s.router && typeof s.router === "object" ? s.router : null;
+    const hasFallbackField = Boolean(
+      (rawRouter && Object.prototype.hasOwnProperty.call(rawRouter, "fallback")) ||
+      Object.prototype.hasOwnProperty.call(s, "router_fallback") ||
+      Object.prototype.hasOwnProperty.call(s, "fallback_status")
+    );
     s.hasPending = Array.isArray(s.pending);
     s.livePending = live && s.hasPending;
+    // Per-domain authority: only explicit fields authorize clearing or
+    // reconciling that domain; truncated/empty frames preserve the last known
+    // snapshot so active banners and header recall state never vanish.
+    s.liveAlerts = Boolean(live && hasAlertsField);
+    s.liveFallback = Boolean(live && hasFallbackField);
+    s.live = Boolean(s.liveAlerts || s.liveFallback);
+    s.hasRouter = s.liveFallback;
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.inbox_pending ||= []; s.pinned ||= []; s.leaders ||= []; s.router ||= { status: "asleep" };
-    s.resource_alerts = live && Array.isArray(s.resource_alerts) ? s.resource_alerts : [];
+    if (live && hasAlertsField) {
+      s.resource_alerts = s.resource_alerts;
+    } else if ((live || sameRef) && Array.isArray(prev?.resource_alerts) && prev.resource_alerts.length > 0) {
+      s.resource_alerts = prev.resource_alerts;
+    } else {
+      s.resource_alerts = [];
+    }
+    if (!hasFallbackField && (live || sameRef) && prev?.router && Object.prototype.hasOwnProperty.call(prev.router, "fallback")) {
+      s.router = { ...s.router, fallback: prev.router.fallback };
+    } else if (hasFallbackField && !Object.prototype.hasOwnProperty.call(s.router, "fallback") && Object.prototype.hasOwnProperty.call(s, "router_fallback")) {
+      s.router = { ...s.router, fallback: s.router_fallback };
+    }
     // The hub caps ended workers in the default snapshot and sends the rest as
     // a compact index. Surface those as placeholder records so existing views
     // keep their entry points; full records hydrate on demand.
@@ -355,7 +382,17 @@ duomuApp.register(function* (shared) {
     return shared.sup.workers.find((w) => !w.ended && (w.pane_id === id || (pane && workerOwnsPane(w, pane))));
   }
   const liveWorkerPane = (w) => !w.ended && shared.state.agents.find((a) => workerOwnsPane(w, a));
-  const workerLabel = (w) => { const a = liveWorkerPane(w); return a ? title(a) : w.name; };
+  const workerLabel = (w) => {
+    if (w?.conv) {
+      if (w.conv_name) return w.conv_name;
+      if (w.title) return w.title;
+      const a = liveWorkerPane(w);
+      if (a && !String(a.topic || "").startsWith("[collie]")) return title(a);
+      return w.name;
+    }
+    const a = liveWorkerPane(w);
+    return a ? title(a) : w.name;
+  };
   const routerPane = () => shared.state.agents.find(shared.isLocalRouter)?.pane_id;
   const paneOf = (name) => {
     if (name === shared.ROUTER) return routerPane();
@@ -397,7 +434,7 @@ duomuApp.register(function* (shared) {
     let prevTier = -1;
     return workers.map((w, i) => {
       const pane = liveWorkerPane(w);
-      const paneId = pane?.pane_id || "";
+      const paneId = pane?.pane_id || (w.ended && w.conv && w.status === "error" && w.failed_trigger ? (w.pane_id || "") : "");
       const status = workerStatus(w, pane);
       const tier = crewTier(status);
       const tierChanged = i > 0 && tier !== prevTier;
@@ -408,7 +445,13 @@ duomuApp.register(function* (shared) {
       const stTitle = status === "muted-wait" ? (globalThis.DuomuI18n?.t("chat.askMutedSide") ?? "权限等待（已收起提醒）") : (shared.STATUS_LABEL[status] || "");
       const chipTitle = stTitle ? `${label} · ${stTitle}` : label;
       const tagText = status === "muted-wait" ? (globalThis.DuomuI18n?.t("chat.askMutedChip") ?? "已收起提醒") : recoveryStatus(status) || status === "blocked" ? stTitle : (shared.KIND_LABEL[w.kind] || w.kind);
-      return `<a class="chip${tierCls}${gapCls}"${paneId ? ` href="#/p/${encodeURIComponent(paneId)}"` : ""} title="${(0, shared.esc)(chipTitle)}"><span class="dot ${(0, shared.esc)(status)}" title="${(0, shared.esc)(stTitle)}"></span>${(0, shared.esc)(label)}<span class="k">${(0, shared.esc)(tagText)}</span></a>`;
+      const chip = `<a class="chip${tierCls}${gapCls}"${paneId ? ` href="#/p/${encodeURIComponent(paneId)}"` : ""} title="${(0, shared.esc)(chipTitle)}"><span class="dot ${(0, shared.esc)(status)}" title="${(0, shared.esc)(stTitle)}"></span>${(0, shared.esc)(label)}<span class="k">${(0, shared.esc)(tagText)}</span></a>`;
+      if (w.conv && status === "error" && w.failed_trigger) {
+        const retryLabel = globalThis.DuomuI18n?.t("conv.retryChannel") ?? "换通道重试";
+        const ext = String(w.conv).split(":")[0] || "";
+        return chip + `<button type="button" class="chip tier-error-act" data-conv-retry-menu="${(0, shared.esc)(w.name)}" data-trigger="${(0, shared.esc)(w.failed_trigger)}" data-ext="${(0, shared.esc)(ext)}" data-conv="${(0, shared.esc)(w.conv)}" aria-haspopup="menu" aria-expanded="false">${(0, shared.esc)(retryLabel)}${(0, shared.ico)("chevron-down")}</button>`;
+      }
+      return chip;
     }).join("");
   }
   // Older hubs omit thread; keep those workers in the main conversation.

@@ -436,11 +436,12 @@ test("R3 P1-3: tooltip uses manual top-layer popover API and closes cleanly with
 
 test("all pure-icon message and prompt buttons use data-tip without native title and suppress ancestor title", () => {
   const promptWin = { duomuIcons: { svg: (name) => `<svg data-icon="${name}"></svg>` } };
+  vm.runInNewContext(readWeb("prompt-buttons-presets.js"), { window: promptWin });
   vm.runInNewContext(readWeb("prompt-buttons.js"), { window: promptWin });
   const promptHtml = promptWin.duomuPromptButtons.buttons(Object.keys(promptWin.duomuPromptButtons.presets), "message");
   assert.match(promptHtml, /^<span class="prompt-buttons prompt-buttons-message" title="">/);
   const promptBtns = [...promptHtml.matchAll(/<button\b[^>]*>/g)].map((m) => m[0]);
-  assert.equal(promptBtns.length, 16);
+  assert.equal(promptBtns.length, 15);
   for (const tag of promptBtns) {
     assert.match(tag, /\bdata-tip="[^"]+"/);
     assert.match(tag, /\baria-label="[^"]+"/);

@@ -17,8 +17,12 @@ import (
 const (
 	capLarkInbox         = "lark_inbox"
 	larkEmojiKeyMax      = 256
+	larkUrgentUsersMax   = 200
+	larkMembersLimitMax  = 200
+	larkMembersQueryMax  = 128
 	larkRecallUncertain  = "撤回结果不确定，请到飞书确认"
 	larkForwardUncertain = "没有收到转发回执，消息可能已经转发，请到飞书确认"
+	larkUrgentUncertain  = "未收到加急回执，可能已发送，请到飞书确认"
 )
 
 var larkInboxID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -100,7 +104,13 @@ func (s *Server) inboxLarkAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !validLarkInboxAction(req) || req.Action == "readers" && c.Kind != "group" {
+	if req.Action == "urgent" && len(req.UserIDs) > larkUrgentUsersMax {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("单次加急最多选择 %d 人，请缩小范围", larkUrgentUsersMax)})
+		return
+	}
+	if !validLarkInboxAction(req) ||
+		(req.Action == "readers" || req.Action == "members") && c.Kind != "group" ||
+		req.Action == "urgent" && c.Kind == "group" && len(req.UserIDs) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的飞书消息或话题操作"})
 		return
 	}
@@ -129,6 +139,9 @@ func (s *Server) inboxLarkAction(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "recall" && (code == extproto.ErrTimeout || code == extproto.ErrClosed) {
 			code, message = extproto.ErrUncertain, larkRecallUncertain
 		}
+		if req.Action == "urgent" && (code == extproto.ErrTimeout || code == extproto.ErrClosed || code == extproto.ErrUncertain) {
+			code, message = extproto.ErrUncertain, larkUrgentUncertain
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": message, "code": code})
 		return
 	}
@@ -145,6 +158,41 @@ func (s *Server) inboxLarkAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if req.Action == "urgent_targets" {
+		w.Header().Set("Cache-Control", "no-store")
+		if targets := res.UrgentTargets; targets != nil {
+			s.signLarkMemberAvatar(c.ID, targets.Peer)
+			for i := range targets.Members {
+				s.signLarkMemberAvatar(c.ID, &targets.Members[i])
+			}
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if req.Action == "members" {
+		w.Header().Set("Cache-Control", "no-store")
+		for i := range res.Members {
+			s.signLarkMemberAvatar(c.ID, &res.Members[i])
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if req.Action == "urgent" {
+		if res.Urgent != nil && res.Urgent.ChatterIDs == nil {
+			res.Urgent.ChatterIDs = []string{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "urgent": res.Urgent})
+		return
+	}
+	if req.Action == "read_message" {
+		w.Header().Set("Cache-Control", "no-store")
+		msgs := mergeInboxRecent(c, []InboxMsg{}, res.Messages, nil, s.ext.footer())
+		for i := range msgs {
+			s.inboxMessageURLs(c.ID, &msgs[i])
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"msgs": msgs})
 		return
 	}
 	if req.Action == "topic" {
@@ -168,8 +216,19 @@ func (s *Server) inboxLarkAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) signLarkMemberAvatar(convID string, m *extproto.LarkChatMember) {
+	if m == nil {
+		return
+	}
+	if strings.HasPrefix(m.Avatar, "https://") {
+		m.Avatar = s.senderAvatarPath(convID, m.Avatar)
+	} else {
+		m.Avatar = ""
+	}
+}
+
 func validLarkInboxAction(req extproto.InboxLarkActionRequest) bool {
-	if len(req.Leaders) != 0 || !validInboxLanguage(req.Lang) || req.Lang != "" && req.Action != "topic" {
+	if len(req.Leaders) != 0 || !validInboxLanguage(req.Lang) || req.Lang != "" && req.Action != "topic" && req.Action != "read_message" {
 		return false
 	}
 	if req.ThreadID != "" && !larkInboxID.MatchString(req.ThreadID) {
@@ -178,11 +237,25 @@ func validLarkInboxAction(req extproto.InboxLarkActionRequest) bool {
 	if req.CommentID != "" && (req.Action != "topic" || !larkInboxID.MatchString(req.CommentID)) {
 		return false
 	}
+	if req.Action != "urgent" && (req.UrgentType != "" || len(req.UserIDs) != 0) {
+		return false
+	}
+	if req.Action != "members" && (req.Query != "" || req.Limit != 0) {
+		return false
+	}
 	switch req.Action {
-	case "recall", "readers":
+	case "recall", "readers", "urgent_targets":
 		return larkInboxNumericID.MatchString(req.MessageID) && req.ThreadID == "" && req.Target == "" && req.Key == "" && req.Active == nil
+	case "urgent":
+		return larkInboxNumericID.MatchString(req.MessageID) && validLarkUrgentType(req.UrgentType) &&
+			validLarkUserIDs(req.UserIDs) && req.ThreadID == "" && req.Target == "" && req.Key == "" && req.Active == nil
+	case "members":
+		return req.MessageID == "" && req.ThreadID == "" && req.Target == "" && req.Key == "" && req.Active == nil &&
+			req.Limit >= 0 && req.Limit <= larkMembersLimitMax && utf8.ValidString(req.Query) && utf8.RuneCountInString(req.Query) <= larkMembersQueryMax
 	case "reaction":
 		return req.MessageID != "" && req.Active != nil && validLarkEmojiKey(req.Key) && req.Target == ""
+	case "read_message":
+		return req.MessageID != "" && req.ThreadID == "" && req.Target == "" && req.Key == "" && req.Active == nil
 	case "topic":
 		return (req.ThreadID != "" || req.MessageID != "") && req.Target == ""
 	case "subscribe":
@@ -192,6 +265,22 @@ func validLarkInboxAction(req extproto.InboxLarkActionRequest) bool {
 	default:
 		return false
 	}
+}
+
+func validLarkUrgentType(kind string) bool {
+	return kind == "" || kind == "app" || kind == "sms" || kind == "phone"
+}
+
+func validLarkUserIDs(ids []string) bool {
+	if len(ids) > larkUrgentUsersMax {
+		return false
+	}
+	for _, id := range ids {
+		if !larkInboxNumericID.MatchString(id) {
+			return false
+		}
+	}
+	return true
 }
 
 func validLarkEmojiKey(key string) bool {

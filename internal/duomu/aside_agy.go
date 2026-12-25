@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -161,7 +164,7 @@ type agyAsideResult struct {
 
 var errAgyAsideNoResult = errors.New("agy gave no result")
 
-func agyAsideReply(out []byte) (string, error) {
+func agyAsideReply(out []byte, envs ...[]string) (string, error) {
 	var result agyAsideResult
 	var streamed strings.Builder
 	if json.Unmarshal(out, &result) != nil || result.Status == "" {
@@ -189,7 +192,7 @@ func agyAsideReply(out []byte) (string, error) {
 		return "", errAgyAsideNoResult
 	}
 	if !strings.EqualFold(result.Status, "SUCCESS") {
-		return "", fmt.Errorf("agy: %s", clip(oneLine(cmp.Or(strings.TrimSpace(result.Error), result.Status)), 240))
+		return "", fmt.Errorf("agy: %s", clip(oneLine(redactAgyErrorText(cmp.Or(strings.TrimSpace(result.Error), result.Status), envs...)), 240))
 	}
 	if reply := strings.TrimSpace(result.Response); reply != "" {
 		return reply, nil
@@ -200,11 +203,11 @@ func agyAsideReply(out []byte) (string, error) {
 	return "", errAgyAsideNoResult
 }
 
-func agyAsideOutput(ctx context.Context, out []byte, stderr string, runErr error) (string, error) {
+func agyAsideOutput(ctx context.Context, out []byte, stderr string, runErr error, envs ...[]string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	reply, parseErr := agyAsideReply(out)
+	reply, parseErr := agyAsideReply(out, envs...)
 	if runErr == nil {
 		return reply, parseErr
 	}
@@ -218,7 +221,109 @@ func agyAsideOutput(ctx context.Context, out []byte, stderr string, runErr error
 		}
 	}
 	if msg != "" {
-		return "", fmt.Errorf("%w: %s", runErr, clip(oneLine(msg), 240))
+		return "", fmt.Errorf("%w: %s", runErr, clip(oneLine(redactAgyErrorText(msg, envs...)), 240))
 	}
 	return "", runErr
+}
+
+var (
+	agyURLCredRe      = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s"'<>]+@`)
+	agyTruncURLCredRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\s"'<>@:\[]+):([^/\s"'<>@]+)$`)
+	agyAuthSchemeRe   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+([^\s"',;}{)\]]+)`)
+	agyInlineSecretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|api[_-]?key|secret|pass(?:word|wd)?)|authorization|proxy-authorization)["']?\s*([:=])\s*["']?([^\s"',;}{)\]&]+)["']?`)
+)
+
+func redactTruncatedURLCred(s string, envs [][]string) string {
+	loc := agyTruncURLCredRe.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return s
+	}
+	scheme, head, tail := s[loc[2]:loc[3]], s[loc[4]:loc[5]], s[loc[6]:loc[7]]
+	allDigits := true
+	for i := 0; i < len(tail); i++ {
+		if tail[i] < '0' || tail[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	redact := !allDigits || tail[0] == '0' || len(tail) > 5
+	if !redact {
+		if port, err := strconv.Atoi(tail); err != nil || port > 65535 {
+			redact = true
+		}
+	}
+	for _, env := range envs {
+		if redact {
+			break
+		}
+		for _, k := range agyProxyEndpointKeys {
+			u, err := url.Parse(strings.TrimSpace(envLookup(env, k)))
+			if err != nil || u.User == nil {
+				continue
+			}
+			if u.User.Username() != "" && u.User.Username() == head {
+				redact = true
+				break
+			}
+			if pw, ok := u.User.Password(); ok && len(tail) >= 3 && strings.HasPrefix(pw, tail) {
+				redact = true
+				break
+			}
+		}
+	}
+	if !redact {
+		return s
+	}
+	return s[:loc[0]] + scheme + "[REDACTED]"
+}
+
+// redactAgyErrorText scrubs proxy URL credentials, Bearer/Basic/API tokens,
+// inline secret assignments, and any exact proxy password substrings in envs.
+func redactAgyErrorText(s string, envs ...[]string) string {
+	if s == "" {
+		return ""
+	}
+	for _, env := range envs {
+		for _, k := range agyProxyEndpointKeys {
+			u, err := url.Parse(strings.TrimSpace(envLookup(env, k)))
+			if err != nil || u.User == nil {
+				continue
+			}
+			if ui := u.User.String(); len(ui) >= 4 {
+				s = strings.ReplaceAll(s, ui, "[REDACTED]")
+			}
+			if pw, ok := u.User.Password(); ok && len(pw) >= 4 {
+				s = strings.ReplaceAll(s, pw, "[REDACTED]")
+				if dec, derr := url.QueryUnescape(pw); derr == nil && len(dec) >= 4 && dec != pw {
+					s = strings.ReplaceAll(s, dec, "[REDACTED]")
+				}
+			}
+		}
+	}
+	s = agyURLCredRe.ReplaceAllString(s, "$1[REDACTED]@")
+	s = redactTruncatedURLCred(s, envs)
+	s = agyAuthSchemeRe.ReplaceAllString(s, "$1 [REDACTED]")
+	s = secretBearerRe.ReplaceAllString(s, "$1 [REDACTED]")
+	s = secretPrefixRe.ReplaceAllString(s, "[REDACTED]")
+	s = agyInlineSecretRe.ReplaceAllString(s, "$1$2[REDACTED]")
+	return smallModelInlineSecretRe.ReplaceAllString(s, "$1=[REDACTED]")
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.err }
+
+func redactAgyError(err error, envs ...[]string) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	raw := err.Error()
+	if redacted := redactAgyErrorText(raw, envs...); redacted != raw {
+		return redactedError{msg: redacted, err: err}
+	}
+	return err
 }

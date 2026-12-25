@@ -53,7 +53,7 @@ func (sp *Super) addResourceAlertEntryLocked(text, tag string) *Entry {
 	return e
 }
 
-// A notice is one thing to tell you: what Collie said (and what about), or
+// A notice is one thing to tell you: what Duomu said (and what about), or
 // what needs you. One that needs you is a decision: it says whose it is and
 // what it needs (line), and links to it. Dialog screens stay on the page.
 type notice struct {
@@ -62,7 +62,7 @@ type notice struct {
 	options         []string
 	check           bool
 	decision        string // the entry that announced it
-	task            string // the worker it is about, or Collie
+	task            string // the worker it is about, or Duomu
 	link            string // set when it goes out
 	replyDecision   bool   // only --opt/--check replies may show their full text and choices
 	summary         string // compact preview for push and webhooks
@@ -179,7 +179,7 @@ const lookingFor = 75 * time.Second
 // window left open on a desk; notifications go to your other devices.
 const idleAfter = 120 * time.Second
 
-// lookingLocked: a page of Collie is in front of you and you are using it.
+// lookingLocked: a page of Duomu is in front of you and you are using it.
 func (sp *Super) lookingLocked() bool {
 	return time.Since(sp.seenAt) < lookingFor && time.Since(sp.activeAt) < idleAfter
 }
@@ -188,7 +188,7 @@ func (sp *Super) lookingLocked() bool {
 const notifyEvery = 20 * time.Second
 
 // sendNotifications paces outgoing notifications: messages are coalesced and
-// sent at most every 20 seconds, and not at all while you are using Collie
+// sent at most every 20 seconds, and not at all while you are using Duomu
 // (you see them there).
 func (sp *Super) sendNotifications() {
 	sp.sendNotificationsForce(false)
@@ -211,6 +211,7 @@ func (sp *Super) sendNotificationsForce(force bool) {
 	sp.notifications.collectMu.Lock()
 	defer sp.notifications.collectMu.Unlock()
 	sp.mu.Lock()
+	sp.restoreDeferredQuotaPushesLocked()
 	if (len(sp.notifyBuf) == 0 && !sp.push.dialogsDue() && !sp.apns.hasPendingAlerts()) ||
 		(!force && time.Since(sp.notifyAt) < notifyEvery) {
 		sp.mu.Unlock()
@@ -338,14 +339,46 @@ func (sp *Super) readyDialogPushes(notes []pushNote) []pushNote {
 	if sp.lookingLocked() {
 		return nil
 	}
+	sp.push.mu.Lock()
+	defer sp.push.mu.Unlock()
 	var ready []pushNote
 	for _, n := range notes {
-		sig := n.dialogSig
-		if !sp.suppressAskNotifyLocked(n.Tag, sig) && sp.push.dialogStillPending(n.Tag, sig) {
-			ready = append(ready, n)
+		dialog := n.dialog
+		if sp.push.pushed[n.Tag] != dialog || sp.push.status[n.Tag] != "blocked" ||
+			sp.suppressAskNotifyLocked(n.Tag, dialog.sig) {
+			continue
 		}
+		if (n.routerDialog && sp.routerSwitchingOldPaneLocked(n.Tag)) ||
+			(n.routerAgyQuota && sp.suppressRouterQuotaDialogPushLocked(n.Tag)) {
+			if n.routerAgyQuota && !dialog.attempted {
+				dialog.deferred = true
+			}
+			continue
+		}
+		if dialog.deferred {
+			dialog.at, dialog.deferred = time.Now(), false
+			delete(sp.push.dialogs, n.Tag)
+		}
+		dialog.attempted = true
+		ready = append(ready, n)
 	}
 	return ready
+}
+
+// A quota dialog can stay blocked through a failover protection window change.
+// Once eligible again, read its current screen without requiring a new blocked edge.
+func (sp *Super) restoreDeferredQuotaPushesLocked() {
+	if sp.push == nil || sp.lookingLocked() {
+		return
+	}
+	sp.push.mu.Lock()
+	defer sp.push.mu.Unlock()
+	for pane, dialog := range sp.push.pushed {
+		if dialog.deferred && sp.push.status[pane] == "blocked" &&
+			!sp.suppressAskNotifyLocked(pane, dialog.sig) && !sp.suppressRouterQuotaDialogPushLocked(pane) {
+			sp.push.dialogs[pane] = time.Time{} // the original settle window has elapsed
+		}
+	}
 }
 
 // A channel may start later than its batch was collected. Recheck decisions,

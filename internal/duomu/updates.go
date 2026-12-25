@@ -22,7 +22,7 @@ import (
 )
 
 // The hub looks up the latest release now and then, so the devices page can
-// say which computers run an older Collie. The release page's redirect
+// say which computers run an older Duomu. The release page's redirect
 // (…/releases/latest → …/tag/vX.Y.Z) needs no API token or rate limit.
 
 const repo = "TaoSama/duomu"
@@ -276,6 +276,7 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	s.beginRestart("upgrade")
 	restarting = true
 	go execUpdated(exe)
 }

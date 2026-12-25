@@ -49,11 +49,18 @@ duomuApp.register(function* (shared) {
   function renderHead() {
     typeof shared.syncPromptButtons === "function" && shared.syncPromptButtons();
     const pane = (0, shared.find)(shared.current);
-    const worker = (0, shared.workerAtPane)(shared.current, pane);
-    (0, shared.$)('#more-menu [data-act="stop-worker"]').hidden = !worker?.created_at;
+    let worker = (0, shared.workerAtPane)(shared.current, pane);
+    if (!worker && shared.current) {
+      worker = shared.sup.workers.find((w) => w.ended && w.conv && w.status === "error" && w.failed_trigger && w.pane_id === shared.current);
+    }
+    (0, shared.$)('#more-menu [data-act="stop-worker"]').hidden = !worker?.created_at || !!worker?.ended;
     const v = pane || (worker && { ...worker, status: worker.status || "starting" });
     typeof shared.delegated !== "undefined" && shared.delegated.pane();
-    if (!v) return;
+    if (!v) {
+      const errorBox = (0, shared.$)("#worker-error");
+      if (errorBox) errorBox.hidden = true;
+      return;
+    }
     (0, shared.markSeen)(v);
     (0, shared.$)("#d-name").textContent = (0, shared.isLocalRouter)(v) ? (globalThis.DuomuI18n?.t("pane.duomuTerm") ?? "Duomu 的终端") : v.is_agent ? (0, shared.title)(v) : (worker?.name || (0, shared.termName)(v));
     (0, shared.$)("#d-name").title = v.is_agent && v.name && !(0, shared.isLocalRouter)(v) ? (globalThis.DuomuI18n?.t("pane.nameTitle", { name: v.name }) ?? `名字：${v.name}`) : "";
@@ -76,14 +83,31 @@ duomuApp.register(function* (shared) {
     st.innerHTML = `<span class="dot ${(0, shared.esc)(status)}"></span>${(0, shared.esc)(shared.STATUS_LABEL[status] || status)}`;
     const errorBox = (0, shared.$)("#worker-error");
     const errorText = worker && status === "error" ? String(worker.last_error || "").trim() : "";
-    errorBox.hidden = !errorText;
-    if (errorText) {
+    const canConvRetry = !!(worker && status === "error" && worker.conv && worker.failed_trigger);
+    errorBox.hidden = !errorText && !canConvRetry;
+    if (!errorBox.hidden) {
       const retries = Number(worker.error_retries) || 0;
       const retryLabel = retries === 1
         ? (globalThis.DuomuI18n?.t("pane.errorRetryOne") ?? "自动重试 1 次后仍失败")
         : retries > 1 ? (globalThis.DuomuI18n?.t("pane.errorRetryMany", { n: retries }) ?? `自动重试 ${retries} 次后仍失败`) : "";
       (0, shared.$)("#worker-error-title").textContent = [shared.STATUS_LABEL[status] || status, retryLabel].filter(Boolean).join(" · ");
-      (0, shared.$)("#worker-error-text").textContent = errorText;
+      const errPre = (0, shared.$)("#worker-error-text");
+      errPre.textContent = errorText;
+      errPre.hidden = !errorText;
+      const copyWrap = (0, shared.$)("#worker-error-copy")?.closest?.(".fv-copy");
+      if (copyWrap) copyWrap.hidden = !errorText;
+      const retryBtn = (0, shared.$)("#worker-error-retry");
+      if (retryBtn) {
+        retryBtn.hidden = !canConvRetry;
+        if (canConvRetry) {
+          retryBtn.dataset.convRetryMenu = worker.name || "";
+          retryBtn.dataset.trigger = worker.failed_trigger;
+          retryBtn.dataset.ext = worker.conv ? String(worker.conv).split(":")[0] : "";
+          retryBtn.dataset.conv = worker.conv || "";
+          const label = globalThis.DuomuI18n?.t("conv.retryChannel") ?? "换通道重试";
+          retryBtn.innerHTML = `${(0, shared.esc)(label)}${(0, shared.ico)("chevron-down")}`;
+        }
+      }
     }
     // With more than one computer, say which one it runs on; its own home
     // folder shortens to ~ (big Linux boxes keep homes outside /home).

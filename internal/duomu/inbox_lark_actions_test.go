@@ -2,6 +2,7 @@ package duomu
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -76,6 +77,71 @@ func testLarkInboxActions(t *testing.T, s *Server) {
 	if !find(g, "9002").CanRecall || find(g, "9001").CanRecall {
 		t.Fatal("only the read-back own message should be recallable")
 	}
+	if !find(g, "9002").CanUrgent || find(g, "9001").CanUrgent {
+		t.Fatal("only the read-back own message should be urgentable")
+	}
+	// Group member list (for @ mentions & CLI)
+	membersResp := action(`{"id":"larkx:c_group","action":"members"}`, 200)
+	var membersRes extproto.InboxLarkActionResult
+	if err := json.Unmarshal(membersResp.Body.Bytes(), &membersRes); err != nil || !membersRes.CanAtAll || len(membersRes.Members) != 3 {
+		t.Fatalf("group members: %s (%v)", membersResp.Body, err)
+	}
+	if membersRes.Members[1].Avatar != "" {
+		t.Fatalf("non-HTTPS member avatar should be omitted: %q", membersRes.Members[1].Avatar)
+	}
+	mpic, err := url.Parse(membersRes.Members[0].Avatar)
+	if err != nil || mpic.Path != "/api/inbox/avatar" || mpic.Query().Get("id") != group ||
+		mpic.Query().Get("sig") != s.senderAvatarSig(group, mpic.Query().Get("u")) {
+		t.Fatalf("invalid signed member avatar: %v (%v)", mpic, err)
+	}
+	action(`{"id":"larkx:c_dm","action":"members"}`, 400)
+	action(`{"id":"larkx:c_group","action":"members","limit":201}`, 400)
+
+	// Urgent targets & send (group + DM + uncertain)
+	targetsResp := action(`{"id":"larkx:c_group","action":"urgent_targets","message_id":"9002"}`, 200)
+	var targetsRes extproto.InboxLarkActionResult
+	if err := json.Unmarshal(targetsResp.Body.Bytes(), &targetsRes); err != nil || targetsRes.UrgentTargets == nil {
+		t.Fatalf("urgent targets missing: %s (%v)", targetsResp.Body, err)
+	}
+	if targetsRes.UrgentTargets.Kind != "group" || !targetsRes.UrgentTargets.ReadStateKnown || len(targetsRes.UrgentTargets.Members) != 3 ||
+		!targetsRes.UrgentTargets.Members[0].Mentioned ||
+		targetsRes.UrgentTargets.Members[0].Unread == nil || !*targetsRes.UrgentTargets.Members[0].Unread ||
+		targetsRes.UrgentTargets.Members[1].Unread == nil || *targetsRes.UrgentTargets.Members[1].Unread ||
+		targetsRes.UrgentTargets.Members[2].SMSPhone {
+		t.Fatalf("unexpected urgent targets: %+v", targetsRes.UrgentTargets)
+	}
+	if !strings.Contains(targetsResp.Body.String(), `"unread":false`) {
+		t.Fatalf("expected explicit unread=false in HTTP JSON response: %s", targetsResp.Body)
+	}
+	if targetsRes.UrgentTargets.Members[1].Avatar != "" {
+		t.Fatalf("non-HTTPS urgent member avatar should be omitted: %q", targetsRes.UrgentTargets.Members[1].Avatar)
+	}
+	action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"app"}`, 400)
+	action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"fax","user_ids":["700101"]}`, 400)
+	action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"app","user_ids":["bad"]}`, 400)
+	ids201 := make([]string, larkUrgentUsersMax+1)
+	for i := range ids201 {
+		ids201[i] = fmt.Sprintf(`"%d"`, 700001+i)
+	}
+	overLimit := action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"app","user_ids":[`+strings.Join(ids201, ",")+`]}`, 400)
+	if !strings.Contains(overLimit.Body.String(), "200") {
+		t.Fatalf("expected 200-recipient limit error, got: %s", overLimit.Body)
+	}
+	action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"app","user_ids":["700101"]}`, 200)
+	urgentUncertain := action(`{"id":"larkx:c_group","action":"urgent","message_id":"9002","urgent_type":"sms","user_ids":["700999"]}`, 502)
+	var ufail struct{ Code, Error string }
+	if err := json.Unmarshal(urgentUncertain.Body.Bytes(), &ufail); err != nil ||
+		ufail.Code != extproto.ErrUncertain || ufail.Error != larkUrgentUncertain {
+		t.Fatalf("ambiguous urgent lost its status: %s (%v)", urgentUncertain.Body, err)
+	}
+	dmTargets := action(`{"id":"larkx:c_dm","action":"urgent_targets","message_id":"9202"}`, 200)
+	var dmRes extproto.InboxLarkActionResult
+	if err := json.Unmarshal(dmTargets.Body.Bytes(), &dmRes); err != nil || dmRes.UrgentTargets == nil ||
+		dmRes.UrgentTargets.Kind != "dm" || !dmRes.UrgentTargets.ReadStateKnown || dmRes.UrgentTargets.Peer == nil ||
+		dmRes.UrgentTargets.Peer.ID != "700201" || dmRes.UrgentTargets.Peer.Unread == nil || !*dmRes.UrgentTargets.Peer.Unread {
+		t.Fatalf("dm urgent targets: %s (%v)", dmTargets.Body, err)
+	}
+	action(`{"id":"larkx:c_dm","action":"urgent","message_id":"9202","urgent_type":"app"}`, 200)
 	if g.History == nil {
 		t.Fatal("group receipt history missing")
 	}
@@ -170,5 +236,71 @@ func TestValidLarkEmojiKey(t *testing.T) {
 		if validLarkEmojiKey(key) {
 			t.Errorf("accepted invalid emoji key %q", key)
 		}
+	}
+}
+
+func TestLarkUrgentJSONTriStateAndLimitBoundary(t *testing.T) {
+	tr, fl := true, false
+	targets := extproto.LarkUrgentTargets{
+		Kind:           "group",
+		CanUrgent:      true,
+		ReadStateKnown: true,
+		Members: []extproto.LarkChatMember{
+			{ID: "101", Name: "未读", SMSPhone: true, Unread: &tr},
+			{ID: "102", Name: "已读", SMSPhone: true, Unread: &fl},
+			{ID: "103", Name: "未知", SMSPhone: true, Unread: nil},
+		},
+	}
+	raw, err := json.Marshal(targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["read_state_known"] != true {
+		t.Fatalf("read_state_known missing or false: %s", raw)
+	}
+	members := decoded["members"].([]any)
+	m0 := members[0].(map[string]any)
+	m1 := members[1].(map[string]any)
+	m2 := members[2].(map[string]any)
+	if v, ok := m0["unread"]; !ok || v != true {
+		t.Fatalf("expected unread=true, got %v (present=%v)", v, ok)
+	}
+	if v, ok := m1["unread"]; !ok || v != false {
+		t.Fatalf("expected explicit unread=false (P1-1), got %v (present=%v)", v, ok)
+	}
+	if _, ok := m2["unread"]; ok {
+		t.Fatalf("expected unknown unread to be omitted, got %v", m2["unread"])
+	}
+
+	// P1-7: 0 confirmed must serialize as [] with unconfirmed_ids preserved
+	res := extproto.LarkUrgentResult{
+		Status:         "partial",
+		Type:           "app",
+		ChatterIDs:     []string{},
+		UnconfirmedIDs: []string{"101"},
+	}
+	rRaw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rRaw), `"chatter_ids":[]`) || !strings.Contains(string(rRaw), `"unconfirmed_ids":["101"]`) {
+		t.Fatalf("unexpected urgent result json: %s", rRaw)
+	}
+
+	// P1-8: 200 vs 201 boundary in validLarkUserIDs
+	ids200 := make([]string, larkUrgentUsersMax)
+	for i := range ids200 {
+		ids200[i] = fmt.Sprintf("%d", 1000+i)
+	}
+	if !validLarkUserIDs(ids200) {
+		t.Fatal("expected 200 valid user IDs to pass")
+	}
+	ids201 := append(append([]string{}, ids200...), "999999")
+	if validLarkUserIDs(ids201) {
+		t.Fatal("expected 201 user IDs to be rejected")
 	}
 }

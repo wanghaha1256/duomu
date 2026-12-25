@@ -41,7 +41,12 @@ var (
 	// hardQuotaErrorPrefixRe matches the leading wording of a genuine CLI
 	// diagnostic row. Seeing one closes the current assistant reply block, so
 	// the rows after it are scanned as terminal output instead of report prose.
-	hardQuotaErrorPrefixRe = regexp.MustCompile(`(?i)^(?:api\s*error\b|error\s*[:：]|错误\s*[:：]|请求失败|request\s+failed\b|send\s+message\s+error|stream\s+error\s*[:：]|unexpected\s+status\b|too\s+many\s+requests\b|rate\s*limit(?:ed)?\b|429\b)`)
+	hardQuotaErrorPrefixRe = regexp.MustCompile(`(?i)^(?:api\s*error\b|error\s*[:：]|错误\s*[:：]|请求失败|request\s+failed\b|send\s+message\s+error|stream\s+error\s*[:：]|unexpected\s+status\b|too\s+many\s+requests\b|rate\s*limit(?:ed)?\b|http(?:/\d(?:\.\d)?)?\s+(?:401|403|407|429)\b|(?:401|403|407|429)\b)`)
+
+	// Authentication can also arrive as a gateway, log, or credential diagnostic.
+	hardQuotaLogPrefixRe   = regexp.MustCompile(`(?i)^\[(?:error|warn(?:ing)?)\]`)
+	hardQuotaAuthPrefixRe  = regexp.MustCompile(`(?i)^(?:\[gateway\]\s+(?:returned|rejected)\b|(?:(?:upstream\s+)?(?:gateway|proxy)|upstream)\s+(?:returned|rejected)\b|request\s+rejected\b|(?:http(?:/\d(?:\.\d)?)?(?:\s+error)?|status(?:\s+code)?|error(?:\s+code)?|code)[\s:=]+|\{\s*(?:"(?:error|status|code)"\s*:|"type"\s*:\s*"error"))`)
+	hardQuotaAuthMessageRe = regexp.MustCompile("^" + convAuthOnlyErrRe.String())
 
 	// hardQuotaDecorationCutset strips terminal glyphs and the emoji
 	// variation selector before testing whether a row starts with an error
@@ -110,7 +115,7 @@ func isHardQuotaDetectorLine(line string) bool {
 // reply. Such a row closes the current reply block. A warning glyph followed by
 // Markdown authoring (for example "⚠️ **巡检报告**") is report prose, not a
 // boundary.
-func isHardQuotaStatusBoundary(line string) bool {
+func isHardQuotaStatusBoundary(line, nextRaw string) bool {
 	t := strings.TrimLeft(line, hardQuotaDecorationCutset)
 	if t == "" {
 		return false
@@ -118,7 +123,12 @@ func isHardQuotaStatusBoundary(line string) bool {
 	if brailleSpinnerRe.MatchString(t) {
 		return true // braille spinner frames used by the Antigravity/Codex TUI
 	}
-	return hardQuotaErrorPrefixRe.MatchString(t)
+	if hardQuotaLogPrefixRe.MatchString(t) {
+		// An indented detail row can carry the authentication status.
+		return isConvAuthError(t) || (strings.TrimLeft(nextRaw, " \t") != nextRaw && isConvAuthError(nextRaw))
+	}
+	return hardQuotaErrorPrefixRe.MatchString(t) || hardQuotaAuthMessageRe.MatchString(t) ||
+		(hardQuotaAuthPrefixRe.MatchString(t) && isConvAuthError(t))
 }
 
 type hardQuotaLine struct {
@@ -143,7 +153,7 @@ func detectWorkerHardQuotaScreen(screen, task string) (string, bool) {
 	inTool := false
 	inReply := false
 	lastReply := 0
-	for _, raw := range rawLines {
+	for i, raw := range rawLines {
 		trimmedRight := strings.TrimRight(raw, " \t\r")
 		line := strings.TrimSpace(trimmedRight)
 		topLevel := trimmedRight == line
@@ -164,10 +174,13 @@ func detectWorkerHardQuotaScreen(screen, task string) (string, bool) {
 		}
 		isReplyContinuation := false
 		if line != "" && !inTool && !marker && inReply {
-			// An explicit retry/status banner is itself terminal state, even
-			// when it is rendered before the error block. Markdown authoring
-			// syntax is the exception: bold/heading rows remain report prose.
-			if !hardQuotaMarkdownProseRe.MatchString(line) && (isHardQuotaStatusBoundary(line) || workerCLIRetryLoopRe.MatchString(line)) {
+			var nextRaw string
+			if i+1 < len(rawLines) {
+				nextRaw = rawLines[i+1]
+			}
+			// Only a diagnostic or retry banner can end the assistant reply.
+			if !hardQuotaMarkdownProseRe.MatchString(line) &&
+				(isHardQuotaStatusBoundary(line, nextRaw) || workerCLIRetryLoopRe.MatchString(line)) {
 				inReply = false
 			} else {
 				isReplyContinuation = true
@@ -187,23 +200,52 @@ func detectWorkerHardQuotaScreen(screen, task string) (string, bool) {
 	if len(tail) == 0 {
 		return "", false
 	}
+	filterDiagnosticLines := func(rows []hardQuotaLine, dropCode bool) []hardQuotaLine {
+		out := make([]hardQuotaLine, 0, len(rows))
+		for _, info := range rows {
+			t := strings.Trim(info.line, "⎿⏺●•✗✘⚠■│∷>❯ ")
+			if t == "" {
+				continue
+			}
+			if info.isTool || info.isReply || isHardQuotaDetectorLine(t) ||
+				hardQuotaMarkdownProseRe.MatchString(t) || workerTaskEchoLine(t, task) {
+				continue
+			}
+			if dropCode {
+				if isHardQuotaCodeLine(t) {
+					continue
+				}
+			} else if strings.HasPrefix(t, "@@") || strings.HasPrefix(t, "+++") || strings.HasPrefix(t, "---") {
+				continue
+			}
+			info.line = t
+			out = append(out, info)
+		}
+		return out
+	}
+	// Scan the full recent post-reply diagnostic block (up to 32 non-empty rows)
+	// for explicit auth errors (401/403/407 or login/permission failure) before
+	// classifying hard quota. Keep bracketed/JSON error log lines here so
+	// "[gateway] returned HTTP 403" or non-leading "gateway returned HTTP 401"
+	// always vetoes automatic failover.
+	authTail := tail
+	if len(authTail) > 32 {
+		authTail = authTail[len(authTail)-32:]
+	}
+	if authFiltered := filterDiagnosticLines(authTail, false); len(authFiltered) > 0 {
+		authLines := make([]string, 0, len(authFiltered))
+		for _, info := range authFiltered {
+			authLines = append(authLines, info.line)
+		}
+		if isConvAuthError(strings.Join(authLines, "\n")) {
+			return "", false
+		}
+	}
+
 	if len(tail) > 16 {
 		tail = tail[len(tail)-16:]
 	}
-
-	filtered := make([]hardQuotaLine, 0, len(tail))
-	for _, info := range tail {
-		t := strings.Trim(info.line, "⎿⏺●•✗✘⚠■│∷>❯ ")
-		if t == "" {
-			continue
-		}
-		if info.isTool || info.isReply || isHardQuotaCodeLine(t) || isHardQuotaDetectorLine(t) ||
-			hardQuotaMarkdownProseRe.MatchString(t) || workerTaskEchoLine(t, task) {
-			continue
-		}
-		info.line = t
-		filtered = append(filtered, info)
-	}
+	filtered := filterDiagnosticLines(tail, true)
 	for i, info := range filtered {
 		line := info.line
 		if !hardQuotaLineMatches(line) {
@@ -226,7 +268,7 @@ func detectWorkerHardQuotaScreen(screen, task string) (string, bool) {
 		if !workerCLIRetryLoopRe.MatchString(window) {
 			continue
 		}
-		if transientRateBurstRe.MatchString(window) || !workerHardQuotaContextRe.MatchString(window) {
+		if transientRateBurstRe.MatchString(window) || !workerHardQuotaContextRe.MatchString(window) || isConvAuthError(window) {
 			continue
 		}
 		return clip(line, 200), true
@@ -279,12 +321,33 @@ func (sp *Super) failWorkerHardQuota(ctx context.Context, w *Worker, msg string)
 	w.RuntimeError = true
 	w.LastError = errMsg
 	w.Note = errMsg
-	// A dedicated document worker must settle its pending extension turn so
-	// the external conversation is not left waiting forever.
-	sp.failWorkerDocTurnLocked(w, "专属助手额度已耗尽，请在 Duomu 查看会话")
-	sp.ingestWorkerEventLocked(thread, name, formatWorkerHardQuotaTrigger(name, kind, msg), name+" 的额度已耗尽，已停止，请换一个引擎继续", "error")
+	var fallbackActivity *ActivityLogInput
+	if w.Conv != "" {
+		// Dedicated conversation workers stay strictly isolated from the main
+		// Router: never ingest a worker trigger back to chat:main. Try one
+		// automatic fallback to the active/backup channel; otherwise surface a
+		// human-visible error entry with retry_trigger for manual switching.
+		convTrigger := w.ConvTrigger
+		var switched bool
+		fallbackActivity, switched = sp.tryAutoFallbackConvHardQuotaLocked(w, convTrigger, msg)
+		if !switched {
+			w.LastFailedTrigger = convTrigger
+			sp.failWorkerConvTurnLocked(w, "专属助手额度已耗尽，请在 Duomu 查看会话")
+			label := w.Conv
+			if sp.s != nil && sp.s.ext != nil {
+				label = sp.s.ext.convLabel(w.Conv)
+			}
+			sp.notifyConvErrorLocked(w, convTrigger, fmt.Sprintf("专属助手 %s（%s）额度已耗尽，未发回外部会话：%s", w.Name, label, clip(msg, 200)))
+		}
+	} else {
+		// A dedicated document worker must settle its pending extension turn so
+		// the external conversation is not left waiting forever.
+		sp.failWorkerDocTurnLocked(w, "专属助手额度已耗尽，请在 Duomu 查看会话")
+		sp.ingestWorkerEventLocked(thread, name, formatWorkerHardQuotaTrigger(name, kind, msg), name+" 的额度已耗尽，已停止，请换一个引擎继续", "error")
+	}
 	sp.changed()
 	sp.mu.Unlock()
+	sp.recordWorkerStopActivity(fallbackActivity)
 
 	if sp.s == nil || sp.s.herdr == nil || pane == "" {
 		return

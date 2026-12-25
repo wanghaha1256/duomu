@@ -304,16 +304,17 @@ class Extension(PendingMessages):
             text = text.rstrip()[:-len(footer)].rstrip()
         try:
             link = p.get("link") or ""
+            broadcast = {"allow_broadcast": True} if p.get("allow_broadcast") is True else {}
             if expected:
                 if images or files or footer or p.get("reply_to") or p.get("reply_mode"):
                     raise lark.NotSent("以本人身份只支持直接发送文字")
                 mid = backend.post_bot_dm_text(expected, chat, text)
             elif images or files or link:
                 mid = backend.post(chat, text, footer, p.get("reply_to") or "", p.get("reply_mode") or "",
-                                   images=images, files=files, link=link)
+                                   images=images, files=files, link=link, **broadcast)
             else:
                 args = (chat, text, footer, p.get("reply_to") or "")
-                mid = backend.post(*args, p["reply_mode"]) if p.get("reply_mode") else backend.post(*args)
+                mid = backend.post(*args, p["reply_mode"], **broadcast) if p.get("reply_mode") else backend.post(*args, **broadcast)
         except lark.NotSent as e:
             self._mark(ref, None)
             raise peer.Error("cannot_send", str(e))

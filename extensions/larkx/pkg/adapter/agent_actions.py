@@ -223,7 +223,7 @@ def _send_params(args, request_id):
     mode = _text(args, "reply_mode")
     if mode and mode not in REPLY_MODES:
         raise ValueError("无效的 reply_mode：%s" % mode)
-    params = {"ref": request_id, "chat": chat, "footer": _ai_footer(args)}
+    params = {"ref": request_id, "chat": chat, "footer": _ai_footer(args), "allow_broadcast": True}
     if _text(args, "reply_to"):
         params["reply_to"] = _text(args, "reply_to")
     if mode:
@@ -315,6 +315,84 @@ def _message_readers(ext, args, rid):
     readers = payload.get("group_readers") or {}
     return _result("消息 %s 已读 %d 人、未读 %d 人" % (
         mid, len(readers.get("read") or []), len(readers.get("unread") or [])), items=[payload])
+
+def _urgent_message(ext, args, rid):
+    b = ext._backend()
+    chat, mid = _require(args, "chat"), _require(args, "message_id")
+    utype = (_text(args, "type") or "app").lower()
+    if utype not in ("app", "sms", "phone"):
+        raise ValueError("type 必须是 app、sms 或 phone")
+    if utype in ("sms", "phone") and not _bool(args, "confirm_disturb", default=False):
+        raise ValueError("短信或电话加急会强打扰对方并消耗企业加急额度，确认发送请显式传 confirm_disturb=true")
+    raw_users = _text(args, "users")
+    uids = []
+    if raw_users:
+        lower = raw_users.lower()
+        if lower in ("at", "unread"):
+            targets_res = b.inbox_lark_action({"action": "urgent_targets", "chat_id": chat, "message_id": mid}) or {}
+            info = targets_res.get("urgent_targets") or {}
+            if lower == "unread" and not info.get("read_state_known"):
+                raise ValueError("暂时无法获取该消息的已读回执，请明确指定加急接收人 ID")
+            if utype in ("sms", "phone") and info.get("restrictions_unknown"):
+                raise peer.Error("restrictions_unavailable", "暂时无法校验短信/电话加急限制，已阻止发送强打扰")
+            if info.get("kind") == "dm":
+                peer_obj = info.get("peer") or {}
+                if not peer_obj.get("id"):
+                    raise ValueError("暂时无法识别私聊接收人")
+                if lower == "at" and not peer_obj.get("mentioned"):
+                    raise ValueError("私聊消息未 @ 对方，请省略 users 直接加急私聊对方")
+                if lower == "unread" and peer_obj.get("unread") is not True:
+                    raise ValueError("私聊对方已读该消息，没有未读可加急成员")
+                if utype in ("sms", "phone") and not peer_obj.get("sms_phone", True):
+                    raise ValueError("私聊对方当前不支持%s加急" % ("短信" if utype == "sms" else "电话"))
+                uids = [str(peer_obj["id"])]
+            else:
+                members = info.get("members") or []
+                picked = [m for m in members if (m.get("mentioned") if lower == "at" else m.get("unread") is True)]
+                if utype in ("sms", "phone"):
+                    picked = [m for m in picked if m.get("sms_phone", True)]
+                uids = [str(m["id"]) for m in picked if m.get("id")]
+            if not uids:
+                label = "被 @" if lower == "at" else "未读"
+                raise ValueError("没有符合条件的%s可加急成员" % label)
+        else:
+            uids = _split_tokens(raw_users)
+    if len(uids) > 200:
+        raise ValueError("单次加急最多选择 200 人，当前已选 %d 人，请缩小范围" % len(uids))
+    payload = b.inbox_lark_action({
+        "action": "urgent", "chat_id": chat, "message_id": mid,
+        "urgent_type": utype, "user_ids": uids,
+    }) or {}
+    urgent = payload.get("urgent") or {}
+    confirmed = urgent.get("chatter_ids") or []
+    skipped = urgent.get("skipped_ids") or []
+    unconfirmed = urgent.get("unconfirmed_ids") or []
+    noun = {"app": "应用内", "sms": "短信", "phone": "电话"}[utype]
+    text = "已对消息 %s 发起%s加急（确认 %d 人）" % (mid, noun, len(confirmed))
+    if skipped:
+        text += "；跳过 %d 人" % len(skipped)
+    if unconfirmed:
+        text += "；未确认 %d 人" % len(unconfirmed)
+    return _result(text, items=[payload])
+
+def _list_chat_members(ext, args, rid):
+    b = ext._backend()
+    chat = _require(args, "chat")
+    query = _text(args, "query")
+    raw_limit = args.get("limit")
+    limit = 50 if raw_limit in (None, "") else _nonneg_int(raw_limit, "limit")
+    if limit == 0 or limit > 200:
+        limit = min(max(limit, 50), 200)
+    payload = b.inbox_lark_action({"action": "members", "chat_id": chat, "query": query, "limit": limit}) or {}
+    members = payload.get("members") or []
+    total = payload.get("total", len(members))
+    can_at_all = bool(payload.get("can_at_all"))
+    text = "群 %s 返回 %d 名成员（共 %d 人%s）" % (
+        chat, len(members), total, "，支持 @所有人" if can_at_all else "")
+    preview = "、".join("%s(%s)" % (m.get("name") or "", m.get("id") or "") for m in members[:5] if m.get("id"))
+    if preview:
+        text += "：" + preview + (" 等" if len(members) > 5 else "")
+    return _result(text, items=[payload])
 
 def _list_emojis(ext, args, rid):
     catalog = ext._backend().emoji_picker() or {}
@@ -469,6 +547,7 @@ HANDLERS = {
     "edit_message": _edit_message, "recall_message": _recall_message, "react_message": _react_message,
     "forward_message": _forward_message, "forward_topic": _forward_topic,
     "subscribe_topic": _subscribe_topic, "mark_read": _mark_read,
+    "urgent_message": _urgent_message, "list_chat_members": _list_chat_members,
     "message_readers": _message_readers, "list_emojis": _list_emojis,
     "card_action": _card_action, "calendar_rsvp": _calendar_rsvp,
     "read_doc_comments": _read_doc_comments, "draft_doc_reply": _draft_doc_reply,

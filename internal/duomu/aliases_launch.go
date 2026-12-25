@@ -9,7 +9,7 @@ import (
 
 // herdr's agent.start types the agent's own command (claude, codex, agy) at
 // the pane's shell prompt, so an alias with another name never runs. To start
-// through one, Collie types the alias itself, waits for herdr to see the agent
+// through one, Duomu types the alias itself, waits for herdr to see the agent
 // it launches, then gives it its name as agent.start would.
 
 const (
@@ -73,7 +73,7 @@ func (s *Server) startThroughAlias(ctx context.Context, paneID, name, herdrKind 
 	if err != nil {
 		return err
 	}
-	line, err := shellLine(append([]string{a.Name}, aliasArgs(a, args)...))
+	line, err := aliasLaunchLine(herdrKind, a, args)
 	if err == nil && a.Via != "" {
 		line, err = shellLine([]string{a.Via, "-ic", line})
 	}

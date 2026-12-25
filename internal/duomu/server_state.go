@@ -44,7 +44,7 @@ type AgentView struct {
 	IsRouter        bool       `json:"is_router"`
 	WorkerShell     bool       `json:"worker_shell,omitempty"` // a running worker's shell pane while its agent starts (ended leftovers stay visible)
 	Machine         string              `json:"machine"`
-	Run             *[2]string          `json:"run,omitempty"` // model, effort: its latest reply's, else what Collie started it with
+	Run             *[2]string          `json:"run,omitempty"` // model, effort: its latest reply's, else what Duomu started it with
 	PendingSwitch   *pendingModelSwitch `json:"pending_switch,omitempty"`
 	SwitchFailure   *modelSwitchFailure `json:"switch_failure,omitempty"`
 	Context         *ctxUsage           `json:"context,omitempty"`
@@ -104,7 +104,7 @@ func (s *Server) state(ctx context.Context) PaneState {
 		agentsByPane[a.PaneID] = a
 		names[a.PaneID] = deref(a.Name)
 		if s.sup != nil {
-			if isRouterAgent(a, router, machine, routerDir) {
+			if s.herdr.isRouterAgent(a, router, machine, routerDir) {
 				routerPane = a.PaneID
 			}
 		} else if names[a.PaneID] == routerName {
@@ -237,7 +237,7 @@ func (s *Server) state(ctx context.Context) PaneState {
 				v.Run = &out
 			}
 		}
-		if v.IsRouter || s.isWorkbenchRouterDir(cwd) || cwd != "" && v.Machine == machine && cwd == routerDir {
+		if v.IsRouter || s.isWorkbenchRouterDir(cwd) || v.Machine == machine && s.herdr.samePath(machine, cwd, routerDir) {
 			// A native title can be generated from the last prompt, including a
 			// browser-private question. The shared state uses the existing label.
 			v.Title, v.Topic = "Duomu", ""
@@ -406,6 +406,11 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	restartCh, alreadyRestarting, restartReason, restartGrace := s.restartNotify()
+	if alreadyRestarting {
+		_ = sse.sendRestarting(restartReason, restartGrace)
+		return
+	}
 	var ch chan struct{}
 	if s.sup != nil {
 		c, done := s.sup.subscribe()
@@ -490,7 +495,7 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 		return err
 	}
 
-	// Collie's chat/decisions first: it is quick, and a message or dismiss
+	// Duomu's chat/decisions first: it is quick, and a message or dismiss
 	// should show before the slower look across every computer's sessions.
 	if err := sendSuper(); err != nil {
 		return
@@ -502,6 +507,10 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-restartCh:
+			reason, remGrace := s.restartInfo()
+			_ = sse.sendRestarting(reason, remGrace)
 			return
 		case <-beat.C:
 			// A named event rather than an SSE comment so the browser's

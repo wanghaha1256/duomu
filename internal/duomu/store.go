@@ -80,13 +80,16 @@ type Worker struct {
 	SummaryTitle string `json:"summary_title,omitempty"`
 	// Conv is the extension conversation it answers ("" for other workers):
 	// each turn's last message goes back there instead of to the Router.
-	Conv             string    `json:"conv,omitempty"`
-	BotAgentLaunch   string    `json:"bot_agent_launch,omitempty"`
-	BotAgentRetiring bool      `json:"bot_agent_retiring,omitempty"`
-	ConvTrigger      string    `json:"conv_trigger,omitempty"`
-	ConvStartedAt    time.Time `json:"conv_started_at,omitzero"`
-	ConvProgressAt   time.Time `json:"conv_progress_at,omitzero"`
-	Restricted       bool      `json:"restricted,omitempty"`
+	Conv              string    `json:"conv,omitempty"`
+	BotAgentLaunch    string    `json:"bot_agent_launch,omitempty"`
+	BotAgentRetiring  bool      `json:"bot_agent_retiring,omitempty"`
+	ConvTrigger       string    `json:"conv_trigger,omitempty"`
+	ConvStartedAt     time.Time `json:"conv_started_at,omitzero"`
+	ConvProgressAt    time.Time `json:"conv_progress_at,omitzero"`
+	FollowedFallback  bool      `json:"followed_fallback,omitempty"`
+	FallbackGen       uint64    `json:"fallback_gen,omitempty"`
+	LastFailedTrigger string    `json:"last_failed_trigger,omitempty"`
+	Restricted        bool      `json:"restricted,omitempty"`
 	AskPermissions   bool      `json:"ask_permissions,omitempty"`
 	RestrictedLaunch bool      `json:"restricted_launch,omitempty"` // started with explicit CLI restrictions
 	// DraftTrigger identifies a dedicated draft turn independently of the in-memory draft's lifetime.
@@ -104,7 +107,7 @@ type Worker struct {
 	askMuted           bool // computed on the browser snapshot
 	compacting         bool // live compaction observed on the pane without changing persisted Status
 	busyPhase          workerBusyPhase
-	// ResumeAt is when Collie tells it to carry on after its agent stopped
+	// ResumeAt is when Duomu tells it to carry on after its agent stopped
 	// on an error that passes (worker_resume.go); Resumed counts those in a row.
 	ResumeAt      time.Time `json:"resume_at,omitempty"`
 	Resumed       int       `json:"resumed,omitempty"`
@@ -245,7 +248,7 @@ type Settings struct {
 	WorkerAgentSettings
 	RouterKind string   `json:"router_kind"`
 	RouterArgs []string `json:"router_args,omitempty"`
-	// RouterMachine: the computer Collie itself runs on, "" for the hub.
+	// RouterMachine: the computer Duomu itself runs on, "" for the hub.
 	RouterMachine string `json:"router_machine,omitempty"`
 	// Model and thinking effort, "" for the agent's own default.
 	RouterModel  string `json:"router_model,omitempty"`
@@ -271,22 +274,22 @@ type Settings struct {
 	// The old limit in words (a Chinese character counted as half a word); read once to migrate.
 	ReplyWords int  `json:"reply_words,omitempty"`
 	Paused     bool `json:"paused,omitempty"`
-	// Collie starts itself in a fresh session (memory.md carries over) once its
+	// Duomu starts itself in a fresh session (memory.md carries over) once its
 	// context is this full: 0 means the default (60), -1 never.
 	RotatePct int `json:"rotate_pct,omitempty"`
 	// WorkerCompactPct triggers `/compact` before delivering to a worker whose
 	// context usage reaches this percent: 0 means the default (80), -1 never.
 	WorkerCompactPct int `json:"worker_compact_pct,omitempty"`
-	// When Collie dreams (reviews recent sessions and tidies its memory):
+	// When Duomu dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
-	// Collie and its workers run with the agent's permission checks off
+	// Duomu and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.
 	AskPermissions bool `json:"ask_permissions,omitempty"`
 	// Automatically approve command and permission prompts and skip CLI update
 	// prompts; hot-reloaded without restart. Explicit false must persist.
 	AutoApproveCommand bool `json:"auto_approve_command"`
-	// What the UI calls the sessions Collie started: "" or "topic" the title
+	// What the UI calls the sessions Duomu started: "" or "topic" the title
 	// the agent gave its session (default), "name" their worker name.
 	WorkerTitle      string `json:"worker_title,omitempty"`
 	AutoArchive      bool   `json:"auto_archive"`
@@ -300,7 +303,7 @@ type Settings struct {
 	// mentions and their own trigger word ("" for /aiq).
 	ExtOtherTriggerEnabled bool   `json:"ext_other_trigger_enabled,omitempty"`
 	ExtOtherTrigger        string `json:"ext_other_trigger,omitempty"`
-	// ExtWorkingReaction is the Feishu reaction added when Collie starts on a
+	// ExtWorkingReaction is the Feishu reaction added when Duomu starts on a
 	// request; "" uses defaultWorkingReaction.
 	ExtWorkingReaction string `json:"ext_working_reaction,omitempty"`
 	ExtFooter          string `json:"ext_footer,omitempty"`

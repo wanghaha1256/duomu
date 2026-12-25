@@ -47,6 +47,7 @@ type Server struct {
 	delegated       delegatedCache
 	headless        headlessManager // exited CLI sessions running a native headless turn
 	sessionLaunches sessionLaunchLocks
+	restart         serverRestartSignal
 
 	leaderObservers leaderNodeProgress
 	contextLaunches sync.Map // local pane id → cached contextLaunch
@@ -159,7 +160,7 @@ func (s *Server) Routes() http.Handler {
 	h := securityHeaders(compress(cors(mux)))
 	preview := securityHeaders(compress(http.HandlerFunc(s.servePreview)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// A module's own host is its site, through the hub: none of Collie's routes.
+		// A module's own host is its site, through the hub: none of Duomu's routes.
 		if host, ok := s.wbProxyHost(r); ok && s.wbGate != nil {
 			s.serveWBProxy(w, r, host)
 			return
@@ -535,6 +536,99 @@ func newSSE(w http.ResponseWriter) (*sseWriter, bool) {
 
 func (s *sseWriter) send(event string, data []byte) error {
 	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+		return err
+	}
+	return s.f.Flush()
+}
+
+const hubRestartClientGrace = 45 * time.Second
+
+type serverRestartSignal struct {
+	mu        sync.Mutex
+	closed    bool
+	reason    string
+	startedAt time.Time
+	ch        chan struct{}
+}
+
+func (s *Server) restartNow() time.Time {
+	if s != nil && s.sup != nil {
+		return s.sup.now()
+	}
+	return time.Now()
+}
+
+func (s *Server) restartRemainingGraceLocked(now time.Time) time.Duration {
+	if s.restart.startedAt.IsZero() {
+		return hubRestartClientGrace
+	}
+	rem := hubRestartClientGrace - now.Sub(s.restart.startedAt)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (s *Server) restartNotify() (<-chan struct{}, bool, string, time.Duration) {
+	if s == nil {
+		return nil, false, "", 0
+	}
+	now := s.restartNow()
+	s.restart.mu.Lock()
+	defer s.restart.mu.Unlock()
+	if s.restart.closed {
+		return nil, true, s.restart.reason, s.restartRemainingGraceLocked(now)
+	}
+	if s.restart.ch == nil {
+		s.restart.ch = make(chan struct{})
+	}
+	return s.restart.ch, false, "", 0
+}
+
+func (s *Server) restartInfo() (string, time.Duration) {
+	if s == nil {
+		return "", 0
+	}
+	now := s.restartNow()
+	s.restart.mu.Lock()
+	defer s.restart.mu.Unlock()
+	return s.restart.reason, s.restartRemainingGraceLocked(now)
+}
+
+// beginRestart broadcasts a planned restart/shutdown notice to connected SSE
+// browsers and suppresses spurious node_offline logs while the hub exits.
+func (s *Server) beginRestart(reason string) {
+	if s == nil {
+		return
+	}
+	if reason == "" {
+		reason = "shutdown"
+	}
+	now := s.restartNow()
+	s.restart.mu.Lock()
+	if !s.restart.closed {
+		s.restart.closed = true
+		s.restart.reason = reason
+		s.restart.startedAt = now
+		if s.restart.ch != nil {
+			close(s.restart.ch)
+		}
+	}
+	s.restart.mu.Unlock()
+	if s.sup != nil {
+		s.sup.beginShutdown()
+	}
+}
+
+func (s *sseWriter) sendRestarting(reason string, grace time.Duration) error {
+	payload, err := json.Marshal(map[string]any{
+		"reason":   reason,
+		"grace_ms": int(grace / time.Millisecond),
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(s.w, "retry: 1000\nevent: restarting\ndata: %s\n\n", payload); err != nil {
 		return err
 	}
 	return s.f.Flush()

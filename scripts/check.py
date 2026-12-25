@@ -23,10 +23,23 @@ BROWSER_TESTS = (
     "scripts/test/message-toolbar-browser.test.mjs",
     "scripts/test/side-message-toolbar-browser.test.mjs",
     "scripts/test/inbox-message-hotspots-browser.test.mjs",
+    "scripts/test/inbox-urgent-mention-browser.test.mjs",
+    "scripts/test/inbox-draft-reply-target-browser.test.mjs",
     "scripts/test/ext-usage-market-browser.test.mjs",
+    "scripts/test/header-status-fresh-timeout-browser.test.mjs",
     "scripts/test/icon-tooltip-browser.test.mjs",
     "scripts/test/router-failover-banner-browser.test.mjs",
+    "scripts/test/top-status-alert-banner-browser.test.mjs",
+    "scripts/test/top-status-alert-sse-browser.test.mjs",
+    "scripts/test/conv-retry-browser.test.mjs",
     "scripts/test/mobile-send-first-tap-browser.test.mjs",
+    "scripts/test/mobile-topbar-layout-browser.test.mjs",
+    "scripts/test/foldable-topbar-responsive-browser.test.mjs",
+    "scripts/test/lark-read-body-dedup-browser.test.mjs",
+    "scripts/test/opt-double-click-browser.test.mjs",
+    "scripts/test/model-picker-diag-browser.test.mjs",
+    "scripts/test/file-reader-rich-markdown-browser.test.mjs",
+    "scripts/test/boot-logo-loader-browser.test.mjs",
 )
 
 

@@ -25,7 +25,7 @@ import (
 //	alias ccf='ANTHROPIC_BASE_URL=https://… claude --model fable[1m]'
 //
 // Each computer reads its own by running its interactive shell, so whatever
-// the rc file sources counts too; Collie can then launch through the alias
+// the rc file sources counts too; Duomu can then launch through the alias
 // instead of a bare `claude`, which would miss the alias's environment.
 
 // LauncherAlias is one alias that starts claude, codex or agy. Secret-looking
@@ -197,11 +197,25 @@ func runShell(ctx context.Context, home, bin, script string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bin, "-ic", script)
 	cmd.Dir = home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	cmd.WaitDelay = time.Second // a helper left holding stdout
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("%s -ic: %w", path.Base(bin), err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		if pgid > 0 {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+	}()
+	err := cmd.Wait()
 	if b := out.Bytes(); bytes.Contains(b, []byte(aliasEnd)) {
 		return b, nil // a nonzero exit from the rc file doesn't matter
 	}

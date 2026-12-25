@@ -21,7 +21,7 @@ import (
 )
 
 // Exited external CLI sessions (Claude Code and Antigravity) can continue in
-// place without moving into herdr: Collie runs one headless turn at a time per
+// place without moving into herdr: Duomu runs one headless turn at a time per
 // session and lets streamExternal tail the agent's own transcript on disk.
 // Running a headless turn against a live interactive session splits or corrupts
 // its transcript, so every turn hard-checks liveness / presence locks first.
@@ -284,8 +284,9 @@ func (s *Server) runHeadlessQueue(session string) {
 		cancelled := runCtx.Err() != nil
 		cancel()
 		if err != nil && !cancelled {
-			log.Printf("headless %s %s: %v", req.kind, req.session, err)
-			s.headless.publishErr(session, err.Error())
+			safeErr := redactAgyErrorText(err.Error())
+			log.Printf("headless %s %s: %s", req.kind, req.session, safeErr)
+			s.headless.publishErr(session, safeErr)
 		}
 		forgetExternal()
 		forgetDesktopRows()
@@ -323,7 +324,7 @@ func (s *Server) runHeadlessTurn(ctx context.Context, req headlessReq) error {
 			log.Printf("headless %s %s: stop process group: %v", req.kind, req.session, err)
 		}
 	})
-	streamErr := readHeadlessStream(req.kind, stdout)
+	streamErr := readHeadlessStream(req.kind, stdout, cmd.Env)
 	waitErr := cmd.Wait()
 	close(exited)
 	if ctx.Err() != nil || !stopKill() {
@@ -331,13 +332,13 @@ func (s *Server) runHeadlessTurn(ctx context.Context, req headlessReq) error {
 		return ctx.Err()
 	}
 	if streamErr != "" {
-		return errors.New(streamErr)
+		return errors.New(redactAgyErrorText(streamErr, cmd.Env))
 	}
 	if waitErr != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if msg := strings.TrimSpace(redactAgyErrorText(stderr.String(), cmd.Env)); msg != "" {
 			return errors.New(clip(oneLine(msg), 240))
 		}
-		return waitErr
+		return redactAgyError(waitErr, cmd.Env)
 	}
 	return nil
 }
@@ -389,6 +390,11 @@ func (s *Server) headlessCommand(ctx context.Context, req headlessReq) (*exec.Cm
 		}
 		args = append(args, "-p="+req.text)
 		cmd = exec.CommandContext(ctx, req.bin, args...)
+		var aliasEnv map[string]string
+		if req.alias != nil {
+			aliasEnv = req.alias.rawEnv
+		}
+		env = s.agyBackgroundEnv(ctx, env, aliasEnv)
 	default:
 		return nil, errors.New("这种 agent 不支持无头续发")
 	}
@@ -440,14 +446,14 @@ func setEnvKV(env []string, key, val string) []string {
 	return append(env, prefix+val)
 }
 
-func readHeadlessStream(kind string, r io.Reader) string {
+func readHeadlessStream(kind string, r io.Reader, envs ...[]string) string {
 	br := bufio.NewReaderSize(r, 64<<10)
 	errMsg := ""
 	for {
 		line, err := br.ReadBytes('\n')
 		line = bytes.TrimSpace(line)
 		if len(line) > 0 && line[0] == '{' {
-			if msg := parseHeadlessStreamErr(kind, line); msg != "" {
+			if msg := parseHeadlessStreamErr(kind, line, envs...); msg != "" {
 				errMsg = msg
 			}
 		}
@@ -458,7 +464,7 @@ func readHeadlessStream(kind string, r io.Reader) string {
 	return errMsg
 }
 
-func parseHeadlessStreamErr(kind string, line []byte) string {
+func parseHeadlessStreamErr(kind string, line []byte, envs ...[]string) string {
 	var ev struct {
 		Type    string `json:"type"`
 		Subtype string `json:"subtype"`
@@ -474,36 +480,66 @@ func parseHeadlessStreamErr(kind string, line []byte) string {
 	switch kind {
 	case "claude":
 		if ev.Type == "result" && ev.IsError {
-			return clip(oneLine(cmp.Or(strings.TrimSpace(ev.Result), ev.Subtype, "Claude 执行失败")), 240)
+			return clip(oneLine(redactAgyErrorText(cmp.Or(strings.TrimSpace(ev.Result), ev.Subtype, "Claude 执行失败"), envs...)), 240)
 		}
 	case "agy":
 		if ev.Type == "result" && ev.Status != "" && !strings.EqualFold(ev.Status, "SUCCESS") {
 			if s, ok := ev.Error.(string); ok && strings.TrimSpace(s) != "" {
-				return clip(oneLine(s), 240)
+				return clip(oneLine(redactAgyErrorText(s, envs...)), 240)
 			}
-			return clip(oneLine(cmp.Or(strings.TrimSpace(ev.Message), "Antigravity 执行失败（"+ev.Status+"）")), 240)
+			return clip(oneLine(redactAgyErrorText(cmp.Or(strings.TrimSpace(ev.Message), "Antigravity 执行失败（"+ev.Status+"）"), envs...)), 240)
 		}
 		if ev.Type == "error" && strings.TrimSpace(ev.Message) != "" {
-			return clip(oneLine(ev.Message), 240)
+			return clip(oneLine(redactAgyErrorText(ev.Message, envs...)), 240)
 		}
 	}
 	return ""
 }
 
 type cappedBuf struct {
-	b bytes.Buffer
+	b           bytes.Buffer
+	sawPostCap  bool
+	cutMidToken bool
+}
+
+func isCappedSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 func (c *cappedBuf) Write(p []byte) (int, error) {
 	const limit = 16 << 10
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if rem := limit - c.b.Len(); rem > 0 {
 		if len(p) > rem {
 			c.b.Write(p[:rem])
+			if !isCappedSpace(p[rem-1]) && !isCappedSpace(p[rem]) {
+				c.cutMidToken = true
+			}
+			c.sawPostCap = true
 		} else {
 			c.b.Write(p)
+		}
+		return len(p), nil
+	}
+	if !c.sawPostCap {
+		c.sawPostCap = true
+		if raw := c.b.Bytes(); len(raw) > 0 && !isCappedSpace(raw[len(raw)-1]) && !isCappedSpace(p[0]) {
+			c.cutMidToken = true
 		}
 	}
 	return len(p), nil
 }
 
-func (c *cappedBuf) String() string { return c.b.String() }
+func (c *cappedBuf) String() string {
+	raw := c.b.Bytes()
+	if c.cutMidToken {
+		i := len(raw)
+		for i > 0 && !isCappedSpace(raw[i-1]) {
+			i--
+		}
+		raw = raw[:i]
+	}
+	return string(raw)
+}

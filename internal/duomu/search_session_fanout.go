@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+var (
+	// Bounds for Phase 2 KeysOnly exact deduplication so synced directories
+	// across machines cannot trigger unbounded RPCs or blow the 2.5s budget.
+	searchSessionKeysOnlyMaxTurnsPerSource    = 4000
+	searchSessionKeysOnlyMaxSessionsPerSource = 64
+	searchSessionKeysOnlyBatchSessions        = 16
+	searchSessionKeysOnlyMaxKeysPerCall       = 5000
+)
+
 func (s *Server) machineHasLocalSessionSearch(machine string) bool {
 	if s == nil || s.herdr == nil || machine == "" {
 		return false
@@ -67,12 +76,11 @@ const (
 	unseenMachineTier = 1 << 30
 )
 
-// emittedTurnRef records compact identity metadata for a turn emitted during a
-// degraded pagination sequence so recovering sources (even when the original
-// emitter later times out or used a different key version) can still perform
-// per-turn cross-version deduplication while preserving ambiguity detection.
+// emittedTurnRef records compact identity metadata across pages so recovering
+// sources can deduplicate turns across key versions and preserve ambiguity.
 type emittedTurnRef struct {
 	KeyHash    uint64 `json:"k"`
+	RawKeyHash uint64 `json:"rk,omitempty"`
 	CompatHash uint64 `json:"c,omitempty"`
 	HasFP      bool   `json:"fp,omitempty"`
 	HasMsgTS   bool   `json:"ht,omitempty"`
@@ -492,9 +500,10 @@ func sourcePriorityBetter(a, b sourcePriorityMeta) bool {
 }
 
 type mergedSearchHit struct {
-	hit      sessionSearchHit
-	rawDocID string
-	turnKey  string
+	hit        sessionSearchHit
+	rawDocID   string
+	turnKey    string
+	rawTurnKey string
 }
 
 func mergedHitBefore(a, b mergedSearchHit) bool {
@@ -819,11 +828,18 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 			o.SessionKey = qKey
 			if o.PaneID != "" {
 				o.PaneID = join(o.PaneID, m)
+				if blocked["pane:"+o.PaneID] {
+					blocked[qKey] = true
+					return o, "", false
+				}
 			}
 			if o.ExtID != "" {
 				o.ExtID = join(o.ExtID, m)
 			}
-		} else if blocked[qKey] {
+		} else if blocked[qKey] || (o.PaneID != "" && blocked["pane:"+o.PaneID]) {
+			if qKey != "" {
+				blocked[qKey] = true
+			}
 			return o, "", false
 		}
 		if o.SourceType == "history" {
@@ -1026,14 +1042,20 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 	// one another even when legacy rows exist elsewhere in the same session.
 	totalHits := 0
 	countUncertain := false
+	anyKeysBudgetDegraded := false
 	suppressedTurnKeys := make([]map[string]bool, len(sources))
 	logicalTurnKeyBySource := make([]map[string]string, len(sources))
+	rawAliasesByLogicalKey := map[string][]string{}
 	fullyShadowedSessions := make([][]string, len(sources))
 	keysOK := make([]bool, len(sources))
 	// Track distinct candidate turn identities per compatHash across overlapping
 	// online sources so cross-page emitted-turn matching preserves ambiguity when
 	// 2+ distinct candidates exist in the same compat bucket.
 	overlapBucketCandidates := map[uint64][]parsedTurnKey{}
+	// Sessions whose Phase 2 KeysOnly candidate sets are incomplete (budget skip,
+	// hard-cap truncation, or RPC failure on at least one owner). Those sessions
+	// must only deduplicate exact keys, never cross-version compat buckets.
+	incompleteOverlapSessions := map[string]bool{}
 
 	if len(overlapList) == 0 {
 		for si := range sources {
@@ -1042,71 +1064,120 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 			}
 		}
 	} else {
-		// Fetch compact TurnKeys in parallel ONLY for the overlapping canonical sessions,
-		// sharing the single request fanoutCtx deadline and recording any failures.
+		// Fetch compact TurnKeys in parallel ONLY for bounded overlapping sessions,
+		// sharing the single request fanoutCtx deadline. When synced directories
+		// produce too many overlapping sessions or turns, proactively skip Phase 2
+		// and degrade cleanly to page-window dedup + count_uncertain=true without
+		// saturating tunnels or flagging healthy nodes as timed out.
 		turnKeysBySource := make([]map[string]bool, len(sources))
+		budgetDegraded := make([]bool, len(sources))
 		var keysLocalErr error
 		var keyWG sync.WaitGroup
-		for si := range sources {
-			if len(overlapBySource[si]) == 0 {
-				continue
+		skipAllKeysOnly := searchSessionKeysOnlyMaxSessionsPerSource > 0 && len(overlapList) > searchSessionKeysOnlyMaxSessionsPerSource
+		if skipAllKeysOnly {
+			anyKeysBudgetDegraded = true
+			countUncertain = true
+		} else {
+			for si := range sources {
+				if len(overlapBySource[si]) == 0 {
+					continue
+				}
+				sort.Strings(overlapBySource[si])
+				overlapTurns := 0
+				for _, cs := range overlapBySource[si] {
+					overlapTurns += sources[si].resp.MatchedSessionCounts[cs]
+				}
+				if (searchSessionKeysOnlyMaxSessionsPerSource > 0 && len(overlapBySource[si]) > searchSessionKeysOnlyMaxSessionsPerSource) ||
+					(searchSessionKeysOnlyMaxTurnsPerSource > 0 && overlapTurns > searchSessionKeysOnlyMaxTurnsPerSource) {
+					budgetDegraded[si] = true
+					continue
+				}
+				keyWG.Add(1)
+				go func(si int, sf []string) {
+					defer keyWG.Done()
+					matchTier := sources[si].resp.MatchTier
+					batchSize := searchSessionKeysOnlyBatchSessions
+					// Avoid splitting non-browse batches against older nodes that do
+					// not report a pinnable Phase 1 MatchTier.
+					if (q != "" && matchTier == "") || batchSize <= 0 || batchSize > len(sf) {
+						batchSize = len(sf)
+					}
+					maxKeys := searchSessionKeysOnlyMaxKeysPerCall
+					m := make(map[string]bool)
+					for startIdx := 0; startIdx < len(sf); startIdx += batchSize {
+						if ctx.Err() != nil {
+							return
+						}
+						if si > 0 && fanoutCtx.Err() != nil {
+							recordSourceErr(&sources[si], fanoutCtx.Err())
+							return
+						}
+						endIdx := min(len(sf), startIdx+batchSize)
+						chunk := sf[startIdx:endIdx]
+						var r nodeSessionSearchResponse
+						var err error
+						if si == 0 {
+							localReq := req
+							localReq.Cursor = ""
+							r, err = s.searchLocalSessionIndex(ctx, localReq, localSearchOptions{
+								ExtraBlocked:   blocked,
+								NowMS:          nowMS,
+								KeysOnly:       true,
+								SessionsFilter: chunk,
+								MatchTier:      matchTier,
+							})
+							if err != nil {
+								keysLocalErr = err
+								return
+							}
+						} else {
+							nodeReq := nodeSessionSearchRequest{
+								sessionSearchRequest: sessionSearchRequest{
+									Browse:        req.Browse,
+									Query:         q,
+									Engine:        req.Engine,
+									Role:          req.Role,
+									Since:         req.Since,
+									Session:       rewriteSessionFilterForNode(req.Session, sources[si].machineID),
+									CaseSensitive: req.CaseSensitive,
+								},
+								ExcludeKeys:    machineExcludeKeysForNode(blocked, sources[si].machineID),
+								NowMS:          nowMS,
+								KeysOnly:       true,
+								SessionsFilter: chunk,
+								MatchTier:      matchTier,
+							}
+							err = nodeJSON(fanoutCtx, sources[si].client, http.MethodPost, nodeSessionSearchPath, nodeReq, &r)
+							if err != nil {
+								recordSourceErr(&sources[si], err)
+								return
+							}
+						}
+						if r.KeysTruncated {
+							budgetDegraded[si] = true
+							return
+						}
+						for _, tk := range r.TurnKeys {
+							m[tk] = true
+							if maxKeys > 0 && len(m) > maxKeys {
+								budgetDegraded[si] = true
+								return
+							}
+						}
+					}
+					turnKeysBySource[si] = m
+					keysOK[si] = true
+				}(si, overlapBySource[si])
 			}
-			sort.Strings(overlapBySource[si])
-			keyWG.Add(1)
-			go func(si int, sf []string) {
-				defer keyWG.Done()
-				var keys []string
-				var err error
-				if si == 0 {
-					localReq := req
-					localReq.Cursor = ""
-					var r nodeSessionSearchResponse
-					r, err = s.searchLocalSessionIndex(ctx, localReq, localSearchOptions{
-						ExtraBlocked:   blocked,
-						NowMS:          nowMS,
-						KeysOnly:       true,
-						SessionsFilter: sf,
-					})
-					if err == nil {
-						keys = r.TurnKeys
-					} else {
-						keysLocalErr = err
-						return
-					}
-				} else {
-					nodeReq := nodeSessionSearchRequest{
-						sessionSearchRequest: sessionSearchRequest{
-							Browse:        req.Browse,
-							Query:         q,
-							Engine:        req.Engine,
-							Role:          req.Role,
-							Since:         req.Since,
-							Session:       rewriteSessionFilterForNode(req.Session, sources[si].machineID),
-							CaseSensitive: req.CaseSensitive,
-						},
-						ExcludeKeys:    machineExcludeKeysForNode(blocked, sources[si].machineID),
-						NowMS:          nowMS,
-						KeysOnly:       true,
-						SessionsFilter: sf,
-					}
-					var r nodeSessionSearchResponse
-					err = nodeJSON(fanoutCtx, sources[si].client, http.MethodPost, nodeSessionSearchPath, nodeReq, &r)
-					if err == nil {
-						keys = r.TurnKeys
-					} else {
-						recordSourceErr(&sources[si], err)
-						return
-					}
-				}
-				m := make(map[string]bool, len(keys))
-				for _, tk := range keys {
-					m[tk] = true
-				}
-				turnKeysBySource[si] = m
-				keysOK[si] = true
-			}(si, overlapBySource[si])
+			keyWG.Wait()
 		}
-		keyWG.Wait()
+		for _, deg := range budgetDegraded {
+			if deg {
+				anyKeysBudgetDegraded = true
+				countUncertain = true
+				break
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return resp, err
 		}
@@ -1182,6 +1253,16 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 		for _, cs := range overlapList {
 			owners := sessionOwners[cs]
 			prefix := cs + "|"
+			sessionKeysComplete := true
+			for _, si := range owners {
+				if !keysOK[si] {
+					sessionKeysComplete = false
+					break
+				}
+			}
+			if !sessionKeysComplete {
+				incompleteOverlapSessions[cs] = true
+			}
 			buckets := map[string][]bucketEntry{}
 			for oi, si := range owners {
 				if keysOK[si] {
@@ -1225,6 +1306,9 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 					uniqueByOwner[winner.oi]++
 				}
 				for _, e := range group[1:] {
+					if sessionKeysComplete && e.p.raw != logicalID && e.p.raw != winner.p.raw {
+						rawAliasesByLogicalKey[logicalID] = append(rawAliasesByLogicalKey[logicalID], e.p.raw)
+					}
 					setLogical(e.si, e.p.raw, logicalID)
 					if e.si == winner.si && e.p.raw == winner.p.raw {
 						continue
@@ -1247,6 +1331,23 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 
 			for _, ck := range bucketKeys {
 				entries := buckets[ck]
+				if !sessionKeysComplete {
+					// Partial Phase 1 window candidates cannot prove 1-to-1 legacy/v2
+					// equivalence; only collapse exact identical turn keys.
+					byRaw := map[string][]bucketEntry{}
+					var rawOrder []string
+					for _, e := range entries {
+						if _, exists := byRaw[e.p.raw]; !exists {
+							rawOrder = append(rawOrder, e.p.raw)
+						}
+						byRaw[e.p.raw] = append(byRaw[e.p.raw], e)
+					}
+					sort.Strings(rawOrder)
+					for _, raw := range rawOrder {
+						assignGroup(raw, byRaw[raw])
+					}
+					continue
+				}
 				v2Groups := map[string][]bucketEntry{}
 				var v2Order []string
 				v2Parsed := map[string]parsedTurnKey{}
@@ -1365,11 +1466,14 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 			h.DocID = qualifyRemoteDocID(h.DocID, qKey, h.Loc)
 			if h.PaneID != "" {
 				h.PaneID = join(h.PaneID, m)
+				if blocked["pane:"+h.PaneID] {
+					return mergedSearchHit{}, "", false
+				}
 			}
 			if h.ExtID != "" {
 				h.ExtID = join(h.ExtID, m)
 			}
-		} else if qKey != "" && blocked[qKey] {
+		} else if (qKey != "" && blocked[qKey]) || (h.PaneID != "" && blocked["pane:"+h.PaneID]) {
 			return mergedSearchHit{}, "", false
 		}
 		if h.SourceType == "history" {
@@ -1394,14 +1498,18 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 				logicalTK = mapped
 			}
 		}
-		return mergedSearchHit{hit: h, rawDocID: rawDocID, turnKey: logicalTK}, rawTK, true
+		return mergedSearchHit{hit: h, rawDocID: rawDocID, turnKey: logicalTK, rawTurnKey: rawTK}, rawTK, true
 	}
 
 	emittedByKey := map[uint64]bool{}
+	emittedByRawKey := map[uint64]bool{}
 	emittedByCompat := map[uint64][]emittedTurnRef{}
 	for _, ref := range emittedTurns {
 		if ref.KeyHash != 0 {
 			emittedByKey[ref.KeyHash] = true
+		}
+		if ref.RawKeyHash != 0 {
+			emittedByRawKey[ref.RawKeyHash] = true
 		}
 		if ref.CompatHash != 0 {
 			emittedByCompat[ref.CompatHash] = append(emittedByCompat[ref.CompatHash], ref)
@@ -1410,24 +1518,48 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 
 	var emittedMu sync.Mutex
 	// checkEmittedSuppression determines whether a candidate turn was already
-	// emitted on an earlier page of this degraded sequence (exact key match OR
-	// unambiguous cross-version compat match). When a cross-version match is
-	// ambiguous against 2+ distinct candidates on this page or in emitted history,
-	// it preserves the candidate and flags countUncertain = true.
-	checkEmittedSuppression := func(logicalTK string) bool {
-		if logicalTK == "" || len(emittedTurns) == 0 {
+	// emitted on an earlier page by matching logical/raw keys or unambiguous
+	// cross-version identities. Matching rawTK alongside logicalTK preserves
+	// the turn identity across changes in KeysOnly availability. When candidates are
+	// incomplete (KeysOnly skipped/truncated/failed) it only suppresses exact key
+	// matches; when a cross-version match is ambiguous against 2+ distinct
+	// candidates on this page or in emitted history, it preserves the candidate
+	// and flags countUncertain = true.
+	checkEmittedSuppression := func(cs, logicalTK, rawTK string) bool {
+		if (logicalTK == "" && rawTK == "") || len(emittedTurns) == 0 {
 			return false
 		}
-		if emittedByKey[fnv64a(logicalTK)] {
+		if logicalTK != "" && emittedByKey[fnv64a(logicalTK)] {
 			return true
 		}
-		if strings.HasPrefix(logicalTK, "ambig:") {
+		ambiguous := strings.HasPrefix(logicalTK, "ambig:")
+		if rawTK != "" {
+			rkh := fnv64a(rawTK)
+			// Complete KeysOnly can retain distinct machine-scoped ambiguous
+			// hits with the same raw key. A degraded page uses the raw key.
+			if emittedByKey[rkh] || (!ambiguous && emittedByRawKey[rkh]) {
+				return true
+			}
+		}
+		if logicalTK == "" || ambiguous {
 			return false
+		}
+		for _, alias := range rawAliasesByLogicalKey[logicalTK] {
+			aliasHash := fnv64a(alias)
+			if emittedByKey[aliasHash] || emittedByRawKey[aliasHash] {
+				return true
+			}
 		}
 		p := parseTurnKey(logicalTK)
 		cHash := fnv64a(p.compat)
 		refs := emittedByCompat[cHash]
 		if len(refs) == 0 {
+			return false
+		}
+		if anyKeysBudgetDegraded || (cs != "" && incompleteOverlapSessions[cs]) {
+			emittedMu.Lock()
+			countUncertain = true
+			emittedMu.Unlock()
 			return false
 		}
 		var compatRefs []emittedTurnRef
@@ -1516,7 +1648,8 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 			if sup != nil && sup[rawTK] {
 				continue
 			}
-			if checkEmittedSuppression(mh.turnKey) {
+			cs := canonicalSessionIdentity(mh.hit.Kind, mh.hit.Session, mh.hit.SessionKey)
+			if checkEmittedSuppression(cs, mh.turnKey, mh.rawTurnKey) {
 				continue
 			}
 			validBySource[si] = append(validBySource[si], mh)
@@ -1588,6 +1721,7 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 						NowMS:           nowMS,
 						After:           lastBoundBySource[si],
 						ExcludeSessions: fullyShadowedSessions[si],
+						MatchTier:       sources[si].resp.MatchTier,
 					})
 				} else {
 					nodeReq := nodeSessionSearchRequest{
@@ -1605,6 +1739,7 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 						NowMS:           nowMS,
 						After:           lastBoundBySource[si],
 						ExcludeSessions: fullyShadowedSessions[si],
+						MatchTier:       sources[si].resp.MatchTier,
 					}
 					err = nodeJSON(fanoutCtx, sources[si].client, http.MethodPost, nodeSessionSearchPath, nodeReq, &nextResp)
 				}
@@ -1722,9 +1857,9 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 
 	hasMore := len(deduped) > start+len(pageMerged) || (len(pageMerged) > 0 && anyHealthySourceHasMore)
 
-	buildRecoveryState := func() (map[string]int, string) {
-		if !anySourceDegraded && !anyDegradedIncomplete && len(cur.MachineTier) == 0 && len(emittedTurns) == 0 && cur.RecoveryStateID == "" {
-			return nil, ""
+	buildMachineTier := func() map[string]int {
+		if !anySourceDegraded && !anyDegradedIncomplete && !anyKeysBudgetDegraded && len(cur.MachineTier) == 0 {
+			return nil
 		}
 		nextTier := make(map[string]int, len(cur.MachineTier)+len(sources))
 		maxTier := 0
@@ -1753,22 +1888,45 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 			}
 		}
 		if len(nextTier) == 0 {
-			nextTier = nil
+			return nil
 		}
+		return nextTier
+	}
 
+	buildRecoveryState := func() (map[string]int, string) {
+		nextTier := buildMachineTier()
+		// Full KeysOnly can choose a different replica from a later degraded
+		// page. Record the emitted identities as soon as replicas overlap.
+		if len(overlapList) == 0 && !anySourceDegraded && !anyDegradedIncomplete && len(nextTier) == 0 && len(emittedTurns) == 0 {
+			return nil, ""
+		}
 		newRefs := make([]emittedTurnRef, 0, len(pageMerged))
 		seenNew := make(map[uint64]bool, len(pageMerged))
+		seenNewRaw := make(map[uint64]bool, len(pageMerged))
 		for _, mh := range pageMerged {
-			if mh.turnKey == "" {
+			if mh.turnKey == "" && mh.rawTurnKey == "" {
 				continue
 			}
-			kh := fnv64a(mh.turnKey)
-			if emittedByKey[kh] || seenNew[kh] {
+			kh := uint64(0)
+			if mh.turnKey != "" {
+				kh = fnv64a(mh.turnKey)
+			}
+			rkh := uint64(0)
+			if mh.rawTurnKey != "" && mh.rawTurnKey != mh.turnKey {
+				rkh = fnv64a(mh.rawTurnKey)
+			}
+			if (kh == 0 || emittedByKey[kh] || seenNew[kh]) && (rkh == 0 || emittedByRawKey[rkh] || emittedByKey[rkh] || seenNewRaw[rkh]) {
 				continue
 			}
-			seenNew[kh] = true
-			ref := emittedTurnRef{KeyHash: kh}
-			if !strings.HasPrefix(mh.turnKey, "ambig:") {
+			if kh != 0 {
+				seenNew[kh] = true
+			}
+			if rkh != 0 {
+				seenNewRaw[rkh] = true
+			}
+			ref := emittedTurnRef{KeyHash: kh, RawKeyHash: rkh}
+			cs := canonicalSessionIdentity(mh.hit.Kind, mh.hit.Session, mh.hit.SessionKey)
+			if !strings.HasPrefix(mh.turnKey, "ambig:") && !anyKeysBudgetDegraded && !incompleteOverlapSessions[cs] {
 				p := parseTurnKey(mh.turnKey)
 				ref.CompatHash = fnv64a(p.compat)
 				ref.HasFP = p.hasFP
@@ -1776,6 +1934,16 @@ func (s *Server) SearchSessions(ctx context.Context, req sessionSearchRequest) (
 				ref.MsgTS = p.msgTS
 			}
 			newRefs = append(newRefs, ref)
+			// A later incomplete page can expose a raw key from a replica
+			// that full KeysOnly already matched to this emitted turn.
+			for _, alias := range rawAliasesByLogicalKey[mh.turnKey] {
+				aliasHash := fnv64a(alias)
+				if emittedByKey[aliasHash] || emittedByRawKey[aliasHash] || seenNewRaw[aliasHash] {
+					continue
+				}
+				seenNewRaw[aliasHash] = true
+				newRefs = append(newRefs, emittedTurnRef{RawKeyHash: aliasHash})
+			}
 		}
 		nextRecoveryID, _ := idx.storeRecoveryEmitted(cur.RecoveryStateID, cur.EmittedTurns, newRefs)
 		return nextTier, nextRecoveryID

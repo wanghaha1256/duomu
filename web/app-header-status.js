@@ -25,7 +25,7 @@ duomuApp.register(function* (shared) {
     openTimer: 0, closeTimer: 0, ttlTimer: 0, lastPointerDownAt: 0,
     suppressFocusOpen: false, pendingFocusId: "",
   };
-  function mergeHeaderStatusSlots(prevSlots, nextSlots, now = Date.now()) {
+  function mergeHeaderStatusSlots(prevSlots, nextSlots, now = Date.now(), { fresh = false } = {}) {
     const next = Array.isArray(nextSlots) ? nextSlots : [];
     const prevById = new Map((Array.isArray(prevSlots) ? prevSlots : []).map((s) => [s?.id, s]));
     const persistIds = new Set();
@@ -49,7 +49,12 @@ duomuApp.register(function* (shared) {
       }
       if (prev && shared.hsCache.hasReadableStatus(prev) && (slot.state === "error" || slot.state === "starting")
         && typeof prevSavedAt === "number" && now - prevSavedAt <= shared.hsCache.CACHE_TTL_MS) {
-        return shared.hsCache.markCachedCopy(prev, prevSavedAt, now);
+        const cached = shared.hsCache.markCachedCopy(prev, prevSavedAt, now);
+        if (fresh && slot.state === "error") {
+          const errMsg = slot.error || slot.status?.error || "";
+          if (errMsg) return { ...cached, status: { ...cached.status, error: errMsg } };
+        }
+        return cached;
       }
       hdrStatus.slotSavedAt.delete(slot.id);
       return slot;
@@ -210,8 +215,13 @@ duomuApp.register(function* (shared) {
       });
     });
     (0, shared.$$)("[data-hdr-slots]").forEach((el) => {
+      hsRO.observe(el);
       const head = el.closest(".d-head");
-      if (head) hsRO.observe(head);
+      if (head) {
+        hsRO.observe(head);
+        const title = head.querySelector(".d-title");
+        if (title) hsRO.observe(title);
+      }
     });
   }
   function activeHeaderModel() {
@@ -268,7 +278,7 @@ duomuApp.register(function* (shared) {
       }
     }
   }
-  async function fetchHeaderStatus({ fresh = false, silent = false } = {}) {
+  async function fetchHeaderStatus({ fresh = false, silent = false, slotId } = {}) {
     hydrateHeaderStatus();
     evictExpiredUsageCache();
     const model = activeHeaderModel();
@@ -291,11 +301,22 @@ duomuApp.register(function* (shared) {
         || shared.hsCache.isAuthSwitching(shared.store, now)
         || shared.hsCache.readAuthGen(shared.store) !== reqAuthGen) return;
       if (!Array.isArray(r?.slots)) return;
-      const { merged, persistIds } = mergeHeaderStatusSlots(hdrStatus.slots, r.slots, now);
+      const { merged, persistIds } = mergeHeaderStatusSlots(hdrStatus.slots, r.slots, now, { fresh });
       hdrStatus.slots = merged;
       hdrStatus.at = now;
       shared.hsCache.saveCachedSlots(shared.store, hdrStatus.slots, hdrStatus.slotSavedAt, persistIds, reqAuthGen, now, reqSwitching);
       scheduleUsageCacheExpiry(now);
+      if (fresh && !silent) {
+        const slot = slotId
+          ? r.slots.find((s) => s?.id === slotId)
+          : r.slots.find((s) => s?.state === "error");
+        if (slot?.state === "error" || (slotId && !slot)) {
+          const rawErr = slot?.error || slot?.status?.error || "";
+          const msg = (rawErr && (globalThis.DuomuI18n?.localizeServerText?.(rawErr) ?? globalThis.DuomuI18n?.localizeQuotaText?.(rawErr) ?? rawErr))
+            || (globalThis.DuomuI18n?.t("common.refreshFailed") ?? "刷新失败");
+          (0, shared.toast)(msg, "attn");
+        }
+      }
       if (hdrStatus.openId && !hdrStatus.slots.some((s) => s.id === hdrStatus.openId)) {
         closeHeaderStatus();
       }
@@ -315,7 +336,11 @@ duomuApp.register(function* (shared) {
         return shared.hsCache.expireUsageSlot(s, err?.message);
       });
       scheduleUsageCacheExpiry(now);
-      if (fresh && !silent) (0, shared.toast)(err?.message || (globalThis.DuomuI18n?.t("common.refreshFailed") ?? "刷新失败"), "attn");
+      if (fresh && !silent) {
+        const msg = (err?.message && (globalThis.DuomuI18n?.localizeServerText?.(err.message) ?? err.message))
+          || (globalThis.DuomuI18n?.t("common.refreshFailed") ?? "刷新失败");
+        (0, shared.toast)(msg, "attn");
+      }
     }).finally(() => {
       if (seq !== hdrStatus.seq || shared.hsCache.readAuthGen(shared.store) !== reqAuthGen) return;
       hdrStatus.loading = false;
@@ -340,7 +365,9 @@ duomuApp.register(function* (shared) {
         body: { action, args },
       });
     } catch (err) {
-      (0, shared.toast)(err?.message || (globalThis.DuomuI18n?.t("common.actionFailed") ?? "操作失败"), "attn");
+      const msg = (err?.message && (globalThis.DuomuI18n?.localizeServerText?.(err.message) ?? err.message))
+        || (globalThis.DuomuI18n?.t("common.actionFailed") ?? "操作失败");
+      (0, shared.toast)(msg, "attn");
     } finally {
       hdrStatus.acting = false;
     }
@@ -447,7 +474,7 @@ duomuApp.register(function* (shared) {
       return;
     }
     const refBtn = e.target.closest("[data-hs-refresh]");
-    if (refBtn) { e.stopPropagation(); fetchHeaderStatus({ fresh: true }); return; }
+    if (refBtn) { e.stopPropagation(); fetchHeaderStatus({ fresh: true, slotId: refBtn.dataset.hsRefresh }); return; }
     const secBtn = e.target.closest("[data-hs-sec]");
     if (secBtn) {
       e.stopPropagation();

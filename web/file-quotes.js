@@ -117,12 +117,15 @@
     return (root?.textContent ?? "").split("\n");
   }
 
+  const RICH_CHROME = ".md-code-bar, .md-code-fold, .md-table-tools, .md-table-scroll-hint, .rich-actions";
+  const nodeEl = (node) => node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
   function selectionIn(root, selection) {
     if (!root || !selection?.rangeCount || selection.isCollapsed) return null;
     const range = selection.getRangeAt(0);
     if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+    if (nodeEl(range.startContainer)?.closest?.(RICH_CHROME) && nodeEl(range.endContainer)?.closest?.(RICH_CHROME)) return null;
     const lineAt = (node, offset, end) => {
-      const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      const el = nodeEl(node);
       const marked = el.closest("[data-source-line]");
       if (marked && root.contains(marked)) {
         const lineNo = +(end ? marked.dataset.sourceEnd || marked.dataset.sourceLine : marked.dataset.sourceLine);
@@ -178,13 +181,7 @@
       <button type="button" data-quote-copy>${icon("copy")}<span data-i18n="common.copy">${tx("common.copy", "复制")}</span></button><button type="button" class="q-main">${icon("quote")}<span data-i18n="qt.quoteToInput">${tx("qt.quoteToInput", "引用到输入框")}</span></button>`;
     document.body.append(bar);
     let pending = null, gutter = null, timer, committing = false;
-    const hide = () => {
-      pending?.band?.remove();
-      if (!pending) return;
-      pending = null;
-      bar.hidden = true;
-      changed();
-    };
+    const hide = () => { pending?.band?.remove(); if (!pending) return; pending = null; bar.hidden = true; changed(); };
     function show(sel, cur, band) {
       pending?.band?.remove();
       pending = { ...sel, cur, band };
@@ -233,16 +230,11 @@
       if (cur.kind === "lark") Object.assign(picked, cur.quoteAt(picked.a));
       show(picked, cur);
     };
-    document.addEventListener("selectionchange", () => {
-      clearTimeout(timer);
-      timer = setTimeout(read, 90);
-    });
+    document.addEventListener("selectionchange", () => { clearTimeout(timer); timer = setTimeout(read, 90); });
     document.addEventListener("scroll", () => { if (!bar.hidden || pending) move(); }, { capture: true, passive: true });
     addEventListener("resize", move);
     document.addEventListener("pointerdown", (e) => {
-      if (!pending || e.target.closest(".qbar, .qt-row, .qt-menu, .fv-ln")) return;
-      gutter = null;
-      hide();
+      if (pending && !e.target.closest(".qbar, .qt-row, .qt-menu, .fv-ln")) { gutter = null; hide(); }
     });
     document.addEventListener("click", (e) => {
       const button = e.target.closest(".fv-ln button");
@@ -294,11 +286,12 @@
       const { cur, text, a, b, heading, copyText, kind, url, sheet } = pending;
       try {
         const prompt = e.target.closest("[data-prompt-button]");
-        if (prompt) await promptAction(prompt.dataset.promptButton, text);
-        else if (e.target.closest("[data-quote-copy]")) await copy(copyText || text, tx("qt.copiedSelected", "已复制选中的文字"));
-        else await add({ a, b, heading, text, version: cur.version, partial: cur.partial, node: cur.node,
+        const fileQuote = { a, b, heading, text, version: cur.version, partial: cur.partial, node: cur.node,
           path: cur.path, machine: cur.machine, at: cur.at, code: cur.code,
-          ...(kind === "lark" && { kind, url, sheet, title: cur.title, label: cur.label }) }, getView());
+          ...(kind === "lark" && { kind, url, sheet, title: cur.title, label: cur.label }) };
+        if (prompt) await promptAction(prompt.dataset.promptButton, text, fileQuote, getView());
+        else if (e.target.closest("[data-quote-copy]")) await copy(copyText || text, tx("qt.copiedSelected", "已复制选中的文字"));
+        else await add(fileQuote, getView());
         if (pending?.cur === cur && pending.text === text) {
           gutter = null;
           hide();
@@ -325,6 +318,12 @@
     return el;
   }
 
+  const badgeHost = (el) => el.cells?.[0]
+    || (el.matches?.(".rich-kpi > div") ? el.querySelector("dt") : null)
+    || (el.matches?.(".rich-timeline > li") ? el.querySelector("strong") : null)
+    || (el.matches?.("figure.rich-card") ? el.querySelector("figcaption > span") : null)
+    || el;
+
   function mark(cur, quotes) {
     cur.body.querySelectorAll(".q-on").forEach((el) => el.classList.remove("q-on"));
     cur.body.querySelectorAll(".q-num, .q-band.done").forEach((el) => el.remove());
@@ -340,7 +339,7 @@
         badge.className = "q-num";
         badge.dataset.number = i + 1;
         badge.setAttribute("aria-hidden", "true");
-        (el.cells?.[0] || el).prepend(badge);
+        badgeHost(el).prepend(badge);
       });
     });
   }
@@ -470,7 +469,7 @@
       if (!m || typeof m.id !== "string") return;
       if (m.type === "add" && m.to === tab && Number.isFinite(m.until) && m.until >= Date.now()) {
         try {
-          if (await receive(m.quote, m.target, m.until)) channel.postMessage({ type: "received", id: m.id, from: tab });
+          if (await receive(m.quote, m.target, m.until, m.meta)) channel.postMessage({ type: "received", id: m.id, from: tab });
         } catch (err) { console.warn("接收文件引用：", err); }
       }
       if (m.type === "received") {
@@ -478,14 +477,14 @@
         if (request?.to === m.from) request.finish(true);
       }
     };
-    return (to, target, quote) => {
+    return (to, target, quote, meta) => {
       if (!to || !target || to === tab) return Promise.resolve(false);
       return new Promise((resolve) => {
         const id = crypto.getRandomValues(new Uint32Array(4)).join("-"), ms = 800;
         const finish = (ok) => { clearTimeout(timer); waiting.delete(id); resolve(ok); };
         const timer = setTimeout(() => finish(false), ms);
         waiting.set(id, { to, finish });
-        channel.postMessage({ type: "add", id, to, target, quote, until: Date.now() + ms });
+        channel.postMessage({ type: "add", id, to, target, quote, meta, until: Date.now() + ms });
       });
     };
   }

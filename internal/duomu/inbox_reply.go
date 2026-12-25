@@ -14,7 +14,7 @@ import (
 	"github.com/TaoSama/duomu/internal/extproto"
 )
 
-// convSendCaps reports how Collie can send into c:
+// convSendCaps reports how Duomu can send into c:
 //   - sendAs: "self" (signed-in human, e.g. Feishu), "bot" (bound bot, e.g. WeChat), or "none"
 //   - sendMedia: "all" (images and files), "images", or "none" (text only)
 //   - noFooter: true when the extension suppresses the AI footer (e.g. WeChat)
@@ -152,6 +152,7 @@ func (h *extHost) sendInboxReplyWithWatch(c InboxConv, text string, aiFooter boo
 		now = h.sp.now()
 	}
 	o := &OutboxItem{Ref: ref, Conv: c.ID, Kind: extproto.KindAnswer, State: outPending, At: now, ReplyTo: replyTo, ReplyMode: replyMode, Personal: personal}
+	o.AllowBroadcast = c.Ext == larkxID && c.Kind == "group" && personal == nil
 	if watchRuleID != "" && watchMsgKey != "" && strings.HasPrefix(watchMsgKey, c.ID+":") {
 		o.WatchRuleID = watchRuleID
 		o.WatchMsgKey = watchMsgKey

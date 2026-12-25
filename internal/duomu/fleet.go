@@ -16,14 +16,14 @@ import (
 	"time"
 )
 
-// A Machine is one computer whose herdr Collie can drive: the hub's own
+// A Machine is one computer whose herdr Duomu can drive: the hub's own
 // machine, or a computer whose node has dialed in (see node.go).
 type Machine struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	OS    string `json:"os,omitempty"`
 	Cores int    `json:"cores,omitempty"`
-	// Version of collie it runs; "" for nodes from before v0.2.5.
+	// Version of duomu it runs; "" for nodes from before v0.2.5.
 	Version          string `json:"version,omitempty"`
 	diagnostics      bool
 	diskScan         bool
@@ -70,8 +70,9 @@ type Herdr struct {
 	mu       sync.RWMutex
 	local    *Machine
 	remote   map[string]*Machine
-	names    map[string]string // agent name → its pane id, suffixed on remote machines
-	located  map[agentLocation]string
+	names          map[string]string // agent name → its pane id, suffixed on remote machines
+	located        map[agentLocation]string
+	locatedEntries map[agentLocation][]locatedPane // ordered live panes (winner first) with original rawCwd
 	onChange func()
 	closeMu  sync.Mutex
 	closes   map[string]*machineCloses // per-machine recent workspace.close/pane.close records
@@ -81,7 +82,7 @@ type Herdr struct {
 	// nil leaves Prompt with the screen alone.
 	logged func(ctx context.Context, pane, probe string, since int64) (size int64, found, ok bool)
 
-	// named remembers the names Collie gave the agents it started. herdr 0.8
+	// named remembers the names Duomu gave the agents it started. herdr 0.8
 	// drops an agent's name once the launch is confirmed; newer versions keep
 	// it, and their answer wins.
 	named     map[string]string // pane id → name
@@ -89,7 +90,7 @@ type Herdr struct {
 	nameRev   map[string]uint64 // agent name → latest Remember/forget sequence
 	saveNames func(map[string]string)
 
-	// runs: the model and effort Collie started an agent with ("" = the
+	// runs: the model and effort Duomu started an agent with ("" = the
 	// agent's own default), by pane id. What it runs now may differ if the
 	// human switched models inside the agent.
 	runs          map[string][2]string
@@ -177,7 +178,7 @@ func (h *Herdr) LoadNames(m map[string]string, save func(map[string]string)) {
 	h.saveNames = save
 }
 
-// Remember records the name of an agent Collie started in pane.
+// Remember records the name of an agent Duomu started in pane.
 func (h *Herdr) Remember(pane, name string) {
 	if pane == "" || name == "" {
 		return
@@ -406,6 +407,7 @@ func (h *Herdr) attach(m *Machine) {
 		forgetMachineTitles(m.ID)
 	}
 	h.remote[m.ID] = m
+	h.rekeyLocatedLocked(m.ID)
 	cb := h.onChange
 	h.mu.Unlock()
 	if cb != nil {
@@ -596,9 +598,93 @@ func (h *Herdr) listedPaneOfName(name string) string {
 type agentLocation struct{ name, machine, cwd string }
 
 func (h *Herdr) listedPaneAt(location agentLocation) string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.located[location]
+	if h == nil {
+		return ""
+	}
+	if location.machine != "" {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		home, realHome := h.machineHomesLocked(location.machine)
+		want := normalizeMachinePath(location.machine, home, realHome, location.cwd)
+		if pane := h.locatedPaneLocked(agentLocation{location.name, location.machine, want}); pane != "" {
+			return pane
+		}
+		if want == "" {
+			return ""
+		}
+		var bestCwd, bestPane string
+		checkCand := func(loc agentLocation, pane string) {
+			if pane == "" || loc.name != location.name || loc.machine != location.machine || loc.cwd == "" {
+				return
+			}
+			if normalizeMachinePath(location.machine, home, realHome, loc.cwd) != want {
+				return
+			}
+			if bestPane == "" || loc.cwd < bestCwd {
+				bestCwd, bestPane = loc.cwd, pane
+			}
+		}
+		for loc, pane := range h.located {
+			checkCand(loc, pane)
+		}
+		for loc, entries := range h.locatedEntries {
+			if len(entries) > 0 && h.located[loc] == "" {
+				checkCand(loc, entries[0].pane)
+			}
+		}
+		return bestPane
+	}
+
+	// Local machine (""): keep OS symlink resolution outside h.mu, re-reading if
+	// local home/realHome changes concurrently so want and located always use the
+	// same metadata snapshot.
+	type candidate struct{ cwd, pane string }
+	var (
+		home, realHome string
+		want           string
+		cands          []candidate
+	)
+	for {
+		h.mu.RLock()
+		home, realHome = h.machineHomesLocked("")
+		h.mu.RUnlock()
+		want = normalizeMachinePath("", home, realHome, location.cwd)
+		h.mu.RLock()
+		if curHome, curRealHome := h.machineHomesLocked(""); curHome != home || curRealHome != realHome {
+			h.mu.RUnlock()
+			continue
+		}
+		if pane := h.locatedPaneLocked(agentLocation{location.name, "", want}); pane != "" {
+			h.mu.RUnlock()
+			return pane
+		}
+		if want == "" {
+			h.mu.RUnlock()
+			return ""
+		}
+		cands = cands[:0]
+		for loc, pane := range h.located {
+			if pane != "" && loc.name == location.name && loc.machine == "" && loc.cwd != "" {
+				cands = append(cands, candidate{cwd: loc.cwd, pane: pane})
+			}
+		}
+		for loc, entries := range h.locatedEntries {
+			if len(entries) > 0 && h.located[loc] == "" && loc.name == location.name && loc.machine == "" && loc.cwd != "" {
+				cands = append(cands, candidate{cwd: loc.cwd, pane: entries[0].pane})
+			}
+		}
+		h.mu.RUnlock()
+		break
+	}
+	if len(cands) > 1 {
+		sort.Slice(cands, func(i, j int) bool { return cands[i].cwd < cands[j].cwd })
+	}
+	for _, c := range cands {
+		if normalizeMachinePath("", home, realHome, c.cwd) == want {
+			return c.pane
+		}
+	}
+	return ""
 }
 
 func (h *Herdr) paneOfName(ctx context.Context, name string) string {

@@ -86,7 +86,7 @@ func (s *Server) asideStreamOn(ctx context.Context, machine string, run asideRun
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(raw, &e) == nil && strings.TrimSpace(e.Error) != "" {
-			return "", errors.New(strings.TrimSpace(e.Error))
+			return "", errors.New(redactAgyErrorText(strings.TrimSpace(e.Error)))
 		}
 		return "", fmt.Errorf("node aside stream HTTP %d", resp.StatusCode)
 	}
@@ -140,7 +140,7 @@ func (s *Server) asideStreamOn(ctx context.Context, machine string, run asideRun
 			}
 			msg := "远端流式预览中断"
 			if json.Unmarshal([]byte(raw), &ev) == nil && strings.TrimSpace(ev.Error) != "" {
-				msg = strings.TrimSpace(ev.Error)
+				msg = redactAgyErrorText(strings.TrimSpace(ev.Error))
 			}
 			if ev.Code == "truncated" {
 				streamErr = fmt.Errorf("%w: %s", errSmallModelTruncated, strings.TrimPrefix(msg, errSmallModelTruncated.Error()+": "))
@@ -225,10 +225,11 @@ func (s *Server) nodeAsideStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		payload := map[string]string{"error": err.Error()}
+		errMsg := redactAgyErrorText(err.Error())
+		payload := map[string]string{"error": errMsg}
 		if errors.Is(err, errSmallModelTruncated) {
 			payload["code"] = "truncated"
-			payload["error"] = strings.TrimPrefix(err.Error(), errSmallModelTruncated.Error()+": ")
+			payload["error"] = strings.TrimPrefix(errMsg, errSmallModelTruncated.Error()+": ")
 		}
 		_ = writeEv("error", payload)
 		return
@@ -326,7 +327,11 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
-		cmd, err := s.asideCommand(runCtx, path, args, aliasEnv, via)
+		var baseEnv []string
+		if bin == "agy" {
+			baseEnv = setEnvKV(s.agyBackgroundEnv(runCtx, asideEnv(os.Environ()), aliasEnv), "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+		}
+		cmd, err := s.asideCommand(runCtx, path, args, aliasEnv, via, baseEnv)
 		if err != nil {
 			return "", false, err
 		}
@@ -338,7 +343,6 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 			if err != nil {
 				return "", false, err
 			}
-			cmd.Env = setEnvKV(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
 			isoHome, ierr := prepareIsolatedAgyHome(s.home, dir)
 			if ierr != nil {
 				return "", false, fmt.Errorf("isolate agy home: %w", ierr)
@@ -403,7 +407,7 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 				if len(trimmed) > 0 && trimmed[0] == '{' {
 					switch bin {
 					case "claude":
-						delta, snap, done, perr := parseClaudeStreamLine(trimmed)
+						delta, snap, done, perr := parseClaudeStreamLine(trimmed, cmd.Env)
 						if perr != nil {
 							parseErr = perr
 						} else {
@@ -417,7 +421,7 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 							}
 						}
 					case "agy":
-						delta, snap, done, perr := parseAgyStreamLine(trimmed)
+						delta, snap, done, perr := parseAgyStreamLine(trimmed, cmd.Env)
 						if perr != nil {
 							parseErr = perr
 						} else {
@@ -453,14 +457,14 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 			return full.String(), emittedAny, ctx.Err()
 		}
 		if parseErr != nil {
-			return full.String(), emittedAny, parseErr
+			return full.String(), emittedAny, redactAgyError(parseErr, cmd.Env)
 		}
 
 		if bin == "agy" {
 			if waitErr != nil || !completed {
-				reply, aerr := agyAsideOutput(ctx, rawOut.Bytes(), stderr.String(), waitErr)
+				reply, aerr := agyAsideOutput(ctx, rawOut.Bytes(), redactAgyErrorText(stderr.String(), cmd.Env), waitErr, cmd.Env)
 				if aerr != nil {
-					return full.String(), emittedAny, aerr
+					return full.String(), emittedAny, redactAgyError(aerr, cmd.Env)
 				}
 				if err := emitSnapshot(reply); err != nil {
 					return full.String(), emittedAny, err
@@ -474,10 +478,10 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 		}
 
 		if waitErr != nil {
-			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			if msg := strings.TrimSpace(redactAgyErrorText(stderr.String(), cmd.Env)); msg != "" {
 				return full.String(), emittedAny, fmt.Errorf("%w: %s", waitErr, clip(oneLine(msg), 240))
 			}
-			return full.String(), emittedAny, waitErr
+			return full.String(), emittedAny, redactAgyError(waitErr, cmd.Env)
 		}
 
 		// Claude: require a structured result event (prevents silent truncation on crash/EOF).
@@ -497,7 +501,7 @@ func (s *Server) runAsideStream(ctx context.Context, run asideRun, onDelta func(
 	return reply, err
 }
 
-func parseClaudeStreamLine(raw []byte) (delta, snapshot string, done bool, err error) {
+func parseClaudeStreamLine(raw []byte, envs ...[]string) (delta, snapshot string, done bool, err error) {
 	var ev struct {
 		Type    string `json:"type"`
 		Result  string `json:"result"`
@@ -527,7 +531,7 @@ func parseClaudeStreamLine(raw []byte) (delta, snapshot string, done bool, err e
 		return "", "", false, nil
 	}
 	if ev.Error != nil && strings.TrimSpace(ev.Error.Message) != "" {
-		return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(ev.Error.Message), 240))
+		return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(redactAgyErrorText(ev.Error.Message, envs...)), 240))
 	}
 	switch ev.Type {
 	case "stream_event":
@@ -550,13 +554,13 @@ func parseClaudeStreamLine(raw []byte) (delta, snapshot string, done bool, err e
 		}
 	case "result":
 		if ev.IsError {
-			return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(cmp.Or(ev.Result, "error")), 240))
+			return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(redactAgyErrorText(cmp.Or(ev.Result, "error"), envs...)), 240))
 		}
 		return "", ev.Result, true, nil
 	case "":
 		// Legacy single-object JSON result line (e.g. {"result":"...","is_error":false})
 		if ev.IsError {
-			return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(ev.Result), 240))
+			return "", "", false, fmt.Errorf("claude: %s", clip(oneLine(redactAgyErrorText(ev.Result, envs...)), 240))
 		}
 		if ev.Result != "" {
 			return "", ev.Result, true, nil
@@ -565,7 +569,7 @@ func parseClaudeStreamLine(raw []byte) (delta, snapshot string, done bool, err e
 	return "", "", false, nil
 }
 
-func parseAgyStreamLine(raw []byte) (delta, snapshot string, done bool, err error) {
+func parseAgyStreamLine(raw []byte, envs ...[]string) (delta, snapshot string, done bool, err error) {
 	var frame struct {
 		Event      string         `json:"event"`
 		Delta      string         `json:"delta"`
@@ -590,7 +594,7 @@ func parseAgyStreamLine(raw []byte) (delta, snapshot string, done bool, err erro
 			return "", "", false, nil
 		}
 		if strings.TrimSpace(su.Error) != "" || strings.EqualFold(su.State, "ERROR") || strings.EqualFold(su.State, "FAILED") || strings.EqualFold(su.StepType, "error") {
-			return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(cmp.Or(strings.TrimSpace(su.Error), su.State, "error")), 240))
+			return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(redactAgyErrorText(cmp.Or(strings.TrimSpace(su.Error), su.State, "error"), envs...)), 240))
 		}
 		if su.StepType == "agent_response" {
 			if su.TextDelta != "" {
@@ -603,10 +607,10 @@ func parseAgyStreamLine(raw []byte) (delta, snapshot string, done bool, err erro
 	case "delta", "text", "chunk":
 		return cmp.Or(frame.Delta, frame.Text), "", false, nil
 	case "error":
-		return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(cmp.Or(frame.Error, "error")), 240))
+		return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(redactAgyErrorText(cmp.Or(frame.Error, "error"), envs...)), 240))
 	case "result":
 		if !strings.EqualFold(frame.Result.Status, "SUCCESS") {
-			return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(cmp.Or(strings.TrimSpace(frame.Result.Error), frame.Result.Status)), 240))
+			return "", "", false, fmt.Errorf("agy: %s", clip(oneLine(redactAgyErrorText(cmp.Or(strings.TrimSpace(frame.Result.Error), frame.Result.Status), envs...)), 240))
 		}
 		return "", frame.Result.Response, true, nil
 	}

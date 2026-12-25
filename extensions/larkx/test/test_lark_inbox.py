@@ -434,6 +434,8 @@ class NativeInbox(unittest.TestCase):
             self.action("topic", chat_id="32")
         with self.assertRaisesRegex(ValueError, "没有可打开"):
             self.action("topic", message_id="96")
+        with self.assertRaisesRegex(ValueError, "没有可打开"):
+            self.action("topic", message_id="97")
 
     def test_explicit_send_modes_keep_legacy_thread_reply(self):
         self.adapter._remember("90", "91", "父消息")
@@ -513,3 +515,652 @@ class NativeInbox(unittest.TestCase):
                 rows = self.inbox.comments("31", "92", "90", "95")
                 self.assertEqual(any(row["id"] == "95" for row in rows), visible)
                 self.assertTrue(any(row["id"] == "93" for row in rows))
+
+    def test_chat_members_and_at_all_permission(self):
+        C = self.U.L.entities.Chat
+        orig_api = self.api
+
+        def api_with_members(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                return {"chats": {
+                    "31": {"id": "31", "type": C.GROUP, "ownerId": "19", "isAdmin": False,
+                           "chatEntitySetting": {"atAllPermissionSetting": 1}},
+                    "34": {"id": "34", "type": C.GROUP, "ownerId": "19", "isAdmin": False,
+                           "chatEntitySetting": {"atAllPermissionSetting": 2}},
+                    "35": {"id": "35", "type": C.P2P},
+                }}
+            if method == "chatters.PullWantedAtChatterRequest":
+                return {"wantedChatterIds": {"31": {"chatterIds": ["20"]}}}
+            if method == "chats.PullChatChattersRequest":
+                return {
+                    "chatters": {
+                        "12": {"id": "12", "name": "我", "type": 1},
+                        "19": {"id": "19", "name": "张明", "namePinyin": "zhangming", "type": 1, "acceptSmsPhoneUrgent": True},
+                        "20": {"id": "20", "name": "林溪", "namePinyin": "linxi", "type": 1, "acceptSmsPhoneUrgent": False},
+                    },
+                    "groupNicknames": {"19": "明哥"},
+                }
+            return orig_api(method, params)
+
+        with patch.object(self, "api", side_effect=api_with_members):
+            res = self.inbox.chat_members("31")
+            self.assertTrue(res["can_at_all"])
+            self.assertEqual([m["id"] for m in res["members"]], ["20", "19"])
+            self.assertTrue(res["members"][0]["recent"])
+            self.assertFalse(res["members"][0]["sms_phone"])
+            self.assertEqual(res["members"][1]["name"], "明哥")
+            filtered = self.inbox.chat_members("31", query="zhang")
+            self.assertEqual([m["id"] for m in filtered["members"]], ["19"])
+            restricted = self.inbox.chat_members("34")
+            self.assertFalse(restricted["can_at_all"])
+            with self.assertRaisesRegex(ValueError, "私聊不支持"):
+                self.inbox.chat_members("35")
+
+    def test_urgent_targets_and_put_urgent_gateway_and_cli_gates(self):
+        import agent_actions
+        C = self.U.L.entities.Chat
+        orig_api = self.api
+
+        def api_urgent(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                return {"chats": {
+                    "31": {"id": "31", "type": C.GROUP, "ownerId": "12",
+                           "chatEntitySetting": {"createUrgentSetting": 1}},
+                    "35": {"id": "35", "type": C.P2P},
+                }}
+            if method == "messages.PullMessageReadStateRequest":
+                return {"readStates": {"90": {
+                    "readUserIds": ["19"], "unreadUserIds": ["20", "21"],
+                    "readCount": 1, "unreadCount": 2,
+                }}}
+            if method == "chatters.PullWantedAtChatterRequest":
+                return {}
+            if method == "chats.PullChatChattersRequest":
+                return {"chatters": {
+                    "12": {"id": "12", "name": "我", "type": 1},
+                    "19": {"id": "19", "name": "陈明", "type": 1, "acceptSmsPhoneUrgent": True},
+                    "20": {"id": "20", "name": "林溪", "type": 1, "acceptSmsPhoneUrgent": True},
+                    "21": {"id": "21", "name": "苏航", "type": 1, "acceptSmsPhoneUrgent": True},
+                }}
+            return orig_api(method, params)
+
+        urgent_calls = []
+
+        def post_urgent(packet):
+            if packet.cmd == 8:
+                _, _, resp = self.U.gateway.resolve_cmd("messages.PullMessagesByIdsRequest")
+                raw = {**self.raw_message("90", "31"), "fromId": "12", "atUserIdList": [20, 19]}
+                payload = self.U.gateway.request_from_dict(resp, {"messages": {"90": raw}}).SerializeToString()
+                return self.U.P.Packet(cmd=8, payload=payload).SerializeToString()
+            if packet.cmd == 30009:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PullSelectUrgentChattersRequest")
+                req = req_cls.FromString(packet.payload)
+                self.assertEqual((req.chatId, req.messageId, req.selectType), ("31", "90", 1))
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "successChatterIds": [19, 20],
+                    "userSettingNotSmsPhoneChatterIds": [21],
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+            if packet.cmd == 30000:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PutUrgentRequest")
+                req = req_cls.FromString(packet.payload)
+                urgent_calls.append(req)
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                    "chatterIds": list(req.chatterIds),
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30000, payload=payload).SerializeToString()
+            raise AssertionError(packet.cmd)
+
+        with patch.object(self, "api", side_effect=api_urgent), patch.object(self, "_gateway_post", side_effect=post_urgent):
+            t_res = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+            self.assertEqual(t_res["kind"], "group")
+            by_id = {m["id"]: m for m in t_res["members"]}
+            self.assertTrue(by_id["20"]["mentioned"] and by_id["20"]["unread"] and by_id["20"]["sms_phone"])
+            self.assertTrue(by_id["19"]["mentioned"] and not by_id["19"]["unread"])
+            self.assertFalse(by_id["21"]["sms_phone"])
+            self.assertEqual(by_id["21"]["sms_phone_reason"], "setting_off")
+
+            ext = main.Extension()
+            ext.account = "feishu:12"
+            ext.backend = self.adapter
+            # SMS without confirm_disturb is rejected before calling gateway
+            with self.assertRaises(peer.Error) as ctx:
+                agent_actions.execute(ext, "urgent_message", {"chat": "31", "message_id": "90", "users": "20", "type": "sms"}, "r1")
+            self.assertEqual(ctx.exception.code, "invalid_params")
+            self.assertEqual(len(urgent_calls), 0)
+
+            # users=at sends to mentioned users
+            res = agent_actions.execute(ext, "urgent_message", {"chat": "31", "message_id": "90", "users": "at", "type": "app"}, "r2")
+            self.assertIn("2 人", res["text"])
+            self.assertEqual(list(urgent_calls[-1].chatterIds), ["20", "19"])
+            self.assertEqual(urgent_calls[-1].urgentType, 1)
+
+            # users=unread with sms + confirm_disturb=true filters out sms_phone=False (21)
+            res2 = agent_actions.execute(ext, "urgent_message", {
+                "chat": "31", "message_id": "90", "users": "unread", "type": "sms", "confirm_disturb": True,
+            }, "r3")
+            self.assertIn("短信加急", res2["text"])
+            self.assertEqual(list(urgent_calls[-1].chatterIds), ["20"])
+            self.assertEqual(urgent_calls[-1].urgentType, 2)
+
+            # list_chat_members CLI works
+            mres = agent_actions.execute(ext, "list_chat_members", {"chat": "31", "query": "林"}, "r4")
+            self.assertIn("支持 @所有人", mres["text"])
+            self.assertEqual(len(mres["items"][0]["members"]), 1)
+
+        # Timeout on PutUrgentRequest returns uncertain and never retries
+        call_count = 0
+        def post_timeout(packet):
+            nonlocal call_count
+            if packet.cmd == 8:
+                _, _, resp = self.U.gateway.resolve_cmd("messages.PullMessagesByIdsRequest")
+                raw = {**self.raw_message("90", "31"), "fromId": "12"}
+                payload = self.U.gateway.request_from_dict(resp, {"messages": {"90": raw}}).SerializeToString()
+                return self.U.P.Packet(cmd=8, payload=payload).SerializeToString()
+            if packet.cmd == 30009:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PullSelectUrgentChattersRequest")
+                req = req_cls.FromString(packet.payload)
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "successChatterIds": [19, 20],
+                    "userSettingNotSmsPhoneChatterIds": [21],
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+            call_count += 1
+            return b""
+
+        with patch.object(self, "api", side_effect=api_urgent), patch.object(self, "_gateway_post", side_effect=post_timeout):
+            with self.assertRaises(peer.Error) as ctx:
+                self.inbox.urgent("31", "90", ["20"], "app")
+            self.assertEqual(ctx.exception.code, "uncertain")
+            self.assertEqual(call_count, 1)
+
+    def test_urgent_r1_p1_receipts_eligibility_partial_and_limit(self):
+        import agent_actions
+        C = self.U.L.entities.Chat
+        orig_api = self.api
+        read_state_mode = {"mode": "incomplete"}
+        restrictions_mode = {"fail": False}
+        urgent_reply_mode = {"mode": "ok"}
+        roster_size = {"n": 3}
+
+        def api_r1(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                if read_state_mode.get("missing_chat"):
+                    return {"chats": {}}
+                return {"chats": {
+                    "31": {"id": "31", "type": C.GROUP, "ownerId": "12",
+                           "chatEntitySetting": {"createUrgentSetting": 1}},
+                    "35": {"id": "35", "type": C.P2P},
+                }}
+            if method == "messages.PullMessageReadStateRequest":
+                m = read_state_mode["mode"]
+                if m == "incomplete":
+                    # readCount mismatch -> inbox_receipts.group_members returns None
+                    return {"readStates": {"90": {"readUserIds": ["19"], "unreadUserIds": ["20"], "readCount": 2, "unreadCount": 1}}}
+                if m == "error":
+                    raise RuntimeError("receipt down")
+                if m == "dm_read":
+                    return {"readStates": {"91": {"readUserIds": ["20"], "unreadUserIds": []}}}
+                if m == "dm_unread":
+                    return {"readStates": {"91": {"readUserIds": [], "unreadUserIds": ["20"]}}}
+                return {"readStates": {}}
+            if method == "chatters.PullWantedAtChatterRequest":
+                return {}
+            if method == "chats.PullChatChattersRequest":
+                if params.get("chatId") == "35":
+                    return {"chatters": {
+                        "12": {"id": "12", "name": "我", "type": 1},
+                        "20": {"id": "20", "name": "林溪", "type": 1, "acceptSmsPhoneUrgent": True},
+                    }}
+                chatters = {"12": {"id": "12", "name": "我", "type": 1},
+                            "99": {"id": "99", "name": "机器人", "type": 2}}
+                for idx in range(roster_size["n"]):
+                    uid = str(20 + idx)
+                    chatters[uid] = {"id": uid, "name": "成员" + uid, "type": 1, "acceptSmsPhoneUrgent": uid != "21"}
+                return {"chatters": chatters}
+            return orig_api(method, params)
+
+        def post_r1(packet):
+            if packet.cmd == 8:
+                _, _, resp = self.U.gateway.resolve_cmd("messages.PullMessagesByIdsRequest")
+                mid = "91" if read_state_mode["mode"].startswith("dm_") else "90"
+                cid = "35" if mid == "91" else "31"
+                raw = {**self.raw_message(mid, cid), "fromId": "12", "atUserIdList": [20] if cid == "31" else []}
+                payload = self.U.gateway.request_from_dict(resp, {"messages": {mid: raw}}).SerializeToString()
+                return self.U.P.Packet(cmd=8, payload=payload).SerializeToString()
+            if packet.cmd == 30009:
+                if restrictions_mode["fail"]:
+                    raise RuntimeError("restrictions down")
+                _, _, resp_cls = self.U.gateway.resolve_cmd("urgent.PullSelectUrgentChattersRequest")
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "successChatterIds": [20, 22],
+                    "userSettingNotSmsPhoneChatterIds": [21],
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+            if packet.cmd == 30000:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PutUrgentRequest")
+                req = req_cls.FromString(packet.payload)
+                um = urgent_reply_mode["mode"]
+                if um == "partial_unconfirmed":
+                    d = {"urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                         "chatterIds": [req.chatterIds[0]]}
+                elif um == "zero_confirmed_skipped":
+                    d = {"urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                         "invisibleChatterIds": list(req.chatterIds)}
+                elif um == "empty_receipt":
+                    d = {"urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"}}
+                else:
+                    d = {"urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                         "chatterIds": list(req.chatterIds)}
+                payload = self.U.gateway.request_from_dict(resp_cls, d).SerializeToString()
+                return self.U.P.Packet(cmd=30000, payload=payload).SerializeToString()
+            raise AssertionError(packet.cmd)
+
+        ext = main.Extension()
+        ext.account = "feishu:12"
+        ext.backend = self.adapter
+
+        with patch.object(self, "api", side_effect=api_r1), patch.object(self, "_gateway_post", side_effect=post_r1):
+            # P1-2: incomplete group receipt -> read_state_known=False, no unread key, CLI users=unread rejected
+            t_inc = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+            self.assertFalse(t_inc["read_state_known"])
+            self.assertTrue(all("unread" not in m for m in t_inc["members"]))
+            with self.assertRaisesRegex(peer.Error, "已读回执"):
+                agent_actions.execute(ext, "urgent_message", {"chat": "31", "message_id": "90", "users": "unread"}, "r-inc")
+
+            # P1-2: DM read receipt -> unread=False; CLI users=unread and users=at rejected on read/unmentioned DM
+            read_state_mode["mode"] = "dm_read"
+            t_dm = self.inbox.urgent_targets("35", "91")["urgent_targets"]
+            self.assertTrue(t_dm["read_state_known"])
+            self.assertIs(t_dm["peer"]["unread"], False)
+            with self.assertRaisesRegex(peer.Error, "已读"):
+                agent_actions.execute(ext, "urgent_message", {"chat": "35", "message_id": "91", "users": "unread"}, "r-dm-u")
+            with self.assertRaisesRegex(peer.Error, "未 @"):
+                agent_actions.execute(ext, "urgent_message", {"chat": "35", "message_id": "91", "users": "at"}, "r-dm-a")
+
+            # P1-3: missing chat info rejected
+            read_state_mode["mode"] = "incomplete"
+            read_state_mode["missing_chat"] = True
+            with self.assertRaisesRegex(ValueError, "没有这个会话"):
+                self.inbox.urgent("31", "90", ["20"], "app")
+            read_state_mode["missing_chat"] = False
+
+            # P1-3: non-member, owner, bot, and sms_phone=False rejected on write
+            with self.assertRaisesRegex(ValueError, "不在当前群"):
+                self.inbox.urgent("31", "90", ["888888"], "app")
+            with self.assertRaisesRegex(ValueError, "不能对自己"):
+                self.inbox.urgent("31", "90", ["12"], "app")
+            with self.assertRaisesRegex(ValueError, "不在当前群"):
+                self.inbox.urgent("31", "90", ["99"], "app")
+            with self.assertRaisesRegex(ValueError, "不支持短信加急"):
+                self.inbox.urgent("31", "90", ["21"], "sms")
+
+            # P1-3: restriction query failure marks restrictions_unknown and blocks SMS/phone write
+            restrictions_mode["fail"] = True
+            t_unk = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+            self.assertTrue(t_unk.get("restrictions_unknown"))
+            self.assertTrue(all(m["sms_phone"] is False for m in t_unk["members"]))
+            with self.assertRaises(peer.Error) as ctx:
+                self.inbox.urgent("31", "90", ["20"], "sms")
+            self.assertEqual(ctx.exception.code, "restrictions_unavailable")
+            restrictions_mode["fail"] = False
+
+            # P1-7: partial receipt (confirmed subset without invisible -> unconfirmed_ids)
+            urgent_reply_mode["mode"] = "partial_unconfirmed"
+            p1 = self.inbox.urgent("31", "90", ["20", "22"], "app")["urgent"]
+            self.assertEqual(p1["status"], "partial")
+            self.assertEqual(p1["chatter_ids"], ["20"])
+            self.assertEqual(p1.get("unconfirmed_ids"), ["22"])
+            self.assertNotIn("skipped_ids", p1)
+
+            # P1-7: 0 confirmed + skipped -> chatter_ids stays [], never backfills targets
+            urgent_reply_mode["mode"] = "zero_confirmed_skipped"
+            p2 = self.inbox.urgent("31", "90", ["20", "22"], "app")["urgent"]
+            self.assertEqual(p2["status"], "partial")
+            self.assertEqual(p2["chatter_ids"], [])
+            self.assertEqual(p2["skipped_ids"], ["20", "22"])
+
+            # P1-7: urgent present but empty confirmed & empty invisible -> uncertain
+            urgent_reply_mode["mode"] = "empty_receipt"
+            with self.assertRaises(peer.Error) as ctx:
+                self.inbox.urgent("31", "90", ["20"], "app")
+            self.assertEqual(ctx.exception.code, "uncertain")
+            urgent_reply_mode["mode"] = "ok"
+
+            # P1-8: 200 allowed, 201 rejected
+            roster_size["n"] = 205
+            self.inbox.invalidate("31")
+            ids_200 = [str(20 + i) for i in range(200)]
+            ids_201 = [str(20 + i) for i in range(201)]
+            ok_200 = self.inbox.urgent("31", "90", ids_200, "app")["urgent"]
+            self.assertEqual(len(ok_200["chatter_ids"]), 200)
+            with self.assertRaisesRegex(ValueError, "200"):
+                self.inbox.urgent("31", "90", ids_201, "app")
+            with self.assertRaisesRegex(peer.Error, "200"):
+                agent_actions.execute(ext, "urgent_message", {"chat": "31", "message_id": "90", "users": ",".join(ids_201)}, "r-201")
+
+    def test_urgent_r2_p1_restrictions_fail_closed_and_unified_eligibility(self):
+        C = self.U.L.entities.Chat
+        orig_api = self.api
+        r30009_mode = {"mode": "normal"}
+        dm_source = {"mode": "roster_bot"}
+        write_calls = []
+
+        def api_r2(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                return {"chats": {
+                    "31": {"id": "31", "type": C.GROUP, "ownerId": "12",
+                           "chatEntitySetting": {"createUrgentSetting": 1}},
+                    "35": {"id": "35", "type": C.P2P},
+                }}
+            if method == "messages.PullMessageReadStateRequest":
+                return {"readStates": {"90": {
+                    "readUserIds": [],
+                    "unreadUserIds": ["20", "99", "42", "500", "599"],
+                    "readCount": 0,
+                    "unreadCount": 5,
+                }}}
+            if method == "chatters.PullWantedAtChatterRequest":
+                return {}
+            if method == "chats.PullChatChattersRequest":
+                if params.get("chatId") == "35":
+                    if dm_source["mode"] == "roster_bot":
+                        return {"chatters": {
+                            "12": {"id": "12", "name": "我", "type": 1},
+                            "88": {"id": "88", "name": "助手机器人", "type": 2},
+                        }}
+                    return {"chatters": {}}
+                return {"chatters": {
+                    "12": {"id": "12", "name": "我", "type": 1},
+                    "20": {"id": "20", "name": "林溪", "type": 1, "acceptSmsPhoneUrgent": True},
+                    "99": {"id": "99", "name": "群内机器人", "type": 2, "acceptSmsPhoneUrgent": True},
+                }}
+            if method == "chats.PullChatChattersByIDsRequest":
+                by_id = {
+                    "500": {"id": "500", "name": "大群成员", "type": 1, "acceptSmsPhoneUrgent": True},
+                    "599": {"id": "599", "name": "大群机器人", "type": 2, "acceptSmsPhoneUrgent": True},
+                }
+                return {"chatters": {str(uid): by_id[str(uid)] for uid in params.get("chatterIds") or () if str(uid) in by_id}}
+            return orig_api(method, params)
+
+        def post_r2(packet):
+            if packet.cmd == 8:
+                _, _, resp = self.U.gateway.resolve_cmd("messages.PullMessagesByIdsRequest")
+                mid = "91" if dm_source.get("active_dm") else "90"
+                cid = "35" if mid == "91" else "31"
+                raw = {**self.raw_message(mid, cid), "fromId": "12",
+                       "atUserIdList": [20, 99, 42, 500, 599] if cid == "31" else []}
+                payload = self.U.gateway.request_from_dict(resp, {"messages": {mid: raw}}).SerializeToString()
+                return self.U.P.Packet(cmd=8, payload=payload).SerializeToString()
+            if packet.cmd == 30009:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PullSelectUrgentChattersRequest")
+                req = req_cls.FromString(packet.payload)
+                m = r30009_mode["mode"]
+                if m == "empty_payload":
+                    return self.U.P.Packet(cmd=30009, payload=b"").SerializeToString()
+                if m == "stalled_cursor":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "hasMore": True,
+                        "nextCursor": req.cursor,
+                        "pageToken": req.pageToken,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "exhaust_pages":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "hasMore": True,
+                        "nextCursor": (req.cursor or 0) + 1,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "successChatterIds": [20, 99, 500, 599],
+                    "hasMore": False,
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+            if packet.cmd == 30000:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PutUrgentRequest")
+                req = req_cls.FromString(packet.payload)
+                write_calls.append((req.urgentType, list(req.chatterIds)))
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                    "chatterIds": list(req.chatterIds),
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30000, payload=payload).SerializeToString()
+            raise AssertionError(packet.cmd)
+
+        with patch.object(self, "api", side_effect=api_r2), patch.object(self, "_gateway_post", side_effect=post_r2):
+            # P1-1: empty payload, stalled cursor, and exhausted pagination x (sms, phone) all fail closed with 0 writes
+            for bad_mode in ("empty_payload", "stalled_cursor", "exhaust_pages"):
+                r30009_mode["mode"] = bad_mode
+                write_calls.clear()
+                t_bad = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+                self.assertTrue(t_bad.get("restrictions_unknown"), f"{bad_mode} must set restrictions_unknown")
+                self.assertTrue(all(m["sms_phone"] is False for m in t_bad["members"]), f"{bad_mode} must disable sms_phone")
+                for utype in ("sms", "phone"):
+                    with self.assertRaises(peer.Error) as ctx:
+                        self.inbox.urgent("31", "90", ["20"], utype)
+                    self.assertEqual(ctx.exception.code, "restrictions_unavailable")
+                self.assertEqual(write_calls, [], f"{bad_mode} must produce 0 write calls")
+
+            # P1-2: group read/write eligibility parity:
+            # - known bot 99 (@ + unread + in 30009) excluded from read and rejected on write
+            # - historical @ member 42 (not in roster, not in 30009) excluded from read and rejected on write
+            # - large-group human 500 (not in roster, in 30009 + PullChatChattersByIDs type=1) included in read and allowed on write
+            # - large-group bot 599 (not in roster, in 30009, PullChatChattersByIDs type=2) excluded from read and rejected on write
+            r30009_mode["mode"] = "normal"
+            write_calls.clear()
+            t_ok = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+            ids = [m["id"] for m in t_ok["members"]]
+            self.assertEqual(ids, ["20", "500"])
+            m500 = next(m for m in t_ok["members"] if m["id"] == "500")
+            self.assertEqual(m500["name"], "大群成员")
+            self.assertTrue(m500["mentioned"] and m500["unread"] and m500["sms_phone"])
+            for rejected_id in ("99", "42", "599"):
+                with self.assertRaisesRegex(ValueError, "不在当前群"):
+                    self.inbox.urgent("31", "90", [rejected_id], "app")
+            self.assertEqual(write_calls, [])
+            res500 = self.inbox.urgent("31", "90", ["500"], "sms")["urgent"]
+            self.assertEqual(res500["chatter_ids"], ["500"])
+            self.assertEqual(write_calls, [(2, ["500"])])
+
+            # P1-2: DM bot rejected in both primary roster source and chatters() fallback (0 writes)
+            dm_source["active_dm"] = True
+            write_calls.clear()
+            dm_source["mode"] = "roster_bot"
+            with self.assertRaisesRegex(ValueError, "机器人"):
+                self.inbox.urgent_targets("35", "91")
+            with self.assertRaisesRegex(ValueError, "机器人"):
+                self.inbox.urgent("35", "91", [], "app")
+            self.assertEqual(write_calls, [])
+
+            dm_source["mode"] = "fallback_bot"
+            with patch.object(self.adapter, "chatters", return_value={"12": ("我", "", False), "88": ("助手机器人", "", True)}):
+                with self.assertRaisesRegex(ValueError, "机器人"):
+                    self.inbox.urgent_targets("35", "91")
+                with self.assertRaisesRegex(ValueError, "机器人"):
+                    self.inbox.urgent("35", "91", [], "app")
+            self.assertEqual(write_calls, [])
+
+    def test_urgent_r3_p1_byids_fail_closed_malformed_30009_and_account_switch(self):
+        C = self.U.L.entities.Chat
+        orig_api = self.api
+        byids_mode = {"mode": "missing"}
+        r30009_mode = {"mode": "normal"}
+        write_calls = []
+
+        def api_r3(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                return {"chats": {
+                    "31": {"id": "31", "type": C.GROUP, "ownerId": "12",
+                           "chatEntitySetting": {"createUrgentSetting": 1}},
+                }}
+            if method == "messages.PullMessageReadStateRequest":
+                return {"readStates": {"90": {
+                    "readUserIds": [],
+                    "unreadUserIds": ["20", "599", "500"],
+                    "readCount": 0,
+                    "unreadCount": 3,
+                }}}
+            if method == "chatters.PullWantedAtChatterRequest":
+                return {}
+            if method == "chats.PullChatChattersRequest":
+                return {"chatters": {
+                    "12": {"id": "12", "name": "我", "type": 1},
+                    "20": {"id": "20", "name": "林溪", "type": 1, "acceptSmsPhoneUrgent": True},
+                }}
+            if method == "chats.PullChatChattersByIDsRequest":
+                bm = byids_mode["mode"]
+                if bm == "missing":
+                    return {"chatters": {}}
+                if bm == "timeout":
+                    raise RuntimeError("byids timeout")
+                if bm == "no_type":
+                    return {"chatters": {"599": {"id": "599", "name": "无类型成员", "acceptSmsPhoneUrgent": True}}}
+                if bm == "unknown_type":
+                    return {"chatters": {"599": {"id": "599", "name": "未知类型", "type": 0, "acceptSmsPhoneUrgent": True}}}
+                if bm == "switch_account":
+                    new_client = SimpleNamespace(auth=SimpleNamespace(user_id="13"))
+                    self.adapter._set_client(new_client, "13")
+                    return {"chatters": {"500": {
+                        "id": "500", "name": "旧号大群成员", "type": 1,
+                        "avatar": {"thumbnail": {"urls": ["https://example.com/old-12.png"]}},
+                    }}}
+                return {"chatters": {}}
+            return orig_api(method, params)
+
+        def post_r3(packet):
+            if packet.cmd == 8:
+                _, _, resp = self.U.gateway.resolve_cmd("messages.PullMessagesByIdsRequest")
+                raw = {**self.raw_message("90", "31"), "fromId": "12", "atUserIdList": [20, 599, 500]}
+                payload = self.U.gateway.request_from_dict(resp, {"messages": {"90": raw}}).SerializeToString()
+                return self.U.P.Packet(cmd=8, payload=payload).SerializeToString()
+            if packet.cmd == 30009:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PullSelectUrgentChattersRequest")
+                req = req_cls.FromString(packet.payload)
+                m = r30009_mode["mode"]
+                if m == "unknown_fields_only":
+                    # Non-empty protobuf bytes with only unknown field #127 varint=1 -> decodes to {}
+                    return self.U.P.Packet(cmd=30009, payload=b"\xf8\x07\x01").SerializeToString()
+                if m == "cursor_without_flag":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "nextCursor": 2,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "token_without_flag":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "pageToken": "page-2",
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "unattributed_count":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "emptyPhoneCount": 1,
+                        "hasMore": False,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "partial_attributed_count":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "successChatterIds": [20],
+                        "crossFailedCount": 2,
+                        "crossChatterIds": [21],
+                        "hasMore": False,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "bare_has_more_false":
+                    payload = self.U.gateway.request_from_dict(resp_cls, {
+                        "hasMore": False,
+                    }).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                if m == "two_pages_valid":
+                    if not req.cursor:
+                        d = {"successChatterIds": [20], "hasMore": True, "nextCursor": 2}
+                    else:
+                        d = {"emptyPhoneCount": 1, "emptyPhoneChatterIds": [21], "hasMore": False}
+                    payload = self.U.gateway.request_from_dict(resp_cls, d).SerializeToString()
+                    return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "successChatterIds": [20, 599, 500],
+                    "hasMore": False,
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30009, payload=payload).SerializeToString()
+            if packet.cmd == 30000:
+                _, req_cls, resp_cls = self.U.gateway.resolve_cmd("urgent.PutUrgentRequest")
+                req = req_cls.FromString(packet.payload)
+                write_calls.append((req.urgentType, list(req.chatterIds)))
+                payload = self.U.gateway.request_from_dict(resp_cls, {
+                    "urgent": {"messageId": req.messageId, "type": req.urgentType, "fromId": "12"},
+                    "chatterIds": list(req.chatterIds),
+                }).SerializeToString()
+                return self.U.P.Packet(cmd=30000, payload=payload).SerializeToString()
+            raise AssertionError(packet.cmd)
+
+        with patch.object(self, "api", side_effect=api_r3), patch.object(self, "_gateway_post", side_effect=post_r3):
+            # R3 P1-1: ByIDs missing profile, timeout, missing type, or UNKNOWN_CHATTER(0) must all fail closed (0 writes across app/sms/phone)
+            for bm in ("missing", "timeout", "no_type", "unknown_type"):
+                byids_mode["mode"] = bm
+                write_calls.clear()
+                t_res = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+                self.assertNotIn("599", [m["id"] for m in t_res["members"]], f"ByIDs={bm} must exclude unverified 599")
+                for utype in ("app", "sms", "phone"):
+                    with self.assertRaisesRegex(ValueError, "不在当前群"):
+                        self.inbox.urgent("31", "90", ["599"], utype)
+                self.assertEqual(write_calls, [], f"ByIDs={bm} must produce 0 writes")
+
+            # R3 P1-2: non-empty malformed 30009 frames must mark restrictions_unknown and block SMS/phone (0 writes)
+            byids_mode["mode"] = "missing"
+            for bad_30009 in (
+                "unknown_fields_only",
+                "cursor_without_flag",
+                "token_without_flag",
+                "unattributed_count",
+                "partial_attributed_count",
+                "bare_has_more_false",
+            ):
+                r30009_mode["mode"] = bad_30009
+                write_calls.clear()
+                t_bad = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+                self.assertTrue(t_bad.get("restrictions_unknown"), f"30009={bad_30009} must set restrictions_unknown")
+                self.assertTrue(all(m["sms_phone"] is False for m in t_bad["members"]), f"30009={bad_30009} must disable sms_phone")
+                for utype in ("sms", "phone"):
+                    with self.assertRaises(peer.Error) as ctx:
+                        self.inbox.urgent("31", "90", ["20"], utype)
+                    self.assertEqual(ctx.exception.code, "restrictions_unavailable")
+                self.assertEqual(write_calls, [], f"30009={bad_30009} must produce 0 writes")
+
+            # Positive control: valid 2-page 30009 with attributed restriction count succeeds
+            r30009_mode["mode"] = "two_pages_valid"
+            t_two = self.inbox.urgent_targets("31", "90")["urgent_targets"]
+            self.assertFalse(t_two.get("restrictions_unknown"))
+            res_two = self.inbox.urgent("31", "90", ["20"], "sms")["urgent"]
+            self.assertEqual(res_two["chatter_ids"], ["20"])
+
+            # R3 P1-3: account switch during ByIDs must NOT pollute the new account's names cache
+            r30009_mode["mode"] = "normal"
+            byids_mode["mode"] = "switch_account"
+            write_calls.clear()
+            old_inbox = self.inbox
+            old_names = self.adapter.names
+            with self.assertRaises(peer.Error) as ctx:
+                old_inbox.urgent_targets("31", "90")
+            self.assertEqual(ctx.exception.code, "not_signed_in")
+            self.assertIsNot(self.adapter.names, old_names)
+            self.assertIsNone(self.adapter.names.peek("pic:500"), "new account cache must not receive old account avatar")
+            self.assertIsNone(self.adapter.names.peek("user:500"), "new account cache must not receive old account name")
+            self.assertIsNone(self.adapter.names.peek("sender_type:500"), "new account cache must not receive old account type")
+
+            # Also verify account switch during urgent() write path leaves new cache clean with 0 writes
+            self.adapter._set_client(self, "12")
+            self.inbox = self.adapter.native_inbox
+            old_inbox2 = self.inbox
+            old_names2 = self.adapter.names
+            with self.assertRaises(peer.Error) as ctx:
+                old_inbox2.urgent("31", "90", ["500"], "app")
+            self.assertEqual(ctx.exception.code, "not_signed_in")
+            self.assertIsNot(self.adapter.names, old_names2)
+            self.assertIsNone(self.adapter.names.peek("pic:500"))
+            self.assertIsNone(self.adapter.names.peek("user:500"))
+            self.assertEqual(write_calls, [])

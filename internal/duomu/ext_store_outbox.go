@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -15,36 +16,40 @@ import (
 
 // OutboxItem is one send to a conversation.
 type OutboxItem struct {
-	Ref               string                `json:"ref"`
-	Conv              string                `json:"conv"`
-	Kind              string                `json:"kind"`
-	Text              string                `json:"text"`
-	Footer            string                `json:"footer,omitempty"` // the end of Text
-	ReplyTo           string                `json:"reply_to,omitempty"`
-	ReplyMode         string                `json:"reply_mode,omitempty"`
-	Trigger           string                `json:"trigger,omitempty"`
-	State             string                `json:"state"` // pending | sent | deferred | uncertain | failed | expired
-	MessageID         string                `json:"message_id,omitempty"`
-	Reason            string                `json:"reason,omitempty"`
-	Tries             int                   `json:"tries,omitempty"`
-	At                time.Time             `json:"at"`
-	DoneAt            time.Time             `json:"done_at,omitempty"`
-	Files             []OutFile             `json:"files,omitempty"`
-	Decision          *larkBotDecision      `json:"decision,omitempty"`
-	DocReply          *larkDocReplyRoute    `json:"doc_reply,omitempty"`
+	Ref                string                `json:"ref"`
+	Conv               string                `json:"conv"`
+	Kind               string                `json:"kind"`
+	Text               string                `json:"text"`
+	Footer             string                `json:"footer,omitempty"` // the end of Text
+	ReplyTo            string                `json:"reply_to,omitempty"`
+	ReplyMode          string                `json:"reply_mode,omitempty"`
+	AllowBroadcast     bool                  `json:"allow_broadcast,omitempty"`
+	Trigger            string                `json:"trigger,omitempty"`
+	State              string                `json:"state"` // pending | sent | deferred | uncertain | failed | expired
+	MessageID          string                `json:"message_id,omitempty"`
+	Reason             string                `json:"reason,omitempty"`
+	Tries              int                   `json:"tries,omitempty"`
+	At                 time.Time             `json:"at"`
+	DoneAt             time.Time             `json:"done_at,omitempty"`
+	Files              []OutFile             `json:"files,omitempty"`
+	Decision           *larkBotDecision      `json:"decision,omitempty"`
+	DocReply           *larkDocReplyRoute    `json:"doc_reply,omitempty"`
 	Personal           *larkBotPersonalRoute `json:"personal,omitempty"`
 	ManualHuman        bool                  `json:"manual_human,omitempty"`
 	WatchRuleID        string                `json:"watch_rule_id,omitempty"`
 	WatchMsgKey        string                `json:"watch_msg_key,omitempty"`
 	WatchReplyKind     string                `json:"watch_reply_kind,omitempty"`
+	WatchOriginRootID  string                `json:"watch_origin_root_id,omitempty"`
+	WatchOriginTopic   string                `json:"watch_origin_topic,omitempty"`
+	WatchOriginAt      time.Time             `json:"watch_origin_at,omitzero"`
 	WatchDeliveryGroup string                `json:"watch_delivery_group,omitempty"`
 	WatchLarkRequest   *larkRequest          `json:"watch_lark_request,omitempty"`
-	WatchBotDedicated bool                  `json:"watch_bot_dedicated,omitempty"`
+	WatchBotDedicated  bool                  `json:"watch_bot_dedicated,omitempty"`
 	// Feedback stripped from a lark-bot reply, kept with the send so it is
 	// forwarded to chat:main only after the group reply is actually delivered.
 	Feedback          []duomuFeedback `json:"feedback,omitempty"`
 	MalformedFeedback []string        `json:"malformed_feedback,omitempty"`
-	AttemptAt time.Time `json:"attempt_at,omitzero"`
+	AttemptAt         time.Time       `json:"attempt_at,omitzero"`
 }
 
 func (o *OutboxItem) isWatchAutoReply() bool {
@@ -91,6 +96,12 @@ func putOutIfChangedExec(w inboxWriter, o *OutboxItem, from ...string) (bool, er
 		log.Printf("ext: save send rows: %v", err)
 		return false, err
 	}
+	if n > 0 {
+		if err := recordTriggerAnswerExec(w, o); err != nil {
+			log.Printf("ext: record trigger answer: %v", err)
+			return false, err
+		}
+	}
 	return n > 0, nil
 }
 
@@ -113,9 +124,85 @@ type outboxCommitError struct{ err error }
 func (e outboxCommitError) Error() string { return e.err.Error() }
 func (e outboxCommitError) Unwrap() error { return e.err }
 
+var errDuplicateTriggerReply = errors.New("该请求已发出或正在发送答复，无法重复发送")
+
+func recordTriggerAnswerExec(w inboxWriter, o *OutboxItem) error {
+	if o == nil || o.Kind != extproto.KindAnswer || o.Conv == "" || o.Trigger == "" {
+		return nil
+	}
+	if o.State != extproto.DeliverySent && o.State != extproto.DeliveryUncertain {
+		return nil
+	}
+	at := o.DoneAt
+	if at.IsZero() {
+		at = o.At
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	_, err := w.Exec(`INSERT INTO ext_trigger_answers(conv, trigger_id, ref, state, at)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(conv, trigger_id) DO UPDATE SET ref=excluded.ref, state=excluded.state, at=excluded.at`,
+		o.Conv, o.Trigger, o.Ref, o.State, at.Unix())
+	return err
+}
+
+func hasActiveTriggerAnswerExec(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, conv, triggerID string) (bool, error) {
+	if conv == "" || triggerID == "" {
+		return false, nil
+	}
+	var hit int
+	err := q.QueryRow(`
+		SELECT 1 FROM ext_trigger_answers
+		WHERE conv = ? AND trigger_id = ?
+		UNION ALL
+		SELECT 1 FROM ext_outbox
+		WHERE conv = ?
+		  AND state IN (?, ?, ?, ?)
+		  AND json_extract(data, '$.trigger') = ?
+		  AND json_extract(data, '$.kind') = ?
+		LIMIT 1`,
+		conv, triggerID,
+		conv, outPending, extproto.DeliverySent, extproto.DeliveryDeferred, extproto.DeliveryUncertain,
+		triggerID, extproto.KindAnswer,
+	).Scan(&hit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (sp *Super) needsTriggerAnswerDedupLocked(o *OutboxItem) bool {
+	if sp == nil || o == nil || o.Trigger == "" || o.Kind != extproto.KindAnswer || o.WatchRuleID != "" {
+		return false
+	}
+	t, err := sp.deliveryTriggerLocked(o.Trigger)
+	if err != nil || t == nil {
+		return false
+	}
+	if t.ConvFallbackTried || t.ConvRetried || t.ConvChannel != nil {
+		return true
+	}
+	if t.WatchRuleID != "" || t.WatchOriginSource != "" {
+		return false
+	}
+	if t.WaitForConvWorker && sp.s != nil && sp.s.ext != nil {
+		if c, ok := sp.s.ext.store.conv(o.Conv); ok && c.Handler == handlerAgent {
+			return true
+		}
+	}
+	return false
+}
+
 // Recheck the anchor under the scheduler lock before publishing a send.
 func (h *extHost) saveThreadReply(o *OutboxItem, thread string, anchored bool) error {
-	if !anchored && o.WatchRuleID == "" {
+	needTriggerDedup := o.WatchRuleID == "" && o.Trigger != "" && o.Kind == extproto.KindAnswer
+	if !anchored && o.WatchRuleID == "" && !needTriggerDedup {
 		return h.store.putOut(o)
 	}
 	h.sp.mu.Lock()
@@ -185,6 +272,15 @@ func (h *extHost) saveThreadReplyWithWake(o *OutboxItem, thread string, anchored
 		sp.st.Seq = prevSeq
 		return nil, commitWatchReplyRefusal(tx, err)
 	}
+	if sp.needsTriggerAnswerDedupLocked(o) {
+		if dup, err := hasActiveTriggerAnswerExec(tx, o.Conv, o.Trigger); err != nil {
+			sp.st.Seq = prevSeq
+			return nil, outboxCommitError{err}
+		} else if dup {
+			sp.st.Seq = prevSeq
+			return nil, errDuplicateTriggerReply
+		}
+	}
 	if err := putOut(tx, o); err != nil {
 		sp.st.Seq = prevSeq
 		return nil, outboxCommitError{err}
@@ -214,9 +310,11 @@ func putOut(w inboxWriter, o *OutboxItem) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Exec(`INSERT INTO ext_outbox(ref,conv,at,state,data) VALUES(?,?,?,?,?)
-		ON CONFLICT(ref) DO UPDATE SET state=excluded.state, data=excluded.data`, o.Ref, o.Conv, o.At.Unix(), o.State, string(b))
-	return err
+	if _, err := w.Exec(`INSERT INTO ext_outbox(ref,conv,at,state,data) VALUES(?,?,?,?,?)
+		ON CONFLICT(ref) DO UPDATE SET state=excluded.state, data=excluded.data`, o.Ref, o.Conv, o.At.Unix(), o.State, string(b)); err != nil {
+		return err
+	}
+	return recordTriggerAnswerExec(w, o)
 }
 
 func (st *extStore) out(ref string) *OutboxItem {
@@ -345,20 +443,46 @@ func (st *extStore) expireWatchDeferred(before time.Time) {
 // trimOutbox drops sends kept past outboxKeep. Watch rule replies are the
 // reply quota's ledger, so they age from when they finished and stay while
 // still pending or deferred: dropping one early would let a late delivery
-// exceed the quota.
+// exceed the quota. Keep deferred turn answers so their receipts can settle
+// the original ref and record the result in the trigger-answer ledger.
 func (st *extStore) trimOutbox(now time.Time) {
 	before := now.Add(-outboxKeep)
 	const old = `state != ? AND at %[1]s ? AND (json_extract(data, '$.watch_rule_id') IS NULL
-		OR (state != ? AND COALESCE(unixepoch(data->>'done_at'), at) %[1]s ?))`
-	args := []any{outPending, before.Unix(), extproto.DeliveryDeferred, before.Unix()}
+		OR (state != ? AND COALESCE(unixepoch(data->>'done_at'), at) %[1]s ?))
+		AND NOT (state = ? AND COALESCE(json_extract(data, '$.kind'), '') = ?
+			AND COALESCE(json_extract(data, '$.trigger'), '') != '')`
+	args := []any{outPending, before.Unix(), extproto.DeliveryDeferred, before.Unix(), extproto.DeliveryDeferred, extproto.KindAnswer}
 	// Attachment cleanup uses the full time, while row deletion uses seconds.
 	for _, o := range st.outs(fmt.Sprintf(old, "<="), args...) {
 		if o.At.Before(before) && (o.WatchRuleID == "" || o.DoneAt.Before(before)) {
 			dropOutboxFiles(o.Files)
 		}
 	}
-	if _, err := st.db.Exec(`DELETE FROM ext_outbox WHERE `+fmt.Sprintf(old, "<"), args...); err != nil {
+	// Preserve permanent trigger-answer dedup records before trimming aged
+	// outbox rows so old triggers can never be replayed after 7 days.
+	tx, err := st.db.Begin()
+	if err != nil {
+		log.Printf("ext: begin outbox trim: %v", err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO ext_trigger_answers(conv, trigger_id, ref, state, at)
+		SELECT conv, json_extract(data, '$.trigger'), ref, state, at
+		FROM ext_outbox
+		WHERE `+fmt.Sprintf(old, "<")+`
+		  AND state IN (?, ?)
+		  AND json_extract(data, '$.kind') = ?
+		  AND COALESCE(json_extract(data, '$.trigger'), '') != ''`,
+		append(append([]any{}, args...), extproto.DeliverySent, extproto.DeliveryUncertain, extproto.KindAnswer)...); err != nil {
+		log.Printf("ext: archive trigger answers before trim: %v", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM ext_outbox WHERE `+fmt.Sprintf(old, "<"), args...); err != nil {
 		log.Printf("ext: trim outbox: %v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("ext: commit outbox trim: %v", err)
 	}
 }
 

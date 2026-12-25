@@ -221,6 +221,8 @@ type sessionSearchIndexer struct {
 	fgActive         atomic.Int32
 	indexing         atomic.Bool
 	initialPassDone  atomic.Bool
+	backfillClean    bool // guarded by mu
+	backfillUpdated  int  // guarded by mu
 	bgStarted        atomic.Bool
 	remotePurgeDone  atomic.Bool
 	remotePurgeErrMu sync.Mutex
@@ -275,7 +277,7 @@ func hashRecoveryNodeID(parentID string, delta []emittedTurnRef) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "p:%s\n", parentID)
 	for _, ref := range delta {
-		_, _ = fmt.Fprintf(h, "%x|%x|%t|%t|%d\n", ref.KeyHash, ref.CompatHash, ref.HasFP, ref.HasMsgTS, ref.MsgTS)
+		_, _ = fmt.Fprintf(h, "%x|%x|%x|%t|%t|%d\n", ref.KeyHash, ref.RawKeyHash, ref.CompatHash, ref.HasFP, ref.HasMsgTS, ref.MsgTS)
 	}
 	sum := h.Sum(nil)
 	return hex.EncodeToString(sum[:16])
@@ -2170,8 +2172,13 @@ func (s *Server) collectLocalSessionCandidates(ctx context.Context) ([]sessionIn
 		rank int
 	}
 	byKey := map[string]rankedCand{}
+	blockedSessIDs := map[string]bool{}
+	blockedPaths := map[string]bool{}
 	add := func(c sessionIndexCandidate, rank int) {
 		if c.SessionKey == "" || c.Path == "" {
+			return
+		}
+		if (c.SessionID != "" && blockedSessIDs[c.SessionID]) || blockedPaths[c.Path] {
 			return
 		}
 		if prev, exists := byKey[c.SessionKey]; exists {
@@ -2248,9 +2255,6 @@ func (s *Server) collectLocalSessionCandidates(ctx context.Context) ([]sessionIn
 				if a.Session != nil {
 					sessID = a.Session.Value
 				}
-				if s.workerBlockedForSessionIndex(name, a.PaneID, sessID) {
-					continue
-				}
 				detail := agentDetail{
 					Agent:                 a.Agent,
 					Name:                  name,
@@ -2259,6 +2263,15 @@ func (s *Server) collectLocalSessionCandidates(ctx context.Context) ([]sessionIn
 					Session:               a.Session,
 					TerminalTitle:         a.TerminalTitle,
 					TerminalTitleStripped: a.TerminalTitle,
+				}
+				if s.workerBlockedForSessionIndex(name, a.PaneID, sessID) {
+					if sessID != "" {
+						blockedSessIDs[sessID] = true
+					}
+					if tr := s.transcriptFor(a.PaneID, a.PaneID, detail, cache); tr != nil && tr.path != "" {
+						blockedPaths[tr.path] = true
+					}
+					continue
 				}
 				tr := s.transcriptFor(a.PaneID, a.PaneID, detail, cache)
 				if tr == nil || tr.path == "" || !tr.ordinary {
@@ -2565,6 +2578,13 @@ func (s *Server) runSessionSearchIndexPassBatch(sliceBudget time.Duration, respe
 	idx.discoveredCount.Store(int64(len(candidates)))
 	progressed := 0
 	yieldedAny := false
+	failedAny := false
+	passDoneClean := false
+	defer func() {
+		if !passDoneClean && progressed > 0 {
+			idx.backfillUpdated += progressed
+		}
+	}()
 	for i, cand := range candidates {
 		if ctx.Err() != nil || s.searchSessionStopped() {
 			return false
@@ -2593,6 +2613,7 @@ func (s *Server) runSessionSearchIndexPassBatch(sliceBudget time.Duration, respe
 			continue
 		}
 		if err != nil && !errors.Is(err, context.Canceled) {
+			failedAny = true
 			log.Printf("search: session index %s: %v", cand.SessionKey, err)
 			continue
 		}
@@ -2612,11 +2633,20 @@ func (s *Server) runSessionSearchIndexPassBatch(sliceBudget time.Duration, respe
 		}
 	}
 	if !yieldedAny && ctx.Err() == nil && !s.searchSessionStopped() {
-		idx.pendingBackfill.Store(0)
+		hadPending := idx.pendingBackfill.Swap(0) > 0
 		idx.initialPassDone.Store(true)
 		s.reconcileRemovedLocalSessionIndexes(ctx, db, candidates, incompleteKinds)
-		if progressed > 0 {
-			log.Printf("search: backfill pass complete discovered=%d updated=%d pending=0", len(candidates), progressed)
+		if failedAny || len(incompleteKinds) > 0 {
+			idx.backfillClean = false
+		} else {
+			passDoneClean = true
+			wasClean := idx.backfillClean
+			idx.backfillClean = true
+			updated := idx.backfillUpdated + progressed
+			idx.backfillUpdated = 0
+			if updated > 0 && (!wasClean || hadPending) {
+				log.Printf("search: backfill pass complete discovered=%d updated=%d pending=0", len(candidates), updated)
+			}
 		}
 	}
 	return yieldedAny
@@ -3010,6 +3040,7 @@ type localSearchOptions struct {
 	KeysOnly        bool
 	SessionsFilter  []string // canonical "kind|session" keys to restrict to (for KeysOnly)
 	ExcludeSessions []string // canonical "kind|session" keys to skip (fully shadowed replicas)
+	MatchTier       string   // optional pinned match tier selected in Phase 1
 }
 
 type nodeSessionSearchResponse struct {
@@ -3019,6 +3050,8 @@ type nodeSessionSearchResponse struct {
 	MatchedSessionCounts map[string]int `json:"matched_session_counts,omitempty"`
 	IndexedSessionHashes []uint64       `json:"indexed_session_hashes,omitempty"`
 	TurnKeys             []string       `json:"turn_keys,omitempty"`
+	KeysTruncated        bool           `json:"keys_truncated,omitempty"`
+	MatchTier            string         `json:"match_tier,omitempty"`
 }
 
 const sessionStatsCacheTTL = 5 * time.Second
@@ -3144,6 +3177,7 @@ type sessionSearchQueryPlan struct {
 	rankExpr  string
 	rankArgs  []any
 	loose     bool
+	tier      string
 }
 
 // searchLocalSessionIndex queries this process's local SQLite FTS5 session
@@ -3189,6 +3223,17 @@ func (s *Server) searchLocalSessionIndex(
 	for k := range opts.ExtraBlocked {
 		blocked[k] = true
 	}
+	var blockedPanes map[string]bool
+	for k := range blocked {
+		if rest, ok := strings.CutPrefix(k, "pane:"); ok {
+			if local, m := split(rest); local != "" && m == "" {
+				if blockedPanes == nil {
+					blockedPanes = map[string]bool{}
+				}
+				blockedPanes[local] = true
+			}
+		}
+	}
 
 	var archivedKeys map[string]bool
 	var indexedCount int
@@ -3227,7 +3272,10 @@ func (s *Server) searchLocalSessionIndex(
 					hashes = make([]uint64, 0, len(snap.rows))
 				}
 				for i, r := range snap.rows {
-					if blocked[r.SessionKey] {
+					if blocked[r.SessionKey] || (r.PaneID != "" && blockedPanes[r.PaneID]) {
+						if r.SessionKey != "" {
+							blocked[r.SessionKey] = true
+						}
 						continue
 					}
 					indexedCount++
@@ -3292,13 +3340,11 @@ func (s *Server) searchLocalSessionIndex(
 
 	where := []string{
 		"d.kind = 'session_turn'",
-	}
-	if !s.node {
-		where = append(where, "COALESCE(json_extract(d.route_json, '$.machine'), '') = ''")
+		"COALESCE(json_extract(d.route_json, '$.machine'), '') = ''",
 	}
 	var filterArgs []any
 	if engine != "" {
-		where = append(where, "json_extract(d.route_json, '$.kind') = ?")
+		where = append(where, "COALESCE(json_extract(d.route_json, '$.kind'), '') = ?")
 		filterArgs = append(filterArgs, engine)
 	}
 	if role != "" {
@@ -3317,10 +3363,27 @@ func (s *Server) searchLocalSessionIndex(
 		filterArgs = append(filterArgs, sessionFilter)
 	}
 	if len(opts.SessionsFilter) > 0 {
-		marks := strings.TrimSuffix(strings.Repeat("?,", len(opts.SessionsFilter)), ",")
-		where = append(where, "(COALESCE(json_extract(d.route_json, '$.kind'), '') || '|' || COALESCE(json_extract(d.route_json, '$.session'), '')) IN ("+marks+")")
+		allPairs := true
 		for _, sf := range opts.SessionsFilter {
-			filterArgs = append(filterArgs, sf)
+			if !strings.Contains(sf, "|") {
+				allPairs = false
+				break
+			}
+		}
+		if allPairs {
+			parts := make([]string, 0, len(opts.SessionsFilter))
+			for _, sf := range opts.SessionsFilter {
+				k, sess, _ := strings.Cut(sf, "|")
+				parts = append(parts, "(COALESCE(json_extract(d.route_json, '$.kind'), '') = ? AND COALESCE(json_extract(d.route_json, '$.session'), '') = ?)")
+				filterArgs = append(filterArgs, k, sess)
+			}
+			where = append(where, "("+strings.Join(parts, " OR ")+")")
+		} else {
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(opts.SessionsFilter)), ",")
+			where = append(where, "(COALESCE(json_extract(d.route_json, '$.kind'), '') || '|' || COALESCE(json_extract(d.route_json, '$.session'), '')) IN ("+marks+")")
+			for _, sf := range opts.SessionsFilter {
+				filterArgs = append(filterArgs, sf)
+			}
 		}
 	}
 	if len(opts.ExcludeSessions) > 0 {
@@ -3351,6 +3414,27 @@ func (s *Server) searchLocalSessionIndex(
 			filterArgs = append(filterArgs, string(blockedJSON))
 		}
 	}
+	if len(blockedPanes) > 0 {
+		panes := make([]string, 0, len(blockedPanes))
+		for p := range blockedPanes {
+			panes = append(panes, p)
+		}
+		sort.Strings(panes)
+		if len(panes) <= 400 {
+			marks := strings.TrimSuffix(strings.Repeat("?,", len(panes)), ",")
+			where = append(where, "COALESCE(json_extract(d.route_json, '$.pane_id'), '') NOT IN ("+marks+")")
+			for _, p := range panes {
+				filterArgs = append(filterArgs, p)
+			}
+		} else {
+			panesJSON, err := json.Marshal(panes)
+			if err != nil {
+				return out, fmt.Errorf("marshal blocked pane ids: %w", err)
+			}
+			where = append(where, "COALESCE(json_extract(d.route_json, '$.pane_id'), '') NOT IN (SELECT value FROM json_each(?))")
+			filterArgs = append(filterArgs, string(panesJSON))
+		}
+	}
 
 	match, groups := buildFTSQuery(q)
 	subTerms := substringSearchTerms(q)
@@ -3371,15 +3455,17 @@ func (s *Server) searchLocalSessionIndex(
 			fromWhere: `FROM search_docs d WHERE 1=1` + whereSQL,
 			args:      filterArgs,
 			rankExpr:  `0.0`,
+			tier:      "browse",
 		}
 	}
-	makeFTSPlan := func(m string, loose bool) sessionSearchQueryPlan {
+	makeFTSPlan := func(m string, loose bool, tier string) sessionSearchQueryPlan {
 		return sessionSearchQueryPlan{
 			fromWhere: `FROM search_fts JOIN search_docs d NOT INDEXED ON d.id = search_fts.rowid WHERE search_fts MATCH ?` + whereSQL,
 			args:      append([]any{m}, filterArgs...),
 			rankExpr:  searchRankExpr(),
 			rankArgs:  []any{nowMS},
 			loose:     loose,
+			tier:      tier,
 		}
 	}
 	makeSubstringPlan := func() sessionSearchQueryPlan {
@@ -3400,12 +3486,15 @@ func (s *Server) searchLocalSessionIndex(
 			args:      args,
 			rankExpr:  substringRankExpr(len(subTerms)),
 			rankArgs:  rankArgs,
+			tier:      "substring",
 		}
 	}
 
 	needGoFilter := (req.CaseSensitive && q != "") || len(blocked) > 400
 	var plan sessionSearchQueryPlan
 	count := 0
+	var browseMatchedCounts map[string]int
+	browseMatchedSessions := -1
 	tryPlan := func(p sessionSearchQueryPlan) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -3433,49 +3522,104 @@ func (s *Server) searchLocalSessionIndex(
 	}
 
 	if q == "" {
-		if _, err := tryPlan(makeBrowsePlan()); err != nil {
+		bp := makeBrowsePlan()
+		if !needGoFilter && !opts.KeysOnly {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+			if opts.IncludeMeta {
+				browseMatchedCounts = map[string]int{}
+				cRows, err := db.QueryContext(ctx,
+					`SELECT COALESCE(json_extract(d.route_json,'$.kind'),''), COALESCE(json_extract(d.route_json,'$.session'),''), COALESCE(json_extract(d.route_json,'$.session_key'),''), COUNT(*) `+
+						bp.fromWhere+` GROUP BY 1, 2, 3`, bp.args...)
+				if err != nil {
+					return out, fmt.Errorf("session search matched session counts: %w", err)
+				}
+				for cRows.Next() {
+					var k, sess, sk string
+					var n int
+					if err := cRows.Scan(&k, &sess, &sk, &n); err != nil {
+						cRows.Close()
+						return out, err
+					}
+					count += n
+					cs := canonicalSessionIdentity(k, sess, sk)
+					if cs != "" {
+						browseMatchedCounts[cs] += n
+					}
+				}
+				if err := cRows.Err(); err != nil {
+					cRows.Close()
+					return out, err
+				}
+				cRows.Close()
+				browseMatchedSessions = len(browseMatchedCounts)
+				if count > 0 {
+					plan = bp
+				}
+			} else {
+				var totalRows, distinctSessions int
+				if err := db.QueryRowContext(ctx,
+					`SELECT COUNT(*), COUNT(DISTINCT COALESCE(json_extract(d.route_json, '$.session_key'), '')) `+bp.fromWhere,
+					bp.args...,
+				).Scan(&totalRows, &distinctSessions); err != nil {
+					return out, fmt.Errorf("session search browse count: %w", err)
+				}
+				count = totalRows
+				browseMatchedSessions = distinctSessions
+				if count > 0 {
+					plan = bp
+				}
+			}
+		} else if _, err := tryPlan(bp); err != nil {
 			return out, err
 		}
 	} else {
+		var candidates []sessionSearchQueryPlan
 		if match != "" {
-			if _, err := tryPlan(makeFTSPlan(match, false)); err != nil {
-				return out, err
-			}
+			candidates = append(candidates, makeFTSPlan(match, false, "fts_exact"))
 		}
-		if count == 0 && len(groups) > 0 {
+		if len(groups) > 0 {
 			if pm := ftsPrefixQuery(groups); pm != "" && pm != match {
-				if _, err := tryPlan(makeFTSPlan(pm, false)); err != nil {
-					return out, err
-				}
+				candidates = append(candidates, makeFTSPlan(pm, false, "fts_prefix"))
 			}
 		}
-		var looseFallbacks []ftsFallback
-		if count == 0 && len(groups) > 0 {
+		var looseFallbacks []sessionSearchQueryPlan
+		if len(groups) > 0 {
+			strictIdx, looseIdx := 0, 0
 			for _, fb := range ftsFallbackQueries(groups) {
 				if fb.query == "" || fb.query == match {
 					continue
 				}
 				if fb.loose {
-					looseFallbacks = append(looseFallbacks, fb)
+					looseFallbacks = append(looseFallbacks, makeFTSPlan(fb.query, true, "fts_loose:"+strconvItoa(looseIdx)))
+					looseIdx++
 					continue
 				}
-				ok, err := tryPlan(makeFTSPlan(fb.query, false))
-				if err != nil {
+				candidates = append(candidates, makeFTSPlan(fb.query, false, "fts_fallback:"+strconvItoa(strictIdx)))
+				strictIdx++
+			}
+		}
+		if len(subTerms) > 0 {
+			candidates = append(candidates, makeSubstringPlan())
+		}
+		candidates = append(candidates, looseFallbacks...)
+
+		if opts.MatchTier != "" {
+			for _, cand := range candidates {
+				if cand.tier != opts.MatchTier {
+					continue
+				}
+				if opts.KeysOnly {
+					plan, count = cand, 1
+				} else if _, err := tryPlan(cand); err != nil {
 					return out, err
 				}
-				if ok {
-					break
-				}
+				break
 			}
-		}
-		if count == 0 && len(subTerms) > 0 {
-			if _, err := tryPlan(makeSubstringPlan()); err != nil {
-				return out, err
-			}
-		}
-		if count == 0 {
-			for _, fb := range looseFallbacks {
-				ok, err := tryPlan(makeFTSPlan(fb.query, true))
+		} else {
+			for _, cand := range candidates {
+				ok, err := tryPlan(cand)
 				if err != nil {
 					return out, err
 				}
@@ -3488,6 +3632,7 @@ func (s *Server) searchLocalSessionIndex(
 	if count == 0 {
 		return out, nil
 	}
+	out.MatchTier = plan.tier
 
 	// KeysOnly fast path for exact cross-node deduplication on overlapping sessions.
 	if opts.KeysOnly {
@@ -3504,16 +3649,30 @@ func (s *Server) searchLocalSessionIndex(
 			MsgTS      int64  `json:"msg_ts"`
 			TurnFP     string `json:"turn_fp"`
 		}
-		rows, err := db.QueryContext(ctx, `SELECT d.route_json, d.body `+plan.fromWhere, plan.args...)
+		maxKeys := searchSessionKeysOnlyMaxKeysPerCall
+		keysSQL := `SELECT d.route_json, d.body ` + plan.fromWhere
+		keysArgs := plan.args
+		if maxKeys > 0 {
+			keysSQL += ` LIMIT ?`
+			keysArgs = append(append([]any{}, plan.args...), maxKeys+1)
+		}
+		rows, err := db.QueryContext(ctx, keysSQL, keysArgs...)
 		if err != nil {
 			return out, fmt.Errorf("session search turn keys: %w", err)
 		}
 		defer rows.Close()
 		seen := map[string]bool{}
 		var keys []string
+		scanned := 0
 		for rows.Next() {
 			if err := ctx.Err(); err != nil {
 				return out, err
+			}
+			scanned++
+			if maxKeys > 0 && scanned > maxKeys {
+				out.KeysTruncated = true
+				out.TurnKeys = nil
+				return out, nil
 			}
 			var routeJSON, body string
 			if err := rows.Scan(&routeJSON, &body); err != nil {
@@ -3540,6 +3699,9 @@ func (s *Server) searchLocalSessionIndex(
 
 	buildSelectSQL := func(after *searchKeysetBound) (string, []any) {
 		if after == nil {
+			if q == "" {
+				return innerSQL + ` ORDER BY d.ts DESC, d.doc_id DESC`, innerArgs
+			}
 			return innerSQL + ` ORDER BY rank DESC, d.ts DESC, d.doc_id DESC`, innerArgs
 		}
 		cmp := "<"
@@ -3547,8 +3709,7 @@ func (s *Server) searchLocalSessionIndex(
 			cmp = "<="
 		}
 		if q == "" {
-			sqlStr := `SELECT sub.doc_id,sub.kind,sub.title,sub.body,sub.meta,sub.route_json,sub.ts,sub.boost,sub.rank FROM (` +
-				innerSQL + `) sub WHERE (sub.ts < ? OR (sub.ts = ? AND sub.doc_id ` + cmp + ` ?)) ORDER BY sub.ts DESC, sub.doc_id DESC`
+			sqlStr := innerSQL + ` AND d.ts <= ? AND (d.ts < ? OR d.doc_id ` + cmp + ` ?) ORDER BY d.ts DESC, d.doc_id DESC`
 			args := append(append([]any{}, innerArgs...), after.At, after.At, after.DocID)
 			return sqlStr, args
 		}
@@ -3634,7 +3795,12 @@ func (s *Server) searchLocalSessionIndex(
 			hitTurnKeys = append(hitTurnKeys, rowTurnKey(rt, r.body))
 		}
 		total = count
-		if opts.IncludeMeta {
+		if browseMatchedSessions >= 0 {
+			matchedSessions = browseMatchedSessions
+			if opts.IncludeMeta {
+				matchedCounts = browseMatchedCounts
+			}
+		} else if opts.IncludeMeta {
 			matchedCounts = map[string]int{}
 			cRows, err := db.QueryContext(ctx,
 				`SELECT COALESCE(json_extract(d.route_json,'$.kind'),''), COALESCE(json_extract(d.route_json,'$.session'),''), COALESCE(json_extract(d.route_json,'$.session_key'),''), COUNT(*) `+

@@ -14,16 +14,16 @@ import (
 	"time"
 )
 
-// Super is Collie's super-agent: one resident Router session (the herdr agent
+// Super is Duomu's super-agent: one resident Router session (the herdr agent
 // named "collie") that talks to the human and dispatches work, plus isolated
 // Worker sessions (other herdr agents) that do it. Everything that reaches the
-// system is a Trigger in a durable inbox; Collie filters, routes, batches and
+// system is a Trigger in a durable inbox; Duomu filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
 	s   *Server
 	db  *sql.DB
 	bin string
-	dir string // ~/.config/collie
+	dir string // ~/.duomu
 
 	mu                    sync.Mutex
 	msgWriteMu            sync.Mutex
@@ -106,6 +106,7 @@ type Super struct {
 	// auto-compact handoffs). recoverDeliveries leaves their ReadBack-less
 	// journal attempts alone until the dispatch settles.
 	delivering                map[string]int
+	convRetryInFlight         map[string]bool // trigger IDs with a manual channel retry in flight (guarded by mu)
 	routerConsecutiveExternal int                  // consecutive external dispatches since the last ordinary background turn
 	selfReplyAt               map[string]time.Time // latest manual self-reply timestamp per conv[/topic]
 	routerWakeCh           chan struct{}
@@ -120,8 +121,9 @@ type Super struct {
 	routerNudged           bool // the watchdog interrupted this turn once already
 	routerFails            int  // Router launches in a row that failed, each retried by a later tick
 	routerSwitch           *routerSelection
-	routerProblem          string
-	routerFailTold         bool      // the human heard about this run of failures
+	routerProblem            string
+	routerFailTold           bool      // the human heard about this run of failures
+	routerMissingPaneWarnKey string    // dedup key for missing-Router-pane delivery warnings
 	dreamFailAt            time.Time // the last dream that failed; the next waits a while
 	routerUsage            ctxUsage
 	routerCacheGen         uint64    // bumped on router close, restart, launch, or target change
@@ -137,7 +139,7 @@ type Super struct {
 	routerLaunched       *routerLaunch                 // where and how the running router was started
 	rsync                routerSync                    // the router folder's mirror on that computer
 	handover             *handover                     // set while the router writes its memory before a fresh session
-	dream                *dreamRun                     // set while Collie sleeps and a dream session tidies its memory
+	dream                *dreamRun                     // set while Duomu sleeps and a dream session tidies its memory
 	wb                   *workbench                    // the workbench: modules the human pins, and what agents may read of them
 	kb                   *kbEngine                     // default-off knowledge-base experiment; inert until enabled
 	lastTrust            map[string]string             // pane → most recently submitted trust dialog signature
@@ -205,7 +207,7 @@ type Super struct {
 	notifications           notificationQueue
 	notifyBuf               []notice
 	notifyAt                time.Time
-	seenAt                  time.Time           // when a page of Collie was last open in front of you
+	seenAt                  time.Time           // when a page of Duomu was last open in front of you
 	activeAt                time.Time           // when you last typed, clicked or scrolled on a page in front of you
 	seenPages               map[string]pageSeen // page → its last word, until it goes to the background
 	seenURL                 string              // where that page was, for the link in a notification
@@ -470,7 +472,7 @@ func cleanOptions(raw []string) []string {
 	return out
 }
 
-// Reply posts Collie's message to a conversation thread, with optional quote,
+// Reply posts Duomu's message to a conversation thread, with optional quote,
 // quick-reply buttons or --check review flag, and returns any soft warning for the CLI.
 func (sp *Super) Reply(thread, text, reID string, options []string, check ...bool) (*Entry, string) {
 	e, warn, err := sp.reply(thread, text, reID, options, len(check) > 0 && check[0], nil, nil, "", "", "")

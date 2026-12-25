@@ -117,6 +117,95 @@ install_binary() {
 # ------------------------------------------------------------------ services
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
+write_file_0600() { # write_file_0600 <dest> (reads stdin)
+  dest=$1; dir=$(dirname "$dest")
+  [ ! -L "$dir" ] && [ ! -L "$dest" ] || return 1
+  (umask 077 && tmp=$(mktemp "$dir/.duomu.XXXXXX") && { cat > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; exit 1; }; })
+}
+
+dropin_has_proxy() { # dropin_has_proxy <dropin_dir>
+  d=$1
+  [ -e "$d/10-proxy.conf" ] || [ -L "$d/10-proxy.conf" ] || [ -e "$d/10-proxy.env" ] || [ -L "$d/10-proxy.env" ] && return 0
+  [ -d "$d" ] || return 1
+  for conf in "$d"/*.conf; do
+    [ -f "$conf" ] || continue
+    grep -Ev '^[[:space:]]*#' "$conf" 2>/dev/null | grep -Eq '(^|[[:space:]"'"'"'=])(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=' && return 0
+    ef_lines=$(grep -E '^[[:space:]]*EnvironmentFile[[:space:]]*=' "$conf" 2>/dev/null || true)
+    [ -n "$ef_lines" ] || continue
+    printf '%s\n' "$ef_lines" | {
+      while IFS= read -r ef; do
+        p=$(printf '%s' "$ef" | sed -e 's/^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^-//' -e 's/^["'"'"']//' -e 's/["'"'"']$//' -e 's/%%/%/g')
+        case "$p" in %h/*) p="$HOME/${p#%h/}" ;; esac
+        [ -e "$p" ] || continue
+        [ ! -r "$p" ] && exit 0
+        grep -Ev '^[[:space:]]*#' "$p" 2>/dev/null | grep -Eq '^[[:space:]]*(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=' && exit 0
+      done
+      exit 1
+    } && return 0
+  done
+  return 1
+}
+
+needs_linux_headless_ssh() {
+  [ "$os" = linux ] && [ -z "${SSH_CONNECTION:-}${SSH_CLIENT:-}" ] || return 1
+  [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && return 0
+  for f in antigravity-oauth-token antigravity-oauth-token-unified auth-tokens.json auth-tokens-v2.json; do
+    [ -s "$HOME/.gemini/antigravity-cli/$f" ] && return 0
+  done
+  return 1
+}
+
+# migrate_dropin_conf <src> <dst>: preserve 0600 perms and rewrite COLLIE_*;
+# move authenticated proxy Environment= (respecting empty reset & quotes) to 0600 EnvironmentFile.
+migrate_dropin_conf() {
+  src=$1; dst=$2; env_dst="${dst%.conf}.env"
+  rewritten=$(sed -e '/^[[:space:]]*Environment[[:space:]]*=/s/\([^A-Za-z0-9_]\)COLLIE_\([A-Z0-9_][A-Z0-9_]*=\)/\1DUOMU_\2/g' "$src")
+  rc=0
+  parsed=$(printf '%s\n' "$rewritten" | awk '
+    function flush_env(s,   i, n, ch, q, esc, tok, k, v, eq) {
+      sub(/^[[:space:]]*Environment[[:space:]]*=[[:space:]]*/, "", s); gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (s == "") { delete vals; delete seen; nkeys = 0; return }
+      n = length(s); i = 1
+      while (i <= n) {
+        while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+        if (i > n) break
+        tok = ""; q = ""; esc = 0
+        while (i <= n) {
+          ch = substr(s, i, 1); i++
+          if (esc) { tok = tok ch; esc = 0; continue }
+          if (ch == "\\") { esc = 1; continue }
+          if (q != "") { if (ch == q) { q = ""; continue }; tok = tok ch; continue }
+          if (ch == "\"" || ch == "\047") { q = ch; continue }
+          if (ch ~ /[ \t]/) break
+          tok = tok ch
+        }
+        eq = index(tok, "=")
+        if (eq > 1) {
+          k = substr(tok, 1, eq - 1); v = substr(tok, eq + 1); sub(/^COLLIE_/, "DUOMU_", k)
+          if (k ~ /^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)$/ && v ~ /:\/\/[^\/@]+@/) saw_auth = 1
+          if (!(k in seen)) { keys[++nkeys] = k; seen[k] = 1 }
+          vals[k] = v
+        }
+      }
+    }
+    { if (cont) { buf = buf " " $0; if (sub(/\\$/, "", buf)) next; cont = 0; flush_env(buf); buf = ""; next }
+      if ($0 ~ /^[[:space:]]*Environment[[:space:]]*=/) { buf = $0; if (sub(/\\$/, "", buf)) { cont = 1; next }; flush_env(buf); buf = "" } }
+    END { if (cont) flush_env(buf); if (!saw_auth) exit 3
+      for (i = 1; i <= nkeys; i++) { k = keys[i]; v = vals[k]; gsub(/%%/, "%", v); gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); print k "=\"" v "\"" } }
+  ') || rc=$?
+  if [ "$rc" -eq 3 ]; then printf '%s\n' "$rewritten" | write_file_0600 "$dst"; return; fi
+  [ "$rc" -eq 0 ] || return 1
+  [ ! -e "$env_dst" ] && [ ! -L "$env_dst" ] || return 0
+  env_ref=$(printf '%s' "$env_dst" | sed -e 's/%/%%/g')
+  conf_out=$(printf '%s\n' "$rewritten" | awk -v ref="$env_ref" -v has_env="${parsed:+1}" '
+    { if (cont) { if ($0 !~ /\\$/) cont = 0; next }
+      if ($0 ~ /^[[:space:]]*Environment[[:space:]]*=/) { if (has_env && !emitted) { print "EnvironmentFile=-" ref; emitted = 1 }; if ($0 ~ /\\$/) cont = 1; next }
+      print $0 }
+  ')
+  if [ -n "$parsed" ]; then printf '%s\n' "$parsed" | write_file_0600 "$env_dst" && printf '%s\n' "$conf_out" | write_file_0600 "$dst"
+  else printf '%s\n' "$conf_out" | write_file_0600 "$dst"; fi
+}
+
 # service <name> <args…>: run `duomu <args…>` in the background, now and
 # after every login (macOS) or boot (Linux, with linger).
 service() {
@@ -215,16 +304,33 @@ WantedBy=default.target"
     new_dropin=$unitdir/duomu-$name.service.d
     mkdir -p "$unitdir"
     printf '%s\n' "$unit" > "$file"
-    if [ -d "$old_dropin" ]; then
+    if [ -d "$old_dropin" ] && [ ! -L "$new_dropin" ]; then
       mkdir -p "$new_dropin"
       for conf in "$old_dropin"/*.conf; do
-        [ -f "$conf" ] || continue
+        [ -f "$conf" ] && [ ! -L "$conf" ] || continue
         base=$(basename "$conf")
         [ "$base" = "99-duomu-migrate.conf" ] && continue
-        if [ ! -e "$new_dropin/$base" ]; then
-          sed -e '/^[[:space:]]*Environment=/s/\([^A-Za-z0-9_]\)COLLIE_\([A-Z0-9_][A-Z0-9_]*=\)/\1DUOMU_\2/g' "$conf" > "$new_dropin/$base"
+        dst=$new_dropin/$base
+        if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+          migrate_dropin_conf "$conf" "$dst"
         fi
       done
+    fi
+    # Persist session proxy settings into a 0600 EnvironmentFile without clobbering existing drop-ins.
+    if [ ! -L "$new_dropin" ] && ! dropin_has_proxy "$new_dropin" && [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${http_proxy:-}${https_proxy:-}${all_proxy:-}" ]; then
+      proxy_lines=""
+      for pvar in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+        eval "pval=\${$pvar:-}"
+        case "$pval" in "" | *'
+'*) continue ;; esac
+        proxy_lines="${proxy_lines}${pvar}=\"$(printf '%s' "$pval" | sed -e 's/[\\"]/\\&/g')\"
+"
+      done
+      proxy_env=$new_dropin/10-proxy.env; proxy_conf=$new_dropin/10-proxy.conf
+      if [ -n "$proxy_lines" ] && mkdir -p "$new_dropin" && [ ! -e "$proxy_env" ] && [ ! -L "$proxy_env" ] && [ ! -e "$proxy_conf" ] && [ ! -L "$proxy_conf" ]; then
+        printf '%s' "$proxy_lines" | write_file_0600 "$proxy_env" &&
+          printf '[Service]\nEnvironmentFile=-%s\n' "$(printf '%s' "$proxy_env" | sed -e 's/%/%%/g')" | write_file_0600 "$proxy_conf"
+      fi
     fi
     # Migrate legacy collie-<name>.service safely (force KillMode=process before
     # stopping so running herdr/worker processes in its cgroup are never killed).
@@ -262,7 +368,7 @@ WantedBy=default.target"
 # ------------------------------------------------------------------ herdr
 warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
 
-# check_herdr: Collie drives agents through herdr. Install herdr, start its
+# check_herdr: Duomu drives agents through herdr. Install herdr, start its
 # server, and install missing agent integrations unless opted out.
 check_herdr() {
   [ -z "$NO_HERDR" ] || return 0
@@ -285,7 +391,8 @@ check_herdr() {
   fi
   if ! "$hb" status 2>/dev/null | grep -q "status: running"; then
     # Duomu needs herdr's server (its socket), not a terminal UI.
-    nohup "$hb" server >/dev/null 2>&1 </dev/null &
+    if needs_linux_headless_ssh; then SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0" nohup "$hb" server >/dev/null 2>&1 </dev/null &
+    else nohup "$hb" server >/dev/null 2>&1 </dev/null & fi
     sleep 2
     if "$hb" status 2>/dev/null | grep -q "status: running"; then
       step "已在后台启动 herdr 服务端（herdr server）；之后运行 herdr 会直接接上它"

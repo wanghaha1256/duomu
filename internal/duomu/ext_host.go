@@ -18,7 +18,7 @@ import (
 
 // The hub side of extensions (extensions/README.md): which are on and where
 // they run, one connection to each (through the process side, ext_proc.go),
-// and the calls Collie makes on them. What happens to their messages is in
+// and the calls Duomu makes on them. What happens to their messages is in
 // inbox.go.
 
 const (
@@ -78,7 +78,8 @@ type extHost struct {
 	deciding         sync.Map // cards whose terminal submission is in progress
 	sending          sync.Map // refs claimed by trySend, including preparation
 	sendAttempts     sync.Map // ref -> time the active connector send RPC started
-	starting         sync.Map // conversation IDs with a dedicated worker launch in flight
+	starting         sync.Map // conversation IDs with a dedicated worker launch in flight (key -> uint64 token)
+	startingSeq      atomic.Uint64
 	mu               sync.Mutex
 	cat              map[string]*ExtManifest
 	sets             map[string]ExtSetting
@@ -255,6 +256,43 @@ func (h *extHost) setting(id string) ExtSetting {
 	return x
 }
 
+// settingWithSuperLocked resolves an extension's setting when the caller
+// already holds h.sp.mu, avoiding a re-entrant lock via h.sp.routerOn().
+func (h *extHost) settingWithSuperLocked(id string) ExtSetting {
+	h.mu.Lock()
+	x, routerDefault := h.settingLocked(id), h.routerDefaultLocked(id)
+	h.mu.Unlock()
+	if routerDefault {
+		x.Machine = h.sp.routerOnLocked()
+	}
+	return x
+}
+
+// convMachineWithSuperLocked resolves an extension's dispatch machine when the
+// caller already holds h.sp.mu.
+func (h *extHost) convMachineWithSuperLocked(ext string) string {
+	return h.settingWithSuperLocked(ext).Machine
+}
+
+// knownExtIDs returns every catalog or configured extension ID.
+func (h *extHost) knownExtIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := make(map[string]struct{}, len(h.cat)+len(h.sets))
+	for id := range h.cat {
+		seen[id] = struct{}{}
+	}
+	for id := range h.sets {
+		seen[id] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (h *extHost) settingLocked(id string) ExtSetting {
 	if x, ok := h.sets[id]; ok {
 		if m := h.cat[id]; m != nil && m.has(capInboxItems) {
@@ -368,6 +406,7 @@ func (h *extHost) configureWithOptions(id string, restart, upgrade bool, newMani
 	}
 	if m.ID == larkxID {
 		x.Config[larkPersonalToneKey] = normalizeLarkPersonalTone(x.Config[larkPersonalToneKey])
+		x.Config[larkInstructionsKey] = normalizeLarkInstructions(x.Config[larkInstructionsKey])
 	}
 	if id == larkBotID && !upgrade && (x.Enabled != before.Enabled || x.Machine != before.Machine || restart ||
 		!sameJSON(m.programConfig(x.Config), m.programConfig(before.Config))) {
@@ -450,7 +489,7 @@ func (h *extHost) wakeMachine(machine string) {
 	}
 }
 
-// featureOn: that part of Collie is enabled (by default or turned on in 接入).
+// featureOn: that part of Duomu is enabled (by default or turned on in 接入).
 func (h *extHost) featureOn(name string) bool {
 	return h != nil && h.setting(name).Enabled
 }
@@ -528,7 +567,7 @@ func (r *extRun) session(ctx context.Context) error {
 	defer conn.Close()
 	cfg := map[string]any{}
 	for k, v := range r.set.Config {
-		if r.man.ID == larkxID && k == larkPersonalToneKey {
+		if r.man.ID == larkxID && (k == larkPersonalToneKey || k == larkInstructionsKey) {
 			continue
 		}
 		cfg[k] = v
@@ -853,7 +892,7 @@ func (r *extRun) handle(ctx context.Context, method string, params json.RawMessa
 	case extproto.MChannelReceive:
 		r.h.rememberActivity(r.man.ID)
 		if !r.man.has(capReceive) {
-			return struct{}{}, nil // it said it doesn't: Collie reads its archive instead
+			return struct{}{}, nil // it said it doesn't: Duomu reads its archive instead
 		}
 		var in extproto.Receive
 		if err := json.Unmarshal(params, &in); err != nil {
@@ -1086,9 +1125,9 @@ func (h *extHost) headerStatuses(ctx context.Context, model string, fresh bool) 
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				cctx, cancel := context.WithTimeout(ctx, extHeaderStatusWait)
-				defer cancel()
-				slots[idx] = h.usageHeaderStatus(cctx, model, fresh)
+				// usageHub.collect applies an independent per-round timeout so a
+				// queued fresh=true refresh is not starved by an in-flight poll.
+				slots[idx] = h.usageHeaderStatus(ctx, model, fresh)
 			}(i)
 			continue
 		}

@@ -27,8 +27,17 @@ duomuApp.register(function* (shared) {
     get inboxSearchRequest() { return inboxSearchRequest; }, set inboxSearchRequest(value) { inboxSearchRequest = value; },
     get inboxSearchMatches() { return inboxSearchMatches; }, set inboxSearchMatches(value) { inboxSearchMatches = value; },
     get inboxMode() { return inboxMode; }, set inboxMode(value) { inboxMode = value; },
-    get inboxDraft() { return inboxDraft; }, set inboxDraft(value) { inboxDraft = value; },
-    get inboxInput() { return inboxInput; }, set inboxInput(value) { inboxInput = value; },
+    get inboxDraft() { return inboxDraft; },
+    set inboxDraft(value) {
+      inboxDraft = value;
+      inboxEditorRevisions.aiDraft = ++inboxEditorRevision;
+    },
+    get inboxInput() { return inboxInput; },
+    set inboxInput(value) {
+      inboxInput = value;
+      inboxEditorRevisions.reply = ++inboxEditorRevision;
+    },
+    get inboxEditorRevisions() { return inboxEditorRevisions; },
     get inboxSentBanner() { return inboxSentBanner; }, set inboxSentBanner(value) { inboxSentBanner = value; },
     get inboxModePicked() { return inboxModePicked; }, set inboxModePicked(value) { inboxModePicked = value; },
     get inboxUnread() { return inboxUnread; }, set inboxUnread(value) { inboxUnread = value; },
@@ -115,6 +124,7 @@ duomuApp.register(function* (shared) {
   let inboxQuery = "", inboxHelpOpen = false, inboxCfgOpen = false;
   let inboxSearchTimer, inboxSearchRequest, inboxSearchMatches = new Set();
   let inboxMode = "reply", inboxDraft = null, inboxInput = "", inboxSentBanner = "";
+  let inboxEditorRevision = 0, inboxEditorRevisions = { reply: 0, aiDraft: 0 };
   let inboxModePicked = false;
   let inboxUnread = null; // { conv, anchorId, count, jump } captured when opening a chat with unread messages
   let inboxNeedBottom = false, inboxNeedTop = false, inboxTopicContext = "";
@@ -126,13 +136,24 @@ duomuApp.register(function* (shared) {
   function switchInboxTopic(threadID) {
     if (threadID === inboxTopicContext) return;
     const draft = inboxDraft?.loading ? (inboxDraft.text ? { ...inboxDraft, loading: false } : null) : inboxDraft;
-    inboxTopicDrafts.set(inboxTopicContext, { input: inboxInput, draft });
+    const mentions = inboxCur ? globalThis.duomuInboxMention?.snapshot?.(inboxCur) || null : null;
+    if (mentions) {
+      if (!inboxInput) delete mentions.reply;
+      if (!draft) delete mentions.aiDraft;
+    }
+    const savedMentions = mentions && Object.keys(mentions).length ? mentions : null;
+    inboxTopicDrafts.set(inboxTopicContext, { input: inboxInput, draft, mentions: savedMentions, revisions: inboxEditorRevisions });
     shared.inboxDraftSeq++;
     const next = inboxTopicDrafts.get(threadID);
     inboxInput = next?.input || "";
     inboxDraft = next?.draft || null;
+    inboxEditorRevisions = next?.revisions || { reply: ++inboxEditorRevision, aiDraft: ++inboxEditorRevision };
     inboxTopicContext = threadID;
     inboxJumpBack = null;
+    if (inboxCur) {
+      if (next?.mentions) globalThis.duomuInboxMention?.restore?.(inboxCur, next.mentions);
+      else globalThis.duomuInboxMention?.clear?.(inboxCur);
+    }
   }
   // 收件箱's channel (飞书, 微信 …, or 已交给 AI) and each channel's filter, kept.
   let inboxChannel = shared.store.get("inboxChannel", ""), inboxSubs = shared.store.get("inboxSubs", {});
@@ -247,6 +268,10 @@ duomuApp.register(function* (shared) {
   const inboxFileDrafts = new Map();
   let inboxFileBox = null;
   duomuInboxLark.init(shared.esc);
+  globalThis.duomuInboxMention?.attach((0, shared.$)("#auto-body"), {
+    detail: () => inboxOpen() ? inboxDetail : null,
+    action: (body) => (0, shared.api)("/api/inbox/lark-action", { body }),
+  });
   window.duomuInboxProfile?.bind((0, shared.$)("#auto-body"), {
     esc: shared.esc,
     read: async (body) => (await (0, shared.api)("/api/inbox/lark-action", { body: { ...body, action: "get_user_profile" } })).profile,
@@ -295,7 +320,7 @@ duomuApp.register(function* (shared) {
       if (threadID && !fromHistory && (0, shared.narrow)()) (0, shared.layerStep)({ inboxTopic: threadID });
     },
     topicBack: (threadID) => {
-      if (shared.activeInboxLink?.topic && threadID === shared.activeInboxLink.topicThread) {
+      if (shared.activeInboxLink?.topic && threadID && threadID === shared.activeInboxLink.topicThread) {
         (0, shared.leaveInboxLink)();
         return false;
       }

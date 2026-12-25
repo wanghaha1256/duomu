@@ -13,7 +13,7 @@ import (
 
 // A worker's agent can stop mid-job on an error that isn't the job's: the
 // connection dropped, the API was busy, a usage limit ran out. Most of these
-// pass. Collie tells the worker to carry on by itself, so neither the Router
+// pass. Duomu tells the worker to carry on by itself, so neither the Router
 // nor the human has to; only what needs someone (a login, a key, credits),
 // or an error that keeps coming back, goes to the Router.
 
@@ -203,6 +203,7 @@ func (sp *Super) recordWorkerStopActivity(in *ActivityLogInput) {
 func (w *Worker) clearResume() {
 	w.ResumeAt, w.Resumed, w.RuntimeError, w.RetryBrief, w.ResumeProbe = time.Time{}, 0, false, "", ""
 	w.LastError = ""
+	w.LastFailedTrigger = ""
 	w.ErrorRetries = 0
 }
 
@@ -238,7 +239,28 @@ func (sp *Super) markWorkerRuntimeError(w *Worker) {
 	}
 }
 
-// resumedNote is what the Router hears with a finished turn when Collie had
+func (sp *Super) markWorkerConvError(w *Worker, msg, trigger string) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st.Workers[w.Name] != w || w.Ended {
+		return
+	}
+	changed := !w.RuntimeError
+	w.RuntimeError = true
+	if msg != "" && w.LastError != msg {
+		w.LastError = msg
+		changed = true
+	}
+	if trigger != "" && w.LastFailedTrigger != trigger {
+		w.LastFailedTrigger = trigger
+		changed = true
+	}
+	if changed {
+		sp.changed()
+	}
+}
+
+// resumedNote is what the Router hears with a finished turn when Duomu had
 // to tell the worker to carry on n times.
 func resumedNote(n int) string {
 	if n == 0 {
@@ -304,11 +326,12 @@ func (sp *Super) resumeWorker(ctx context.Context, w *Worker) {
 	sp.mu.Lock()
 	var stopActivity *ActivityLogInput
 	var convFailure string
+	var convTrigger string
 	defer func() {
 		sp.mu.Unlock()
 		sp.recordWorkerStopActivity(stopActivity)
 		if convFailure != "" {
-			sp.notifyConvError(w, convFailure)
+			sp.notifyConvErrorForTrigger(w, convTrigger, convFailure)
 		}
 	}()
 	w.resumeSending = false
@@ -337,7 +360,9 @@ func (sp *Super) resumeWorker(ctx context.Context, w *Worker) {
 		sp.changed()
 	} else if w.Conv != "" {
 		msg := "Duomu could not tell it to carry on: " + err.Error()
+		convTrigger = w.ConvTrigger
 		w.planStop(msg, time.Now())
+		w.LastFailedTrigger = convTrigger
 		sp.failWorkerConvTurnLocked(w, "专属助手自动续跑失败，请在 Duomu 查看会话")
 		convFailure = fmt.Sprintf("专属助手 %s 自动续跑失败，未发回外部会话：%s", w.Name, clip(msg, 200))
 	} else {

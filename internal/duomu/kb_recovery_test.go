@@ -211,8 +211,8 @@ func TestKBRemoteWorkbenchBacksOffNonCanceledFailures(t *testing.T) {
 				t.Fatalf("scan error = %v, want %v", err, tc.want)
 			}
 			if tc.want == context.Canceled {
-				if sources.workbenchNext.Load() != 0 {
-					t.Fatal("canceled scan entered backoff")
+				if sources.workbenchNext.Load() != 0 || sources.workbenchFails.Load() != 0 {
+					t.Fatalf("canceled scan mutated backoff state: next=%d fails=%d", sources.workbenchNext.Load(), sources.workbenchFails.Load())
 				}
 				return
 			}
@@ -222,4 +222,91 @@ func TestKBRemoteWorkbenchBacksOffNonCanceledFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKBRemoteWorkbenchBackoffEscalatesAndResets(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	var attempts atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		if fail.Load() {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		writeJSON(w, http.StatusOK, kbWorkbenchPage{})
+	}))
+	defer hub.Close()
+
+	grant := "fixture"
+	sources := &kbRemoteSources{node: nodeConfig{Hub: hub.URL}}
+	sources.grant.Store(&grant)
+	consume := func(kbEvent) error { return nil }
+
+	assertNextDelay := func(want time.Duration, before, after time.Time, step string) {
+		t.Helper()
+		got := time.Unix(0, sources.workbenchNext.Load())
+		if got.Before(before.Add(want-50*time.Millisecond)) || got.After(after.Add(want+50*time.Millisecond)) {
+			t.Fatalf("%s: backoff delay = %v, want %v", step, got.Sub(before), want)
+		}
+	}
+
+	// Consecutive failures escalate 5s -> 15s -> 30s -> 60s and cap at 60s.
+	for i, want := range []time.Duration{
+		5 * time.Second,
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	} {
+		sources.workbenchNext.Store(0)
+		before := time.Now()
+		err := sources.workbenchDocs(t.Context(), consume)
+		after := time.Now()
+		if !errors.Is(err, errKBSourceReply) {
+			t.Fatalf("failure %d err = %v, want %v", i+1, err, errKBSourceReply)
+		}
+		assertNextDelay(want, before, after, "failure step")
+
+		// Calls while backed off do not hit the server or reset failure count.
+		beforeAttempts := attempts.Load()
+		if err := sources.workbenchDocs(t.Context(), consume); err != nil || attempts.Load() != beforeAttempts {
+			t.Fatalf("failure %d during backoff = %v, attempts = %d, want %d", i+1, err, attempts.Load(), beforeAttempts)
+		}
+	}
+
+	// Context cancellation neither enters backoff nor changes failure count.
+	sources.workbenchNext.Store(0)
+	beforeCancelFails := sources.workbenchFails.Load()
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := sources.workbenchDocs(canceledCtx, consume); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+	if sources.workbenchNext.Load() != 0 || sources.workbenchFails.Load() != beforeCancelFails {
+		t.Fatalf("canceled scan mutated backoff state: next=%d fails=%d want fails=%d",
+			sources.workbenchNext.Load(), sources.workbenchFails.Load(), beforeCancelFails)
+	}
+
+	// A successful scan resets consecutive failures and schedules normal interval.
+	fail.Store(false)
+	beforeOK := time.Now()
+	if err := sources.workbenchDocs(t.Context(), consume); err != nil {
+		t.Fatalf("recovery scan err = %v", err)
+	}
+	afterOK := time.Now()
+	assertNextDelay(kbRemoteWorkbenchInterval, beforeOK, afterOK, "recovery")
+	if got := sources.workbenchFails.Load(); got != 0 {
+		t.Fatalf("workbenchFails after recovery = %d, want 0", got)
+	}
+
+	// After recovery, the next failure restarts backoff at 5s.
+	fail.Store(true)
+	sources.workbenchNext.Store(0)
+	beforeReset := time.Now()
+	if err := sources.workbenchDocs(t.Context(), consume); !errors.Is(err, errKBSourceReply) {
+		t.Fatalf("post-recovery failure err = %v, want %v", err, errKBSourceReply)
+	}
+	afterReset := time.Now()
+	assertNextDelay(5*time.Second, beforeReset, afterReset, "post-recovery failure")
 }

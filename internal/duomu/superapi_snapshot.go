@@ -13,7 +13,7 @@ import (
 // ---------------------------------------------------------------- snapshot
 
 type routerView struct {
-	Fallback *routerFallbackView `json:"fallback,omitempty"`
+	Fallback *routerFallbackView `json:"fallback"`
 	Alive    bool                `json:"alive"`
 	Status   string              `json:"status"`
 	PaneID   string              `json:"pane_id,omitempty"`
@@ -53,7 +53,7 @@ type superView struct {
 	// ChatRevision changes after history is reclassified in bulk. Clients use
 	// it to discard paged history and reload an open topic.
 	ChatRevision int `json:"chat_revision,omitempty"`
-	// Pending: Collie's --opt and --check messages in chat:main still waiting on the human.
+	// Pending: Duomu's --opt and --check messages in chat:main still waiting on the human.
 	Pending      []PendingItem `json:"pending"`
 	OtherPending []PendingItem `json:"other_pending,omitempty"` // chat cards rendered outside the main thread
 	// InboxPending: unread, unmuted external conversations still awaiting review.
@@ -61,17 +61,19 @@ type superView struct {
 	// Pinned: ordinary pins and chat decisions pinned for later.
 	Pinned          []PinnedItem                `json:"pinned"`
 	Workers         []*Worker                   `json:"workers"`
-	ResourceAlerts  []resourceAlertView         `json:"resource_alerts,omitempty"`
+	ResourceAlerts  []resourceAlertView         `json:"resource_alerts"`
 	OfflineReceipts []deliveryReceipt           `json:"offline_receipts,omitempty"`
 	LateReceipts    map[string]*deliveryReceipt `json:"late_receipts,omitempty"`
 	LateSummaries   map[string]*Entry           `json:"late_summaries,omitempty"`
 	Queued          int                         `json:"queued"`
-	// QueuedRouter: those waiting for Collie itself, not for a worker.
+	// QueuedRouter: those waiting for Duomu itself, not for a worker.
 	QueuedRouter int           `json:"queued_router"`
 	QuietChat    bool          `json:"quiet_chat,omitempty"`
 	Stashed      []StashedItem `json:"stashed"`
-	Paused       bool          `json:"paused"`
-	WorkerTitle  string        `json:"worker_title,omitempty"`
+	Paused        bool                                `json:"paused"`
+	WorkerTitle   string                              `json:"worker_title,omitempty"`
+	WorkerDefault *routerFallbackTargetView           `json:"worker_default,omitempty"`
+	ConvDispatch  map[string]routerFallbackTargetView `json:"conv_dispatch,omitempty"`
 	// Workbench: the 工作台 is turned on in 接入 (its entry shows).
 	Workbench        bool   `json:"workbench"`
 	PromptButtons    bool   `json:"prompt_buttons"`
@@ -87,7 +89,7 @@ type superView struct {
 	// the main chat's topics (topics.go).
 	TopicsGoals bool        `json:"topics_goals,omitempty"`
 	Topics      []topicView `json:"topics,omitempty"`
-	// Follow: the next time Collie set itself to look at something again.
+	// Follow: the next time Duomu set itself to look at something again.
 	Follow *followView `json:"follow,omitempty"`
 	// Ended worker capping: beyond the newest endedWorkerSnapshotCap ended
 	// workers only a compact index is sent; workers=all restores the full list.
@@ -184,12 +186,14 @@ type workerSummary struct {
 	Recovery        string    `json:"recovery,omitempty"`
 	LastTurnOutcome string    `json:"last_turn_outcome,omitempty"`
 	ErrorRetries    int       `json:"error_retries,omitempty"`
-	LastError    string    `json:"last_error,omitempty"`
-	Searchable   bool      `json:"searchable,omitempty"`
+	LastError       string    `json:"last_error,omitempty"`
+	FailedTrigger   string    `json:"failed_trigger,omitempty"`
+	Searchable      bool      `json:"searchable,omitempty"`
 	PaneID       string    `json:"pane_id,omitempty"`
 	Machine      string    `json:"machine,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	BusySince    time.Time `json:"busy_since,omitzero"`
+	ReportAt     time.Time `json:"report_at,omitzero"`
 	Ended        bool      `json:"ended,omitempty"`
 	EndedAt      time.Time `json:"ended_at,omitzero"`
 	// Conv anchors a worker that answers an extension conversation; the
@@ -246,7 +250,7 @@ func summarizeWorkers(list []*Worker, convNames map[string]string) []workerSumma
 	workers := make([]workerSummary, 0, len(list))
 	for _, w := range list {
 		workers = append(workers, workerSummary{
-			Name: w.Name, Kind: w.Kind, Status: workerDisplayStatus(w), QuietAsk: w.quietAsk, AskMuted: w.askMuted, Recovery: w.recovery(), LastTurnOutcome: w.LastTurnOutcome, ErrorRetries: w.ErrorRetries, LastError: w.LastError, PaneID: w.PaneID, Machine: w.Machine, CreatedAt: w.CreatedAt, BusySince: w.BusySince,
+			Name: w.Name, Kind: w.Kind, Status: workerDisplayStatus(w), QuietAsk: w.quietAsk, AskMuted: w.askMuted, Recovery: w.recovery(), LastTurnOutcome: w.LastTurnOutcome, ErrorRetries: w.ErrorRetries, LastError: w.LastError, FailedTrigger: workerFailedTrigger(w), PaneID: w.PaneID, Machine: w.Machine, CreatedAt: w.CreatedAt, BusySince: w.BusySince, ReportAt: w.ReportAt,
 			Searchable: w.searchableTask(), Ended: w.Ended, EndedAt: w.EndedAt, Conv: w.Conv, ConvName: convNames[w.Conv], Title: larkTaskTitle(w), Session: w.Session, Alias: w.Alias, Run: w.Run, Topic: w.Topic, Thread: w.Thread,
 		})
 	}
@@ -328,7 +332,7 @@ type superCompactView struct {
 	InboxPending        []InboxPendingItem      `json:"inbox_pending,omitempty"`
 	ExtLinks            map[string]string       `json:"ext_links,omitempty"`
 	Workers             any                     `json:"workers"`
-	ResourceAlerts      []resourceAlertView     `json:"resource_alerts,omitempty"`
+	ResourceAlerts      []resourceAlertView     `json:"resource_alerts"`
 	Workbench           bool                    `json:"workbench"`
 	PromptButtons       bool                    `json:"prompt_buttons"`
 	PromptButtonsRev    uint64                  `json:"prompt_buttons_rev,omitempty"`
@@ -374,7 +378,7 @@ func (s *Server) superStateSnapshot(startup, allWorkers bool, res *routerListRes
 
 func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers bool, res *routerListResult) superView {
 	sp := s.sup
-	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Collie runs
+	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Duomu runs
 	promptButtons := s.ext.featureOn(featurePromptButtons)
 	promptButtonsRev := s.promptButtonsRevision()
 	inboxPend := s.inboxPending()
@@ -426,6 +430,7 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 	v.Leaders = sp.leaderViewsLocked()
 	st := sp.st.Settings
 	v.Router.Fallback = sp.routerFallbackViewLocked(now)
+	v.WorkerDefault, v.ConvDispatch = s.snapshotWorkerDefaultAndExtDispatchLocked(st)
 	v.Router.Model, v.Router.Effort = effective.Model, effective.Effort
 	v.Router.LaunchModel, v.Router.LaunchEffort = effective.Model, effective.Effort
 	v.Router.Machine, v.Router.Alias = effective.Machine, effective.Alias
@@ -443,7 +448,7 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 		if sp.routerFallbackBlocksLaunchLocked() || sp.routerFallback.CascadeProbe {
 			v.Router.Pending = false
 		}
-		var effortSwitchedAt time.Time
+		var modelSwitchedAt, effortSwitchedAt time.Time
 		if v.Router.PaneID != "" && s.herdr != nil {
 			if actual, switchedAt, ok := s.herdr.RunWithSwitch(v.Router.PaneID); ok {
 				if actual[0] != "" {
@@ -451,32 +456,45 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 						v.Router.Effort = ""
 					}
 					v.Router.Model = actual[0]
+					if !switchedAt[0].IsZero() {
+						modelSwitchedAt = switchedAt[0]
+					}
 				}
 				if actual[1] != "" {
 					v.Router.Effort = actual[1]
-					if switchedAt[1].After(switchedAt[0]) {
+					if !switchedAt[1].IsZero() {
 						effortSwitchedAt = switchedAt[1]
 					}
+				} else if !switchedAt[1].IsZero() {
+					v.Router.Effort = ""
+					effortSwitchedAt = switchedAt[1]
 				}
 			}
 		}
 		// What its latest reply used, when it says: an alias or the agent's
 		// own default may pick what the settings leave open. Keep the launch
-		// effort only for the same model. An effort-only switch has its own
-		// confirmation, independent of the launch model.
+		// effort only for the same model. Explicit in-session switches keep
+		// their switched model and effort independently until a newer turn
+		// reports its own run.
 		if u.Model != "" {
 			prevModel, prevEffort := v.Router.Model, v.Router.Effort
-			v.Router.Model = u.Model
+			modelSwitchWins := !modelSwitchedAt.IsZero() && prevModel != "" && (u.ranAt.IsZero() || !u.ranAt.After(modelSwitchedAt))
+			if !modelSwitchWins {
+				v.Router.Model = u.Model
+			}
 			observedEffortAt := u.effortAt
 			if observedEffortAt.IsZero() {
 				observedEffortAt = u.ranAt
 			}
-			switchWins := !effortSwitchedAt.IsZero() && (u.Effort == "" || !observedEffortAt.IsZero() && effortSwitchedAt.After(observedEffortAt))
-			if switchWins {
+			effortSwitchWins := !effortSwitchedAt.IsZero() && (u.Effort == "" || observedEffortAt.IsZero() || !observedEffortAt.After(effortSwitchedAt))
+			if effortSwitchWins {
 				v.Router.Effort = prevEffort
+				if v.Router.Effort == "" && v.Router.Kind != "codex" && !modelSwitchWins && u.Effort != "" {
+					v.Router.Effort = u.Effort
+				}
 			} else if u.Effort != "" {
 				v.Router.Effort = u.Effort
-			} else if prevModel != "" && sameRouterModel(prevModel, u.Model) {
+			} else if prevModel != "" && sameRouterModel(prevModel, v.Router.Model) {
 				v.Router.Effort = prevEffort
 			} else {
 				v.Router.Effort = ""
@@ -520,6 +538,7 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 	v.EndedWorkerIndex = endedIndex
 	v.EndedWorkersTotal = endedTotal
 	v.EndedWorkersOmitted = endedOmitted
+	s.populateConvDispatchSnapshotLocked(&v, st)
 	v.Follow = sp.followLocked()
 	v.KB, v.KBRev, v.KBStatus = sp.kbViewLocked()
 	for _, t := range sp.st.Triggers {
@@ -550,6 +569,19 @@ func (sp *Super) workerActiveBusyLocked(w *Worker) bool {
 	}
 }
 
+func (sp *Super) snapshotWorkerLocked(w *Worker) *Worker {
+	cp := cloneWorker(w)
+	if !w.Ended && w.compacting {
+		cp.Status = compacting
+	}
+	cp.quietAsk = !w.Ended && cp.Status == "blocked" && sp.workerAskQuietLocked(w)
+	cp.askMuted = !w.Ended && cp.Status == "blocked" && !cp.quietAsk && sp.isAskMutedLocked(w.PaneID, sp.currentAskSigLocked(w.PaneID))
+	if !sp.workerActiveBusyLocked(w) {
+		cp.BusySince = time.Time{}
+	}
+	return cp
+}
+
 func (sp *Super) snapshotWorkersLocked(now time.Time, allWorkers bool) []*Worker {
 	workers := []*Worker{}
 	for _, w := range sp.st.Workers {
@@ -558,16 +590,7 @@ func (sp *Super) snapshotWorkersLocked(now time.Time, allWorkers bool) []*Worker
 		if !allWorkers && w.Ended && now.Sub(w.retentionStart()) >= 12*time.Hour {
 			continue
 		}
-		cp := cloneWorker(w)
-		if !w.Ended && w.compacting {
-			cp.Status = compacting
-		}
-		cp.quietAsk = !w.Ended && cp.Status == "blocked" && sp.workerAskQuietLocked(w)
-		cp.askMuted = !w.Ended && cp.Status == "blocked" && !cp.quietAsk && sp.isAskMutedLocked(w.PaneID, sp.currentAskSigLocked(w.PaneID))
-		if !sp.workerActiveBusyLocked(w) {
-			cp.BusySince = time.Time{}
-		}
-		workers = append(workers, cp)
+		workers = append(workers, sp.snapshotWorkerLocked(w))
 	}
 	sort.Slice(workers, func(i, j int) bool {
 		if !workers[i].CreatedAt.Equal(workers[j].CreatedAt) {
@@ -621,7 +644,7 @@ func (s *Server) superCompactState(allWorkers bool) superCompactView {
 
 func (s *Server) superCompactStateCtx(ctx context.Context, allWorkers bool) superCompactView {
 	sp := s.sup
-	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Collie runs
+	wb := s.workbenchOn() // before sp.mu: an extension's setting may ask where Duomu runs
 	promptButtons := s.ext.featureOn(featurePromptButtons)
 	promptButtonsRev := s.promptButtonsRevision()
 	inboxPend := s.inboxPending()

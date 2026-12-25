@@ -47,6 +47,9 @@ func (s *Server) classifyPaneCaller(r *http.Request, pane string, extensionWrite
 }
 
 func (sp *Super) workerOnExternalLocked(w *Worker, extensionWrite bool) bool {
+	if w == nil || w.Restricted {
+		return true
+	}
 	var anchor *Trigger
 	if extensionWrite && w.LarkRequestTrigger != "" {
 		anchor = sp.callerTriggerLocked(w.LarkRequestTrigger)

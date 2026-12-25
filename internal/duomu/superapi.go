@@ -120,6 +120,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/router/restart", s.superRestartRouter)
 	api("POST /api/super/router/restart-with-handover", s.superRestartWithHandover)
 	api("POST /api/super/router/switch-agent", s.superSwitchAgent)
+	api("POST /api/super/conv/retry-channel", s.superConvRetryChannel)
 	s.routerFallbackRoutes(api)
 	mux.HandleFunc("POST /hooks/{source}", s.webhook)
 	mux.HandleFunc("POST /hooks/managed/github/{instance}", s.managedGitHubWebhook)
@@ -152,7 +153,7 @@ func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// superSeen: a page of Collie is open in front of you. Its origin goes in
+// superSeen: a page of Duomu is open in front of you. Its origin goes in
 // the notifications' link.
 func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -173,7 +174,7 @@ func (s *Server) superSeen(w http.ResponseWriter, r *http.Request) {
 
 const chatHistoryPageSize = 120
 
-// superEarlier pages through Collie's chat, oldest first. Around starts
+// superEarlier pages through Duomu's chat, oldest first. Around starts
 // a bounded window at a jump target; before and after extend either edge.
 func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -324,15 +325,16 @@ func (s *Server) superSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if query.Get("workers") == "1" && normalizeSearchScope(scope) == searchScopeChat && (thread == "" || thread == mainThread) {
+		taskStatus := query.Get("task_status")
 		switch {
 		case query.Has("task_q"):
-			result.Workers = s.searchWorkerTasks(query.Get("task_q"), workerSearchQuery)
+			result.Workers = s.searchWorkerTasks(query.Get("task_q"), workerSearchQuery, taskStatus)
 		case result.Query != "":
-			result.Workers = s.searchWorkerTasks(result.Query, workerSearchQuery)
+			result.Workers = s.searchWorkerTasks(result.Query, workerSearchQuery, taskStatus)
 		case browse:
-			result.Workers = s.searchWorkerTasks("", workerSearchBrowse)
+			result.Workers = s.searchWorkerTasks("", workerSearchBrowse, taskStatus)
 		default:
-			result.Workers = s.searchWorkerTasks("", workerSearchLegacyOnly)
+			result.Workers = s.searchWorkerTasks("", workerSearchLegacyOnly, taskStatus)
 		}
 	}
 	writeJSON(w, 200, result)

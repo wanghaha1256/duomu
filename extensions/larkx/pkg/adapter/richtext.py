@@ -4,6 +4,7 @@ Blocks become paragraphs, quotes and code blocks; inside a line, `code`,
 **bold**, *italic*, ~~strikethrough~~ and [links](https://…) keep their look.
 Explicit <at user_id="…">name</at> tags become native mentions.
 """
+import html
 import re
 
 # RichTextElement.Tag
@@ -37,7 +38,7 @@ _BULLET = re.compile(r"^(\s*)[-*+]\s+(\[[ xX]\]\s+)?")
 _RULE = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
 _INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
 _AT_TAG = (
-    r"""(?<!\\)<at\s+(?:user_id|id)\s*=\s*(?P<at_quote>["'])\s*(?P<at_id>[1-9][0-9]{0,18})\s*(?P=at_quote)\s*>"""
+    r"""(?<!\\)<at\s+(?P<at_attr>user_id|id)\s*=\s*(?P<at_quote>["'])\s*(?P<at_id>all|[1-9][0-9]{0,18})\s*(?P=at_quote)\s*>"""
     r"(?P<at_name>[^<>\r\n]*)</at>"
 )
 # Find code before emphasis processing can split a code span at markup inside it.
@@ -54,11 +55,15 @@ _INLINE = re.compile(_INLINE_PATTERN)
 _INLINE_WITH_AT = re.compile(_INLINE_PATTERN + "|" + _AT_TAG)
 
 
-def inline(text, style=None, *, mentions=True):
+def inline(text, style=None, *, mentions=True, allow_broadcast=False):
     """A line's pieces: ("text", s, style), ("a", s, href), ("code", s) or ("at", label, user_id, style)."""
     out = []
     at_starts = {
-        m.start() for m in _AT_OUTSIDE_CODE.finditer(text) if m["at_id"] and int(m["at_id"]) < 1 << 63
+        m.start() for m in _AT_OUTSIDE_CODE.finditer(text)
+        if m["at_id"] and (
+            (allow_broadcast and m["at_attr"] == "user_id" and m["at_name"].strip())
+            if m["at_id"] == "all" else int(m["at_id"]) < 1 << 63
+        )
     } if mentions and "<at" in text else set()
     pattern = _INLINE_WITH_AT if at_starts else _INLINE
 
@@ -89,8 +94,12 @@ def inline(text, style=None, *, mentions=True):
                 out.append(("a", m[10], m[10]))
             elif offset + m.start() in at_starts:
                 label = m["at_name"].strip()
-                display = label if label.startswith("@") else "@" + label
-                out.append(("at", display, m["at_id"], dict(style)))
+                decoded = html.unescape(label).strip()
+                if label and not decoded:
+                    plain(m[0])
+                else:
+                    display = decoded if label.startswith("@") else "@" + decoded
+                    out.append(("at", display, m["at_id"], dict(style)))
             else:
                 plain(m[0])
         plain(line[start:])
@@ -99,7 +108,7 @@ def inline(text, style=None, *, mentions=True):
     return out
 
 
-def blocks(markdown, footer=""):
+def blocks(markdown, footer="", *, allow_broadcast=False):
     """Markdown as ("p", pieces), ("quote", [pieces…]) and ("code", lang, lines); footer as a last quote."""
     out, fence, code, lang, quote = [], None, [], "", []
 
@@ -134,14 +143,14 @@ def blocks(markdown, footer=""):
             out.append(("p", [("text", "────────", {})]))
             continue
         if _HEADING.match(raw):
-            out.append(("p", inline(_HEADING.sub("", raw, count=1), BOLD)))
+            out.append(("p", inline(_HEADING.sub("", raw, count=1), BOLD, allow_broadcast=allow_broadcast)))
             continue
         b = _BULLET.match(raw)
         if b:
             box = (b.group(2) or "").strip()
             mark = {"[ ]": "☐ ", "[x]": "☑ ", "[X]": "☑ "}.get(box, "• ")
             raw = b.group(1) + mark + raw[b.end():]
-        out.append(("p", inline(raw, mentions=not _INDENTED_CODE.match(raw))))
+        out.append(("p", inline(raw, mentions=not _INDENTED_CODE.match(raw), allow_broadcast=allow_broadcast)))
     if fence is not None:
         out.append(("code", lang, code))
     end_quote()
@@ -241,7 +250,7 @@ def build_plain(L, text):
     return rt
 
 
-def build(L, markdown, footer="", emojis=None, images=()):
+def build(L, markdown, footer="", emojis=None, images=(), *, allow_broadcast=False):
     """A lark.entities.RichText for the post, from lark_all_pb2 (L)."""
     E = L.entities.RichTextElement
     rt = L.entities.RichText()
@@ -293,7 +302,7 @@ def build(L, markdown, footer="", emojis=None, images=()):
                 c = add(p.childIds, TAG_CODE, E.CodeProperty())
                 add(c.childIds, TAG_TEXT, E.TextProperty(content=rest[0]))
 
-    bl = blocks(markdown, footer)
+    bl = blocks(markdown, footer, allow_broadcast=allow_broadcast)
     if images:
         bl.insert(len(bl) - bool(footer.strip()), ("images", images))
     for b in bl:

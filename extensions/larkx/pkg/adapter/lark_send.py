@@ -13,7 +13,8 @@ log = logging.getLogger("larkx")
 
 
 class FeishuSending:
-    def post(self, chat, markdown, footer="", reply_to="", reply_mode="", *, images=(), files=(), link=""):
+    def post(self, chat, markdown, footer="", reply_to="", reply_mode="", *, images=(), files=(), link="",
+             allow_broadcast=False):
         """Sends the files as file messages and the text/images as one post.
 
         Uploads finish before any message goes out. If a later send fails, the
@@ -44,7 +45,7 @@ class FeishuSending:
                     topic_root = mid
             if body or footer or images:
                 sent_ids.append(self._post_rich(client, U, chat, body, footer,
-                                                 reply_to, reply_mode, images, topic_root))
+                                                 reply_to, reply_mode, images, topic_root, allow_broadcast))
         except (NotSent, Unsure):
             # Both outcomes need the confirmed messages recalled; the original
             # exception type still decides the delivery state upstream.
@@ -54,7 +55,8 @@ class FeishuSending:
             raise NotSent("没有可发送的内容")
         return sent_ids[-1]
 
-    def _post_rich(self, client, U, chat, markdown, footer, reply_to, reply_mode, images, topic_root):
+    def _post_rich(self, client, U, chat, markdown, footer, reply_to, reply_mode, images, topic_root,
+                   allow_broadcast):
         req = U.L.messages.PutMessageRequest()
         req.type = richtext.MSG_POST
         req.chatId = str(chat)
@@ -65,11 +67,13 @@ class FeishuSending:
         uploaded = upload_images(client.auth, images) if images else ()
         if self.client is not client:
             raise NotSent("飞书登录会话已变更")
-        rich = richtext.build(U.L, markdown, footer, emojis=self.emojis, images=uploaded)
+        rich = richtext.build(U.L, markdown, footer, emojis=self.emojis, images=uploaded,
+                              allow_broadcast=allow_broadcast)
         req.content.richText.CopyFrom(rich)
         at_property = U.L.entities.RichTextElement.AtProperty
         req.atUserIdList.extend(dict.fromkeys(
-            int(at_property.FromString(rich.elements.dictionary[eid].property).userId) for eid in rich.atIds
+            int(uid) for eid in rich.atIds
+            if (uid := at_property.FromString(rich.elements.dictionary[eid].property).userId).isdecimal()
         ))
         self._record_own_cid(req.cid)
         try:

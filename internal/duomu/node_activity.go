@@ -10,7 +10,18 @@ import (
 	"time"
 )
 
-const nodeOfflineSurfaceDelay = 2 * time.Minute
+const (
+	nodeOfflineSurfaceDelay = 2 * time.Minute
+	nodeUpgradeGrace        = 90 * time.Second
+)
+
+type pendingNodeReconnect struct {
+	offlineAt     time.Time
+	reconnectedAt time.Time
+	label         string
+	incidentID    string
+	hadWork       bool
+}
 
 type nodeActivityIncident struct {
 	machineID, machineLabel, incidentID string
@@ -20,11 +31,132 @@ type nodeActivityIncident struct {
 	hadWork                             bool
 	alertVisible                        bool
 	mutedUntil                          time.Time
+	upgradingUntil                      time.Time
+	plannedRestart                      bool
+	offlineLogged                       bool
+	pendingUpgradeReqs                  int
+	deferredOfflineLog                  bool
+	deferredReconnects                  []pendingNodeReconnect
 }
 
 type nodeActivityState struct {
-	mu       sync.Mutex
-	machines map[string]*nodeActivityIncident
+	mu           sync.Mutex
+	shuttingDown bool
+	machines     map[string]*nodeActivityIncident
+}
+
+func (sp *Super) beginShutdown() {
+	if sp == nil {
+		return
+	}
+	sp.nodes.mu.Lock()
+	sp.nodes.shuttingDown = true
+	sp.nodes.mu.Unlock()
+}
+
+func (sp *Super) markNodeUpgrading(machineID string, now time.Time) {
+	if sp == nil || machineID == "" {
+		return
+	}
+	sp.nodes.mu.Lock()
+	st := sp.nodeIncidentLocked(machineID)
+	until := now.Add(nodeUpgradeGrace)
+	if until.After(st.upgradingUntil) {
+		st.upgradingUntil = until
+	}
+	sp.nodes.mu.Unlock()
+}
+
+func (sp *Super) beginNodeUpgradeRequest(machineID string) {
+	if sp == nil || machineID == "" {
+		return
+	}
+	sp.nodes.mu.Lock()
+	st := sp.nodeIncidentLocked(machineID)
+	st.pendingUpgradeReqs++
+	sp.nodes.mu.Unlock()
+}
+
+// finishNodeUpgradeRequest settles an in-flight forwarded POST /api/update.
+// When confirmed is true (200 {ok:true,!latest}), any tunnel drop that raced
+// slightly ahead of response processing is folded into the 90s planned upgrade
+// grace. When confirmed is false (409/502/latest/canceled), no grace is armed
+// and another request's grace is never cleared; once the last in-flight request
+// finishes unconfirmed, any deferred disconnect is backfilled immediately.
+func (sp *Super) finishNodeUpgradeRequest(machineID string, confirmed bool, now time.Time) {
+	if sp == nil || machineID == "" {
+		return
+	}
+	type offlineFlush struct {
+		at         time.Time
+		label      string
+		incidentID string
+		hadWork    bool
+	}
+	var flushOffline *offlineFlush
+	var flushReconnects []pendingNodeReconnect
+	sp.nodes.mu.Lock()
+	if sp.nodes.shuttingDown {
+		sp.nodes.mu.Unlock()
+		return
+	}
+	st := sp.nodeIncidentLocked(machineID)
+	if st.pendingUpgradeReqs > 0 {
+		st.pendingUpgradeReqs--
+	}
+	label := st.machineLabel
+	if label == "" {
+		label = machineID
+	}
+	if confirmed {
+		if len(st.deferredReconnects) > 0 {
+			for _, dr := range st.deferredReconnects {
+				if dr.reconnectedAt.Sub(dr.offlineAt) >= nodeUpgradeGrace {
+					flushReconnects = append(flushReconnects, dr)
+				}
+			}
+			st.deferredReconnects = nil
+		} else {
+			until := now.Add(nodeUpgradeGrace)
+			if until.After(st.upgradingUntil) {
+				st.upgradingUntil = until
+			}
+		}
+		if st.offline && st.deferredOfflineLog {
+			st.plannedRestart = true
+			st.deferredOfflineLog = false
+		}
+	} else if st.pendingUpgradeReqs == 0 {
+		if st.offline && st.deferredOfflineLog {
+			st.deferredOfflineLog = false
+			if !st.offlineLogged {
+				st.offlineLogged = true
+				flushOffline = &offlineFlush{
+					at:         st.offlineAt,
+					label:      label,
+					incidentID: st.incidentID,
+					hadWork:    st.hadWork,
+				}
+			}
+		}
+		if len(st.deferredReconnects) > 0 {
+			flushReconnects = append(flushReconnects, st.deferredReconnects...)
+			st.deferredReconnects = nil
+		}
+	}
+	sp.nodes.mu.Unlock()
+
+	if flushOffline != nil {
+		sp.recordNodeOfflineLog(flushOffline.at, machineID, flushOffline.label, flushOffline.incidentID, flushOffline.hadWork)
+	}
+	for _, dr := range flushReconnects {
+		offlineLogAt := dr.offlineAt
+		if confirmed {
+			offlineLogAt = dr.offlineAt.Add(nodeUpgradeGrace)
+		}
+		sp.recordNodeOfflineLog(offlineLogAt, machineID, dr.label, dr.incidentID, dr.hadWork)
+		sp.recordNodeReconnectLog(dr.reconnectedAt, dr.offlineAt, machineID, dr.label, dr.incidentID, dr.hadWork, false)
+	}
 }
 
 func (sp *Super) nodeIncidentLocked(machineID string) *nodeActivityIncident {
@@ -65,14 +197,42 @@ func (sp *Super) nodeConnected(machineID, label string, epoch uint64, now time.T
 		return
 	}
 	wasOffline, offlineAt, hadWork, wasVisible := st.offline, st.offlineAt, st.hadWork, st.alertVisible
+	wasPlanned, wasLogged, wasDeferred := st.plannedRestart, st.offlineLogged, st.deferredOfflineLog
 	incidentID := st.incidentID
 	st.epoch, st.machineLabel, st.offline = epoch, label, false
 	st.offlineAt = time.Time{}
 	st.alertVisible = false
+	st.plannedRestart = false
+	st.offlineLogged = false
+	st.deferredOfflineLog = false
+	st.upgradingUntil = time.Time{}
+	if wasOffline && wasDeferred && !wasLogged && !wasVisible && st.pendingUpgradeReqs > 0 {
+		st.deferredReconnects = append(st.deferredReconnects, pendingNodeReconnect{
+			offlineAt:     offlineAt,
+			reconnectedAt: now,
+			label:         label,
+			incidentID:    incidentID,
+			hadWork:       hadWork,
+		})
+		sp.nodes.mu.Unlock()
+		return
+	}
 	sp.nodes.mu.Unlock()
 	if !wasOffline {
 		return
 	}
+	if wasPlanned && !wasLogged && !wasVisible {
+		if now.Sub(offlineAt) < nodeUpgradeGrace {
+			return
+		}
+		// Crossed the upgrade grace boundary between periodic scans: backfill
+		// the overdue node_offline entry before recording node_reconnect.
+		sp.recordNodeOfflineLog(offlineAt.Add(nodeUpgradeGrace), machineID, label, incidentID, hadWork)
+	}
+	sp.recordNodeReconnectLog(now, offlineAt, machineID, label, incidentID, hadWork, wasVisible)
+}
+
+func (sp *Super) recordNodeReconnectLog(now, offlineAt time.Time, machineID, label, incidentID string, hadWork, wasVisible bool) {
 	duration := now.Sub(offlineAt).Round(time.Second)
 	summary := fmt.Sprintf("%s 短暂断连 %s 后已自动重连", label, duration)
 	if hadWork && duration >= nodeOfflineSurfaceDelay {
@@ -109,6 +269,10 @@ func (sp *Super) nodeDisconnectedSession(machineID string, epoch uint64, now tim
 	}
 	hadWork := sp.machineHasActiveWork(machineID)
 	sp.nodes.mu.Lock()
+	if sp.nodes.shuttingDown {
+		sp.nodes.mu.Unlock()
+		return
+	}
 	if current != nil && !current() {
 		sp.nodes.mu.Unlock()
 		return
@@ -121,12 +285,24 @@ func (sp *Super) nodeDisconnectedSession(machineID string, epoch uint64, now tim
 	st.offline, st.offlineAt, st.hadWork = true, now, hadWork
 	st.incidentID = uuid4()
 	st.alertVisible = false
+	planned := !st.upgradingUntil.IsZero() && !now.After(st.upgradingUntil)
+	deferred := !planned && st.pendingUpgradeReqs > 0
+	st.plannedRestart = planned
+	st.deferredOfflineLog = deferred
+	st.offlineLogged = !planned && !deferred
 	label := st.machineLabel
 	if label == "" {
 		label = machineID
 	}
 	incidentID := st.incidentID
 	sp.nodes.mu.Unlock()
+	if planned || deferred {
+		return
+	}
+	sp.recordNodeOfflineLog(now, machineID, label, incidentID, hadWork)
+}
+
+func (sp *Super) recordNodeOfflineLog(now time.Time, machineID, label, incidentID string, hadWork bool) {
 	if err := sp.recordActivityLog(ActivityLogInput{
 		At: now, Category: "alert", Kind: "node_offline", Severity: "warn", Machine: machineID,
 		Summary: label + " 节点已断开，等待自动重连", Surfaced: "仅留痕（未打断主会话）",
@@ -144,26 +320,47 @@ func (sp *Super) maybeSurfaceOfflineAlerts(now time.Time) {
 	if sp == nil {
 		return
 	}
+	type deferredLog struct {
+		machineID, label, incidentID string
+		hadWork                      bool
+	}
 	type surfaced struct {
 		machineID, label, incidentID string
 		muted                        bool
 	}
+	var deferred []deferredLog
 	var pending []surfaced
 	sp.nodes.mu.Lock()
+	if sp.nodes.shuttingDown {
+		sp.nodes.mu.Unlock()
+		return
+	}
 	for id, st := range sp.nodes.machines {
-		if !st.offline || !st.hadWork || now.Sub(st.offlineAt) < nodeOfflineSurfaceDelay {
+		if !st.offline {
+			continue
+		}
+		label := st.machineLabel
+		if label == "" {
+			label = id
+		}
+		if (st.plannedRestart || st.deferredOfflineLog) && !st.offlineLogged && now.Sub(st.offlineAt) >= nodeUpgradeGrace {
+			st.plannedRestart = false
+			st.deferredOfflineLog = false
+			st.offlineLogged = true
+			deferred = append(deferred, deferredLog{machineID: id, label: label, incidentID: st.incidentID, hadWork: st.hadWork})
+		}
+		if !st.hadWork || now.Sub(st.offlineAt) < nodeOfflineSurfaceDelay {
 			continue
 		}
 		if !st.alertVisible {
 			st.alertVisible = true
-			label := st.machineLabel
-			if label == "" {
-				label = id
-			}
 			pending = append(pending, surfaced{machineID: id, label: label, incidentID: st.incidentID, muted: now.Before(st.mutedUntil)})
 		}
 	}
 	sp.nodes.mu.Unlock()
+	for _, item := range deferred {
+		sp.recordNodeOfflineLog(now, item.machineID, item.label, item.incidentID, item.hadWork)
+	}
 	for _, item := range pending {
 		if err := sp.setActivityLogSurfaced(context.Background(), "node-offline:"+item.machineID, "已升级提示主会话状态条"); err != nil {
 			log.Printf("update offline alert routing: %v", err)
