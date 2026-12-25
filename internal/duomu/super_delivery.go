@@ -166,6 +166,11 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 		fmt.Fprintf(&b, "\n#%s · ", t.ID)
 		if lark.mode != "" {
 			b.WriteString(t.Source)
+			if lark.mode == larkOwner && t.effectiveExtSource() == larkBotSource {
+				if topic := topics[t.ID]; topic != "" {
+					fmt.Fprintf(&b, " · [topic: %s]", topic)
+				}
+			}
 		} else {
 			fmt.Fprintf(&b, "%s · %s", t.Thread, t.Source)
 			if from := displayTriggerFrom(t.Source, t.From); from != "" {

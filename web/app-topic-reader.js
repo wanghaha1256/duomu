@@ -22,7 +22,7 @@ duomuApp.register(function* (shared) {
   const rt = () => shared.topicRuntime;
 
   let reading = null, readerEntries = [], readerBase = [], readerLoaded = "", readerSig = "";
-  let readerBefore = "", readerFloor = 0, loadingOlder = false, readerLoadGen = 0;
+  let readerBefore = "", loadingOlder = false, readerLoadGen = 0;
   let readerIdx = -1, readerTimer = 0, readerBackFocus = null, pendingReaderClose = null;
   const readerShut = new Map();
 
@@ -267,12 +267,15 @@ duomuApp.register(function* (shared) {
     return row && { id: row.dataset.id, top: row.getBoundingClientRect().top };
   }
   const entryNumber = (id) => /^e\d+$/.test(id || "") ? Number(id.slice(1)) : 0;
+  const compareTopicEntries = (a, b) => T.newestEntryFirst(b, a)
+    || entryNumber(a.id) - entryNumber(b.id);
   function renderTopicReader({ scrollBottom = false } = {}) {
     const r = rt();
     if (!r || reading?.kind !== "topic" || readerLoaded !== reading.name) return;
     const name = reading.name;
     const live = r.chatEntries(), eff = T.effectiveTopics(live);
     const liveById = new Map(live.filter((e) => e?.id).map((e) => [e.id, e]));
+    const floor = readerBefore && readerBase.find((e) => e.id === readerBefore);
     const merged = [], seenId = new Set(), seenClient = new Set();
     const record = (e) => {
       if (e.id) seenId.add(e.id);
@@ -281,6 +284,7 @@ duomuApp.register(function* (shared) {
     for (const base of readerBase) {
       const e = base?.id && liveById.has(base.id) ? liveById.get(base.id) : base;
       if (!e || e.removed || e.receipt?.state === "removed") continue;
+      if ((e.id && seenId.has(e.id)) || (e.client_id && seenClient.has(e.client_id))) continue;
       merged.push(e);
       record(e);
     }
@@ -288,7 +292,7 @@ duomuApp.register(function* (shared) {
       if (!e || e.removed || e.receipt?.state === "removed") continue;
       if (eff.get(e) !== name) continue;
       const n = entryNumber(e.id);
-      if (n && n < readerFloor) continue;
+      if (n && (floor ? compareTopicEntries(e, floor) < 0 : n < entryNumber(readerBefore))) continue;
       if ((e.id && seenId.has(e.id)) || (e.client_id && seenClient.has(e.client_id))) continue;
       merged.push(e);
       record(e);
@@ -305,7 +309,7 @@ duomuApp.register(function* (shared) {
     if (runInput && !runComposer?._isOptLinked?.()) {
       runInput.placeholder = topicReaderPlaceholder(r, name);
     }
-    if (t.scheduled) merged.sort(T.newestEntryFirst);
+    merged.sort(t.scheduled ? T.newestEntryFirst : compareTopicEntries);
     const drawn = shared.drawn || {};
     const older = readerBefore
       ? `<button type="button" class="btn small" data-topic-older ${loadingOlder ? 'disabled aria-busy="true"' : ""}>${esc(r.tx("chat.loadOlder", "加载更早消息"))}</button>` : "";
@@ -352,7 +356,6 @@ duomuApp.register(function* (shared) {
       if (reading !== req || gen !== readerLoadGen) return;
       readerBase = [...(entries || []), ...readerBase];
       readerBefore = before && before !== cursor ? before : "";
-      readerFloor = entryNumber(readerBefore);
     } catch (err) {
       if (reading === req && gen === readerLoadGen) shared.toast(rt().tx("task.readErr", "读取失败：{err}", { err: err.message || String(err) }), "attn");
     } finally {
@@ -369,7 +372,7 @@ duomuApp.register(function* (shared) {
     loadingOlder = false;
     if (!refresh) {
       readerBase = []; readerEntries = []; readerLoaded = ""; readerSig = "";
-      readerBefore = ""; readerFloor = 0;
+      readerBefore = "";
     }
     const req = reading;
     const t = r.topics.get(name) || { name, color: r.savedColors?.get(name) || T.colorOf(name), state: "done", count: 0 };
@@ -395,7 +398,6 @@ duomuApp.register(function* (shared) {
     }
     readerBase = Array.isArray(entries) ? entries : [];
     readerBefore = before || "";
-    readerFloor = entryNumber(readerBefore);
     readerLoaded = name;
     renderTopicReader({ scrollBottom: !refresh });
   }

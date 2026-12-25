@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS main_lark_chat (
     at INTEGER NOT NULL, ns INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(conv,message)
 );
 CREATE INDEX IF NOT EXISTS main_lark_chat_time ON main_lark_chat(at,ns,n);
+CREATE INDEX IF NOT EXISTS main_lark_chat_topic_time ON main_lark_chat(data->>'topic',at,ns,n) WHERE ` + mainLarkFiled + `;
 ` + inboxSearchChangeSchema + inboxListChangeSchema + `
 CREATE TABLE IF NOT EXISTS inbox_drafts (
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL,

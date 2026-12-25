@@ -31,6 +31,7 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 	defer resp.Body.Close()
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 2<<20)
+	var snapshot superView
 	nextFrame := func(count int) []*Entry {
 		t.Helper()
 		var event string
@@ -43,7 +44,7 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 			if !ok || event != "super" {
 				continue
 			}
-			var snapshot superView
+			snapshot = superView{}
 			must(t, json.Unmarshal([]byte(raw), &snapshot))
 			if rows := larkChatRows(snapshot.Entries); len(rows) == count {
 				return rows
@@ -69,7 +70,7 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 	}
 	reply := httptest.NewRecorder()
 	sp.s.superReply(reply, httptest.NewRequest(http.MethodPost, "/api/super/reply", strings.NewReader(fmt.Sprintf(
-		`{"thread":%q,"re":%q,"text":"bot answers"}`, thread, triggers[0].ID))))
+		`{"thread":%q,"re":%q,"text":"bot answers","topic":"  Release \n review  "}`, thread, triggers[0].ID))))
 	if reply.Code != http.StatusOK {
 		t.Fatalf("reply status %d: %s", reply.Code, reply.Body)
 	}
@@ -77,6 +78,16 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 	sent := rows[1]
 	if rows[0].ID != received.ID || sent.Role != "collie" || sent.Text != "bot answers" || sent.Thread != mainThread {
 		t.Fatalf("wrong outbound row: %+v", sent)
+	}
+	if rows[0].Topic != "Release review" || sent.Topic != rows[0].Topic || sent.Re == nil || sent.Re.Entry != received.ID ||
+		len(snapshot.Topics) != 1 || snapshot.Topics[0].Count != 2 || snapshot.Topics[0].Name != sent.Topic ||
+		!snapshot.Topics[0].LastChatAt.Equal(sent.At) || len(snapshot.Pending) != 0 {
+		t.Fatalf("wrong SSE topic: question=%+v answer=%+v topics=%+v", rows[0], sent, snapshot.Topics)
+	}
+	list, err := sp.listTopics(ctx, 10)
+	must(t, err)
+	if len(list) != 1 || list[0].Entries != 2 || list[0].Topic != sent.Topic || !list[0].LastAt.Equal(sent.At) {
+		t.Fatalf("wrong topic list: %+v", list)
 	}
 	transport := <-fixture.sends
 	if transport.Chat != botDM {
@@ -92,7 +103,6 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 
 	read := httptest.NewRecorder()
 	sp.s.superSnapshot(read, httptest.NewRequest(http.MethodGet, "/api/super?startup=1", nil))
-	var snapshot superView
 	must(t, json.Unmarshal(read.Body.Bytes(), &snapshot))
 	if got := larkChatRows(snapshot.Entries); len(got) != 2 || got[0].ID != received.ID || got[1].ID != sent.ID {
 		t.Fatalf("snapshot does not match SSE: %+v", got)
@@ -129,7 +139,7 @@ func TestOwnerBotChatRealtimeRoutingAndQuote(t *testing.T) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	web, plain := sp.st.Entries[0], sp.st.Entries[1]
-	if web.Thread != mainThread || web.Channel != "" || web.Re == nil || web.Re.Entry != sent.ID ||
+	if web.Thread != mainThread || web.Channel != "" || web.Topic != sent.Topic || web.Re == nil || web.Re.Entry != sent.ID ||
 		web.Re.Text != "bot answers" || plain.Re != nil || plain.Thread != mainThread ||
 		sp.st.Triggers[1].Thread != mainThread || !strings.Contains(sp.st.Triggers[1].Text, `"bot answers"`) {
 		t.Fatalf("main composer did not preserve its route and quote: %+v %+v", web, sp.st.Triggers[1])

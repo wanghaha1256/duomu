@@ -420,6 +420,13 @@ func (sp *Super) lookupTopicChatInDBLocked(topic string) (time.Time, error) {
 				best = e.At
 			}
 		}, topic, mainThread)
+	if err != nil {
+		return best, err
+	}
+	lark, err := latestMainLarkTopicChat(sp.db, topic)
+	if lark.After(best) {
+		best = lark
+	}
 	return best, err
 }
 

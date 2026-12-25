@@ -25,6 +25,8 @@ type OutboxItem struct {
 	ReplyMode          string                `json:"reply_mode,omitempty"`
 	AllowBroadcast     bool                  `json:"allow_broadcast,omitempty"`
 	Trigger            string                `json:"trigger,omitempty"`
+	MainChatAnchor     string                `json:"main_chat_anchor,omitempty"`
+	MainChatTopic      string                `json:"main_chat_topic,omitempty"`
 	State              string                `json:"state"` // pending | sent | deferred | uncertain | failed | expired
 	MessageID          string                `json:"message_id,omitempty"`
 	Reason             string                `json:"reason,omitempty"`

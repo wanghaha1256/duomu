@@ -212,6 +212,11 @@ func (sp *Super) topicExistsLocked(topic string) bool {
 			return true
 		}
 	}
+	if sp.db != nil {
+		if latest, err := latestMainLarkTopicChat(sp.db, topic); err == nil && !latest.IsZero() {
+			return true
+		}
+	}
 	for _, w := range sp.st.Workers {
 		if w.Topic == topic {
 			return true

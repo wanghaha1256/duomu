@@ -83,7 +83,7 @@ func (sp *Super) topicChatQuoteLocked(reID string) *Quote {
 		return nil
 	}
 	userQuote := func(eid string) *Quote {
-		e, _ := sp.entryLocked(eid)
+		e := sp.entryForTopicLocked(eid)
 		if e != nil && !e.Removed && isMainThread(e.Thread) && e.Role == "user" {
 			return &Quote{Entry: e.ID, Who: "你", Text: humanText(e.Text)}
 		}
@@ -162,7 +162,7 @@ func walkTopicAncestorsWithBudget(start *Entry, maxEdges int, visited map[string
 				}
 			}
 		}
-		if cur.Role == "user" {
+		if cur.Role == "user" && cur.Channel != larkBotID {
 			if qIDs := chatQuoteEntryIDs(cur.Text); len(qIDs) > 0 {
 				if edges == maxEdges {
 					res.resolved = false
@@ -260,8 +260,7 @@ func (sp *Super) workerTopicLocked(name string) string {
 func (sp *Super) entryTopicLocked(e *Entry) string {
 	var mem map[string]*Entry
 	return resolveEntryTopic(e, func(id string) *Entry {
-		found, _ := sp.entryLocked(id)
-		return found
+		return sp.entryForTopicLocked(id)
 	}, sp.workerTopicLocked, func(id string) descTopicScan {
 		if mem == nil {
 			mem = sp.mainMemLocked()
@@ -269,6 +268,14 @@ func (sp *Super) entryTopicLocked(e *Entry) string {
 		u, conflict, complete := scanDescendantTopics(sp.db, mem, id, "")
 		return descTopicScan{unique: u, conflict: conflict, complete: complete}
 	})
+}
+
+func (sp *Super) entryForTopicLocked(id string) *Entry {
+	entry, _ := sp.entryLocked(id)
+	if entry == nil {
+		entry = loadMainLarkChatEntry(sp.db, id)
+	}
+	return entry
 }
 
 // topicOfLocked is the topic of a chat entry, a worker or an event (trigger) id.
@@ -279,6 +286,11 @@ func (sp *Super) topicOfLocked(id string) string {
 	}
 	if e, _ := sp.entryLocked(id); e != nil {
 		return sp.entryTopicLocked(e)
+	}
+	if sp.db != nil {
+		if topic, _ := mainLarkKnownTopic(sp.db, "", id); topic != "" {
+			return topic
+		}
 	}
 	if w := sp.st.Workers[id]; w != nil {
 		return w.Topic

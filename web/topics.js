@@ -135,7 +135,7 @@
       for (let pass = 0; pass < CHAIN_MAX_HOPS; pass++) {
         let changed = false;
         for (const e of list) {
-          if (!isTalk(e) || e.removed || eff.get(e)) continue;
+          if (!isTalk(e) || e.removed || eff.get(e) || e.channel === "lark-bot") continue;
           const seen = new Set(e.id ? [e.id] : []);
           let cur = e.re?.entry || "";
           let resolved = "";
@@ -178,7 +178,7 @@
     for (let hop = 0; hop < CHAIN_MAX_HOPS; hop++) {
       let changed = false;
       for (const e of list) {
-        if (!isTalk(e) || e.removed || !e.id || eff.get(e)) continue;
+        if (!isTalk(e) || e.removed || !e.id || eff.get(e) || e.channel === "lark-bot") continue;
         const kids = kidsOf.get(e.id);
         if (!kids?.length) continue;
         let found = "";

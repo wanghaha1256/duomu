@@ -81,6 +81,21 @@ test("chatQuoteEntryIDs and effectiveTopics inherit topic for untagged chat frag
   assert.equal(eff.get(conflictUser), "", "conflicting multi-topic chat fragment quotes stay untagged");
 });
 
+test("only server-filed Feishu messages get a topic", () => {
+  const legacy = { id: "e10", role: "user", channel: "lark-bot" };
+  const native = { id: "e11", role: "collie", topic: "Review", re: { entry: legacy.id } };
+  const unfiled = {
+    id: "e12", role: "user", channel: "lark-bot",
+    re: { entry: native.id }, text: "[引用 1] 聊天消息 e11 · Duomu · 17:47\n> Review",
+  };
+  const filed = { ...unfiled, topic: "Review" };
+  const before = T.effectiveTopics([legacy, native, unfiled]);
+  const after = T.effectiveTopics([legacy, native, filed]);
+  assert.equal(before.get(legacy), "");
+  assert.equal(before.get(unfiled), "");
+  assert.equal(after.get(filed), "Review");
+});
+
 test("sendSuper preserves topic from draft.reply.topic even for historical entries outside chatEntries", async () => {
   const pendingSays = [];
   let sup = {};

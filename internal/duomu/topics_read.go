@@ -1,10 +1,63 @@
 package duomu
 
 import (
+	"cmp"
 	"database/sql"
+	"errors"
+	"math"
 	"slices"
 	"strings"
+	"time"
 )
+
+type topicCursor struct {
+	n       int64
+	at      time.Time
+	hasTime bool
+}
+
+func readTopicCursor(db *sql.DB, n int64, mem map[string]*Entry) (topicCursor, error) {
+	if n == math.MaxInt64 {
+		return topicCursor{n: n}, nil
+	}
+	if entry := mem[chatEntryID(n)]; entry != nil {
+		return topicCursor{n, entry.At, true}, nil
+	}
+	seconds, nanos, err := mainChatCursorTime(db, n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return topicCursor{n: n}, nil
+	}
+	return topicCursor{n, time.Unix(seconds, nanos), true}, err
+}
+
+func (cursor topicCursor) contains(entry *Entry) bool {
+	if cursor.hasTime {
+		if byTime := entry.At.Compare(cursor.at); byTime != 0 {
+			return byTime < 0
+		}
+	}
+	return idNum(entry.ID) < cursor.n
+}
+
+func readTaggedTopicPage(db *sql.DB, name string, cursor topicCursor, limit int) ([]*Entry, error) {
+	edge := `n < ?`
+	boundary := []any{cursor.n}
+	if cursor.hasTime {
+		edge = `(at,ns,n) < (?,?,?)`
+		boundary = []any{cursor.at.Unix(), cursor.at.Nanosecond(), cursor.n}
+	}
+	var entries []*Entry
+	args := append([]any{name, name}, boundary...)
+	err := loadRows(db, `SELECT data FROM (
+		SELECT data,at,`+entrySubsecond+` AS ns,n FROM entries
+		WHERE data->>'topic'=? AND thread IN ('chat:main','') AND COALESCE(data->>'removed',0)=0
+		UNION ALL
+		SELECT data,at,ns,n FROM main_lark_chat WHERE data->>'topic'=? AND `+mainLarkFiled+`
+	) WHERE `+edge+` ORDER BY at DESC,ns DESC,n DESC LIMIT ?`, func(e *Entry) {
+		entries = append(entries, e)
+	}, append(args, limit)...)
+	return entries, err
+}
 
 func queryByIDChunks(db *sql.DB, ids []string, build func(placeholders string, chunk []string) (string, []any), into func(*Entry)) {
 	if db == nil {
@@ -126,6 +179,9 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 		var found *Entry
 		if sp.db != nil {
 			_ = loadRows(sp.db, `SELECT data FROM entries WHERE id = ?`, func(e *Entry) { found = resolve(e) }, id)
+			if found == nil {
+				found, _ = mainLarkTopicEntry(sp.db, "", id)
+			}
 		}
 		cache[id] = found
 		return found
@@ -151,7 +207,11 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 		}
 		resolved, ok := topicCache[e.ID]
 		if !ok {
-			resolved = resolveEntryTopic(e, lookup, workerTopic, scanDesc)
+			if e.Channel == larkBotID {
+				resolved, _ = mainLarkKnownTopic(sp.db, "", e.ID)
+			} else {
+				resolved = resolveEntryTopic(e, lookup, workerTopic, scanDesc)
+			}
 			topicCache[e.ID] = resolved
 		}
 		return resolved == name
@@ -161,6 +221,7 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 	for _, e := range byID {
 		frontier = append(frontier, e)
 	}
+	slices.SortFunc(frontier, compareMainChatTime)
 	for hop := 0; hop < topicChainMaxHops && len(frontier) > 0 && extra < topicReadLimit; hop++ {
 		var need []string
 		want := map[string]bool{}
@@ -197,7 +258,9 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 		})
 		for _, id := range dbIDs {
 			if _, ok := cache[id]; !ok {
-				cache[id] = nil
+				if e := lookup(id); e != nil {
+					loaded = append(loaded, e)
+				}
 			}
 		}
 		for _, e := range loaded {
@@ -237,6 +300,7 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 	for id := range byID {
 		childFrontier = append(childFrontier, id)
 	}
+	slices.SortFunc(childFrontier, func(a, b string) int { return cmp.Compare(idNum(a), idNum(b)) })
 	for hop := 0; hop < topicChainMaxHops && len(childFrontier) > 0 && extra < topicReadLimit; hop++ {
 		parentSet := make(map[string]bool, len(childFrontier))
 		for _, id := range childFrontier {
@@ -280,7 +344,7 @@ func expandTopicQuoteChain(sp *Super, name string, byID, mem map[string]*Entry, 
 			var loaded []*Entry
 			queryByIDChunks(sp.db, childFrontier, func(ph string, chunk []string) (string, []any) {
 				return `SELECT data FROM entries WHERE data->>'$.re.entry' IN (` + ph +
-					`) AND (thread = ? OR thread = '') AND COALESCE(data->>'topic', '') = '' AND COALESCE(data->>'removed', 0) = 0 ORDER BY n DESC LIMIT ?`,
+						`) AND (thread = ? OR thread = '') AND COALESCE(data->>'topic', '') = '' AND COALESCE(data->>'removed', 0) = 0 ORDER BY n DESC LIMIT ?`,
 					idsToAny(chunk, mainThread, max(0, topicReadLimit-extra))
 			}, func(e *Entry) {
 				e = resolve(e)

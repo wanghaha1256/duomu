@@ -140,6 +140,10 @@ func replyOutcome(o *OutboxItem) (int, map[string]any) {
 // settle > 0 it waits that long for the attempt and returns the send as it
 // then stands, so a rejected send can be reported to the caller.
 func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, trig string, files []sendFile, resolveRun func() runInfo, wakePlan *replyWakePlan, wakeOwner string, settle time.Duration) (*OutboxItem, *Timer, error) {
+	return h.sendOutMessageWithTopic(thread, text, kind, ri, trig, files, resolveRun, wakePlan, wakeOwner, settle, nil)
+}
+
+func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo, trig string, files []sendFile, resolveRun func() runInfo, wakePlan *replyWakePlan, wakeOwner string, settle time.Duration, mainTopic *string) (*OutboxItem, *Timer, error) {
 	_, convID, ok := channelOf(thread)
 	if !ok {
 		return nil, nil, fmt.Errorf("%s is not an extension conversation", thread)
@@ -331,6 +335,17 @@ func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, 
 	}
 	if anchorErr != nil {
 		return nil, nil, anchorErr
+	}
+	if mainTopic != nil && anchored && kind == extproto.KindAnswer && conv.isBotOwnerDM() {
+		if id, message := mainLarkQuestionForTrigger(t); id == convID && message != "" && message == ask.AskMsg {
+			o.MainChatAnchor, err = mainLarkIncomingAnchor(h.store.db, id, message)
+			if err != nil {
+				return nil, nil, outboxCommitError{err}
+			}
+			if o.MainChatAnchor != "" {
+				o.MainChatTopic = cleanTopic(*mainTopic)
+			}
+		}
 	}
 	if len(files) > 0 {
 		if conv.Ext == larkBotID && conv.Kind == chatGroup {

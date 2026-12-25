@@ -171,6 +171,25 @@ class MainChatTest {
         assertEquals(listOf("node2", "node1"), projectSessions(agents).map { it.machine })
     }
 
+    @Test fun feishuTopicBackfillFromLiveSnapshotKeepsChannelAndExactOrder() = runBlocking {
+        repo.snapshot(JSONObject("""{"entries":[
+            {"id":"e30","role":"user","channel":"lark-bot","at":"2026-01-01T10:00:00.000000001Z"},
+            {"id":"e5","role":"collie","topic":"Review","re":{"entry":"e30"},"at":"2026-01-01T10:00:00.000000003Z"},
+            {"id":"e31","role":"user","channel":"lark-bot","re":{"entry":"e5"},"at":"2026-01-01T10:00:00.000000005Z"}
+        ],"topics_goals":true}"""))
+        assertEquals(listOf("e5"), conversationRows(repo.lines, "Review", false).map { it.id })
+        repo.snapshot(JSONObject("""{"entries":[
+            {"id":"e30","role":"user","channel":"lark-bot","at":"2026-01-01T10:00:00.000000001Z"},
+            {"id":"e31","role":"user","channel":"lark-bot","topic":"Review","at":"2026-01-01T10:00:00.000000002Z"},
+            {"id":"e5","role":"collie","topic":"Review","re":{"entry":"e30"},"at":"2026-01-01T10:00:00.000000003Z"},
+            {"id":"e35","role":"collie","channel":"lark-bot","topic":"Review","re":{"entry":"e31"},"at":"2026-01-01T10:00:00.000000004Z"}
+        ],"topics_goals":true}"""))
+        val rows = conversationRows(repo.lines, "Review", false)
+        assertEquals(listOf("e31", "e5", "e35"), rows.map { it.id })
+        assertEquals(listOf("lark-bot", "", "lark-bot"), rows.map { it.channel })
+        assertEquals("e31", rows.last().parent)
+    }
+
     @Test fun topicPagesKeepUntitledAncestorsAndLiveEditsAndRespectRemovals() = runBlocking {
         repo.snapshot(JSONObject("""{"entries":[
             {"id":"e5","role":"collie","topic":"上下文","text":"实时正文"},

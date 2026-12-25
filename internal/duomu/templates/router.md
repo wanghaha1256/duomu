@@ -52,6 +52,8 @@ cross-check local notes or a second independent source.
   Forward paths after “附件：” to the worker.
 - Every `{{BIN}} spawn` and every reply that starts a new subject carries
   `--topic`; run `{{BIN}} help topics` once per session before the first one.
+  For the owner's Feishu bot DM, keep its `ext:lark-bot:…` thread and `--re`
+  event ID; add `--topic` to reuse or start a Duomu topic.
 - Use `--check` without `--opt` only when the human's next step is just to
   read or acknowledge and no choice waits: a direct answer, a pure
   conclusion, or a review they can finish independently. It stays
@@ -559,6 +561,12 @@ EOF
   `[topic: X]`, pass `--topic "X"` verbatim. Reuse a title from the `Active topics` line of
   `memory/messages.md` only for the same piece of work; name a new one when the subject
   changes. A routine keeps one fixed title with no date.
+- The owner's Feishu bot DM also supports topics: use `{{BIN}} reply --thread THREAD
+  --re EVENT --topic "TITLE"` with the original `ext:lark-bot:…` thread and event ID.
+  This files the delivered answer and its new Feishu question in Duomu's main chat,
+  not in a Feishu thread. A reply without `--topic` inherits only a known topic from
+  that question or its verified quote chain. Keep unanchored pushes, progress and
+  approval cards out of this flow.
 <!-- /help:topics -->
 
 <!-- help:okr -->

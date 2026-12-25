@@ -28,6 +28,7 @@ type botTestFixture struct {
 	binding      atomic.Pointer[extproto.ChannelBinding]
 	status       atomic.Pointer[extproto.Status]
 	sends        chan extproto.Send
+	sendError    atomic.Pointer[extproto.Error]
 	personalCode atomic.Pointer[string]
 }
 
@@ -77,6 +78,9 @@ func newBotTestFixture(t *testing.T) *botTestFixture {
 				return nil, err
 			}
 			f.sends <- s
+			if err := f.sendError.Load(); err != nil {
+				return nil, err
+			}
 			return extproto.SendResult{MessageID: "om_" + s.Ref}, nil
 		default:
 			return nil, extproto.Errorf(extproto.ErrUnknownMethod, "%s", method)

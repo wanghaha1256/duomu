@@ -18,15 +18,22 @@ const entrySubsecond = `CASE WHEN json_valid(data) THEN
 	ELSE 0 END`
 
 func (sp *Super) insertMainLarkChat(tx *sql.Tx, conv, message, role, text string, at time.Time) (bool, error) {
+	return sp.writeMainLarkChat(tx, conv, message, &Entry{Role: role, Text: text, At: at}, false)
+}
+
+func (sp *Super) writeMainLarkChat(tx *sql.Tx, conv, message string, entry *Entry, topicEligible bool) (bool, error) {
 	next := sp.st.Seq + 1
-	entry := Entry{ID: chatEntryID(int64(next)), Thread: mainThread, Role: role, Text: text, At: at, Channel: larkBotID}
-	data, err := json.Marshal(entry)
+	entry.ID, entry.Thread, entry.Channel = chatEntryID(int64(next)), mainThread, larkBotID
+	data, err := json.Marshal(struct {
+		*Entry
+		TopicEligible bool `json:"topic_eligible,omitempty"`
+	}{entry, topicEligible})
 	if err != nil {
 		return false, err
 	}
 	res, err := tx.Exec(`INSERT INTO main_lark_chat(conv,message,n,at,ns,data) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(conv,message) DO NOTHING`,
-		conv, message, next, at.Unix(), at.Nanosecond(), string(data))
+		conv, message, next, entry.At.Unix(), entry.At.Nanosecond(), string(data))
 	if err != nil {
 		return false, err
 	}
@@ -63,7 +70,27 @@ func (sp *Super) insertMainLarkReply(tx *sql.Tx, out *OutboxItem) (bool, error) 
 		}
 		text = "附件：" + strings.Join(names, "、")
 	}
-	return sp.insertMainLarkChat(tx, out.Conv, "out:"+out.Ref, "collie", text, at)
+	entry := &Entry{Role: "collie", Text: text, At: at}
+	if out.MainChatAnchor != "" {
+		anchor, err := mainLarkTopicEntry(tx, out.Conv, out.MainChatAnchor)
+		if err != nil {
+			return false, err
+		}
+		if anchor != nil && anchor.Role == "user" {
+			entry.Re = mainLarkQuote(anchor)
+			entry.Topic = cleanTopic(out.MainChatTopic)
+		}
+	}
+	added, err := sp.writeMainLarkChat(tx, out.Conv, "out:"+out.Ref, entry, entry.Re != nil)
+	if err != nil || !added || entry.Topic == "" {
+		return added, err
+	}
+	if err := fileMainLarkQuestionTx(tx, entry.Re.Entry, entry.Topic); err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(`UPDATE ext_msgs SET data=json_set(data,'$.topic',?) WHERE conv=? AND id=?`,
+		entry.Topic, out.Conv, "out:"+out.Ref)
+	return added, err
 }
 
 func (h *extHost) settleMainLarkOutbox(out *OutboxItem, from ...string) (bool, error) {
@@ -79,12 +106,26 @@ func (h *extHost) settleMainLarkOutbox(out *OutboxItem, from ...string) (bool, e
 		return false, err
 	}
 	defer tx.Rollback()
+	if out.MainChatAnchor != "" && out.MainChatTopic == "" {
+		out.MainChatTopic, err = mainLarkKnownTopic(tx, out.Conv, out.MainChatAnchor)
+		if err != nil {
+			return false, err
+		}
+	}
 	changed, err := putOutIfChangedTx(tx, out, from...)
 	if err != nil || !changed {
 		return changed, err
 	}
 	seq := sp.st.Seq
 	added, err := sp.insertMainLarkReply(tx, out)
+	reopen := false
+	if added && err == nil && out.DoneAt.After(sp.topicManualClosed[out.MainChatTopic].ClosedAt) {
+		var payload string
+		payload, reopen, err = sp.manualReopenKVLocked(out.MainChatTopic)
+		if err == nil && reopen {
+			_, err = tx.Exec(`UPDATE kv SET v=? WHERE k=?`, payload, topicManualCloseKVKey)
+		}
+	}
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -93,6 +134,9 @@ func (h *extHost) settleMainLarkOutbox(out *OutboxItem, from ...string) (bool, e
 		return false, err
 	}
 	if added {
+		if reopen {
+			sp.applyCommittedManualReopenLocked(out.MainChatTopic)
+		}
 		sp.notifySubscribersLocked()
 	}
 	return true, nil
@@ -197,9 +241,7 @@ func mainChatPage(db *sql.DB, cursor int64, newer, inclusive bool, limit int) ([
 	if !mainLarkChatExists(db) {
 		return mainEntryPage(db, cursor, newer, inclusive, limit)
 	}
-	var at, ns int64
-	err := db.QueryRow(`SELECT at,ns FROM main_lark_chat WHERE n=?
-		UNION ALL SELECT at,`+entrySubsecond+` FROM entries WHERE id='e'||?`, cursor, cursor).Scan(&at, &ns)
+	at, ns, err := mainChatCursorTime(db, cursor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -232,4 +274,10 @@ func mainChatPage(db *sql.DB, cursor int64, newer, inclusive bool, limit int) ([
 	entries := make([]*Entry, 0, limit)
 	err = loadRows(db, query, func(entry *Entry) { entries = append(entries, entry) }, args...)
 	return entries, err
+}
+
+func mainChatCursorTime(db *sql.DB, cursor int64) (at, ns int64, err error) {
+	err = db.QueryRow(`SELECT at,ns FROM main_lark_chat WHERE n=?
+		UNION ALL SELECT at,`+entrySubsecond+` FROM entries WHERE id='e'||?`, cursor, cursor).Scan(&at, &ns)
+	return
 }

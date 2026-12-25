@@ -228,7 +228,14 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 	}()
 	projected := keep && c.isBotOwnerDM() && in.Owner && botAllowed
 	if projected {
-		added, err := sp.insertMainLarkChat(tx, id, "in:"+in.ID, "user", in.Text, in.At)
+		entry := &Entry{Role: "user", Text: in.Text, At: in.At}
+		if quote := in.LarkMessage.ReplyQuote; in.Live && quote != nil && quote.MessageID != "" && quote.MessageID != in.ID {
+			entry.Re, err = mainLarkQuotedMessage(tx, id, quote.MessageID)
+			if err != nil {
+				return InboxConv{}, nil, err
+			}
+		}
+		added, err := sp.writeMainLarkChat(tx, id, "in:"+in.ID, entry, in.Live)
 		if err != nil {
 			return InboxConv{}, nil, err
 		}

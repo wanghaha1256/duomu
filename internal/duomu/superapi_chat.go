@@ -411,9 +411,13 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "请用 --re 指定这条回复对应的事件编号"})
 			return
 		}
-		sent, wakeTimer, err := s.ext.sendOutMessageWithWake(body.Thread, body.Text, kind, runInfo{}, ref, body.Files, func() runInfo {
+		var topic *string
+		if !body.Check && len(body.Options) == 0 {
+			topic = &body.Topic
+		}
+		sent, wakeTimer, err := s.ext.sendOutMessageWithTopic(body.Thread, body.Text, kind, runInfo{}, ref, body.Files, func() runInfo {
 			return s.sup.routerReplyRunInfo(r.Context())
-		}, wakePlan, wakeOwner, replySettleWait)
+		}, wakePlan, wakeOwner, replySettleWait, topic)
 		if err != nil {
 			s.sup.settleTimerRunOnReply(ref, body.Thread, timerRunStatusFailed, "", err.Error())
 			status := 400

@@ -172,6 +172,11 @@ func (sp *Super) commitTriggerReportReceiptLocked(t *Trigger, th *Thread, entry 
 		if err := writeEntry(tx, entry); err != nil {
 			return err
 		}
+		if entry.Topic != "" && entry.Re != nil && isTopicTalkEntry(entry) {
+			if err := fileMainLarkQuestionTx(tx, entry.Re.Entry, entry.Topic); err != nil {
+				return err
+			}
+		}
 	}
 	for _, replacement := range replacements {
 		if err := writeEntry(tx, replacement); err != nil {

@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -113,17 +114,39 @@ func (sp *Super) chatQuotesTopicLocked(text string) string {
 
 // recentTopicsLocked lists the topics used since `since`, newest first.
 func (sp *Super) recentTopicsLocked(since time.Time, max int) []string {
-	var out []string
-	for i := len(sp.st.Entries) - 1; i >= 0 && len(out) < max; i-- {
-		e := sp.st.Entries[i]
-		if e.At.Before(since) {
-			break
-		}
-		if e.Topic != "" && !e.Removed && !slices.Contains(out, e.Topic) {
-			out = append(out, e.Topic)
+	latest := map[string]time.Time{}
+	for _, e := range sp.st.Entries {
+		if e.Topic != "" && !e.Removed && !e.At.Before(since) && e.At.After(latest[e.Topic]) {
+			latest[e.Topic] = e.At
 		}
 	}
-	return out
+	for _, stat := range sp.mainLarkTopicStatsLocked() {
+		if !stat.latest.Before(since) && stat.latest.After(latest[stat.name]) {
+			latest[stat.name] = stat.latest
+		}
+	}
+	var out []string
+	for name := range latest {
+		out = append(out, name)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if byTime := latest[b].Compare(latest[a]); byTime != 0 {
+			return byTime
+		}
+		return strings.Compare(a, b)
+	})
+	return out[:min(max, len(out))]
+}
+
+func (sp *Super) mainLarkTopicStatsLocked() []mainLarkTopicStat {
+	if sp.db == nil {
+		return nil
+	}
+	stats, err := readMainLarkTopicStats(sp.db)
+	if err != nil {
+		log.Printf("duomu: read owner bot topics: %v", err)
+	}
+	return stats
 }
 
 // topicView is one topic of the main chat, for the browser's topic bar.
@@ -187,6 +210,13 @@ func (sp *Super) topicViewsLocked(pending []PendingItem) []topicView {
 		if isTopicChatEntry(e) && e.At.After(out[i].LastChatAt) {
 			out[i].LastChatAt = e.At
 			out[i].Latest = e.At
+		}
+	}
+	for _, stat := range sp.mainLarkTopicStatsLocked() {
+		i := ensure(stat.name)
+		out[i].Count += stat.count
+		if stat.latest.After(out[i].LastChatAt) {
+			out[i].LastChatAt, out[i].Latest = stat.latest, stat.latest
 		}
 	}
 	for _, id := range sp.st.Deferred {
@@ -405,20 +435,22 @@ func (s *Server) superTopic(w http.ResponseWriter, r *http.Request) {
 	}
 	color := sp.topicColorForReadLocked(name)
 	sp.mu.Unlock()
+	boundary, err := readTopicCursor(sp.db, before, mem)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法读取话题"})
+		return
+	}
 	byID := map[string]*Entry{}
 	const batch = topicReadLimit + 1
-	for cursor := before; ; {
-		var entries []*Entry
-		err := loadRows(sp.db, `SELECT data FROM entries WHERE data->>'topic' = ? AND (thread = ? OR thread = '')
-			AND n < ? AND COALESCE(data->>'removed', 0) = 0 ORDER BY n DESC LIMIT ?`,
-			func(e *Entry) { entries = append(entries, e) }, name, mainThread, cursor, batch)
+	for cursor := boundary; ; {
+		entries, err := readTaggedTopicPage(sp.db, name, cursor, batch)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法读取话题"})
 			return
 		}
 		for _, e := range entries {
 			if m := mem[e.ID]; m != nil {
-				if m.Removed || m.Topic != name {
+				if m.Removed || m.Topic != name || !boundary.contains(m) {
 					continue
 				}
 				e = m
@@ -430,25 +462,26 @@ func (s *Server) superTopic(w http.ResponseWriter, r *http.Request) {
 		}
 		// A complete DB batch can still be short after applying the in-memory
 		// changes. Find another visible entry before advertising a last page.
-		next := idNum(entries[len(entries)-1].ID)
-		if next <= 0 || next >= cursor {
+		last := entries[len(entries)-1]
+		next := topicCursor{idNum(last.ID), last.At, true}
+		if next.n <= 0 || cursor == next {
 			break
 		}
 		cursor = next
 	}
 	for _, m := range mem {
-		if m.Topic == name && !m.Removed && idNum(m.ID) < before {
+		if m.Topic == name && !m.Removed && boundary.contains(m) {
 			byID[m.ID] = m
 		}
 	}
 	expandTopicQuoteChain(sp, name, byID, mem, workerTopics)
 	entries := make([]*Entry, 0, len(byID))
 	for _, e := range byID {
-		if idNum(e.ID) < before {
+		if boundary.contains(e) {
 			entries = append(entries, e)
 		}
 	}
-	slices.SortStableFunc(entries, func(a, b *Entry) int { return cmp.Compare(idNum(a.ID), idNum(b.ID)) })
+	slices.SortFunc(entries, compareMainChatTime)
 	resp := map[string]any{"name": name, "color": color}
 	if len(entries) > topicReadLimit {
 		entries = entries[len(entries)-topicReadLimit:]
@@ -469,6 +502,12 @@ func (sp *Super) deliveryTopics(target string, list []*Trigger) map[string]strin
 	defer sp.mu.Unlock()
 	out := map[string]string{}
 	for _, t := range list {
+		if t.effectiveExtSource() == larkBotSource {
+			if topic := sp.mainLarkTriggerTopicLocked(t); topic != "" {
+				out[t.ID] = topic
+			}
+			continue
+		}
 		if topic := sp.triggerTopicLocked(t); topic != "" {
 			out[t.ID] = topic
 		}

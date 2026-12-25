@@ -164,6 +164,14 @@ func (sp *Super) listTopics(ctx context.Context, limit int) ([]topicSummary, err
 		get(row.topic).Entries++
 		note(row)
 	}
+	larkStats, err := readMainLarkTopicStats(tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, stat := range larkStats {
+		get(stat.name).Entries += stat.count
+		note(topicRow{topic: stat.name, at: stat.latest})
+	}
 	for _, row := range inv.workers {
 		get(row.topic).Workers++
 		note(row)

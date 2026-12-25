@@ -254,6 +254,7 @@ type InboxMsg struct {
 	// Human: sent directly by the signed-in human from Duomu's inbox (no AI badge).
 	Human bool   `json:"human,omitempty"`
 	Text  string `json:"text"`
+	Topic string `json:"topic,omitempty"`
 	Ref   string `json:"ref,omitempty"` // a send of Duomu's: its outbox ref
 	// Bot: Duomu's answer, sent from your account (it ends in the footer).
 	Bot  bool                  `json:"bot,omitempty"`

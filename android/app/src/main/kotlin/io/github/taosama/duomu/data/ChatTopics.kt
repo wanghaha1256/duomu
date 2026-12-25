@@ -36,7 +36,7 @@ internal fun effectiveTopics(lines: List<ChatLine>): List<ChatLine> {
         repeat(12) {
             var changed = false
             for (line in talk) {
-                if (line.id in known) continue
+                if (line.id in known || line.channel == "lark-bot") continue
                 val name = known[line.parent] ?: references.getValue(line.id).mapNotNull(known::get).distinct().singleOrNull()
                 if (name != null) {
                     known[line.id] = name
@@ -51,7 +51,7 @@ internal fun effectiveTopics(lines: List<ChatLine>): List<ChatLine> {
     for (i in 1..12) {
         var changed = false
         for (line in talk) {
-            if (line.id in known) continue
+            if (line.id in known || line.channel == "lark-bot") continue
             children[line.id]?.mapNotNull { known[it.id] }?.distinct()?.singleOrNull()?.let {
                 known[line.id] = it
                 changed = true
