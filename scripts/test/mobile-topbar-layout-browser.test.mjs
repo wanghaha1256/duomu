@@ -55,44 +55,41 @@ function rectsOverlap(a, b) {
   return a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
 }
 
-async function seedDuomuHeader(page, { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "" } = {}) {
-  await page.evaluate(({ kind, model, queue, badgeCount, idle, statusText, apply, where }) => {
-    const rk = document.querySelector("#router-kind");
-    if (rk) rk.textContent = kind;
-    const rm = document.querySelector("#router-model");
-    if (rm) rm.textContent = model;
-    const rq = document.querySelector("#router-queue");
-    if (rq) rq.textContent = queue;
-    const rs = document.querySelector("#router-status");
-    if (rs) {
-      rs.hidden = !(idle || statusText);
-      if (statusText) {
-        rs.innerHTML = `<span class="dot waiting"></span>${statusText}`;
-      }
-    }
-    const ra = document.querySelector("#router-apply");
-    if (ra) ra.hidden = !apply;
-    const rw = document.querySelector("#router-where");
-    if (rw) {
-      rw.hidden = !where;
-      rw.innerHTML = where ? `<span class="kind">${where}</span>` : "";
-    }
-    const recall = document.querySelector("#top-alert-recall-btn");
-    if (recall) {
-      if (badgeCount > 0) {
-        recall.hidden = false;
-        recall.innerHTML = `${window.duomuIcons.svg("bell-off")}<span class="ta-recall-badge">${badgeCount}</span>`;
-      } else {
-        recall.hidden = true;
-        recall.replaceChildren();
-      }
-    }
-  }, { kind, model, queue, badgeCount, idle, statusText, apply, where });
-}
-
-async function inspectHeader(page, headerSelector) {
-  return page.evaluate((sel) => {
+async function inspectHeader(page, headerSelector, fixture = null) {
+  return page.evaluate(({ sel, fixture }) => {
     const head = document.querySelector(sel);
+    if (fixture) {
+      const { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "" } = fixture;
+      const engine = head.querySelector("#router-kind");
+      if (engine) engine.textContent = kind;
+      const modelLabel = head.querySelector("#router-model");
+      if (modelLabel) modelLabel.textContent = model;
+      const queueLabel = head.querySelector("#router-queue");
+      if (queueLabel) queueLabel.textContent = queue;
+      const status = head.querySelector("#router-status");
+      if (status) {
+        status.hidden = !(idle || statusText);
+        if (statusText) {
+          status.innerHTML = `<span class="dot waiting"></span>${statusText}`;
+        }
+      }
+      const restart = head.querySelector("#router-apply");
+      if (restart) restart.hidden = !apply;
+      const machine = head.querySelector("#router-where");
+      if (machine) {
+        machine.hidden = !where;
+        machine.innerHTML = where ? `<span class="kind">${where}</span>` : "";
+      }
+      const recall = head.querySelector("#top-alert-recall-btn");
+      if (recall) {
+        recall.hidden = !(badgeCount > 0);
+        if (badgeCount > 0) {
+          recall.innerHTML = `${window.duomuIcons.svg("bell-off")}<span class="ta-recall-badge">${badgeCount}</span>`;
+        } else {
+          recall.replaceChildren();
+        }
+      }
+    }
     const vis = (el) => {
       if (!el || el.hidden) return false;
       const cs = getComputedStyle(el);
@@ -110,6 +107,7 @@ async function inspectHeader(page, headerSelector) {
     const kind = head.querySelector(".d-name > .kind");
     const tag = head.querySelector(".d-name > .tag");
     const meta = head.querySelector(".d-meta");
+    const model = head.querySelector("#router-model");
     const slots = head.querySelector("[data-hdr-slots]");
     const recall = head.querySelector("#top-alert-recall-btn");
     const badge = head.querySelector(".ta-recall-badge");
@@ -145,7 +143,8 @@ async function inspectHeader(page, headerSelector) {
       apply: itemBox(head.querySelector("#router-apply")),
       queue: itemBox(head.querySelector("#router-queue")),
       ctx: itemBox(head.querySelector("#router-ctx")),
-      modelVisible: vis(head.querySelector("#router-model")),
+      modelVisible: vis(model),
+      modelDisplay: model ? getComputedStyle(model).display : null,
       whereVisible: vis(head.querySelector("#router-where")),
       ctxDetailVisible: vis(head.querySelector("#router-ctx .ctx-n")),
       recall: box(recall),
@@ -155,7 +154,7 @@ async function inspectHeader(page, headerSelector) {
       allIconBtns: allIconBtns.map((el) => ({ id: el.id || el.className, box: box(el) })),
       visibleText,
     };
-  }, headerSelector);
+  }, { sel: headerSelector, fixture });
 }
 
 test("mobile 360px/390px/430px zh/en light/dark: zero overlap between engine badge and bell-off recall badge, single-line meta, 44px touch targets", async (t) => {
@@ -176,7 +175,7 @@ test("mobile 360px/390px/430px zh/en light/dark: zero overlap between engine bad
   for (const c of cases) {
     const page = await open(t, { width: c.width, height: c.height, mobile: true, lang: c.lang, theme: c.theme }, "#/collie");
     await page.locator("#v-duomu > .d-head").waitFor({ state: "visible" });
-    await seedDuomuHeader(page, {
+    const m = await inspectHeader(page, "#v-duomu > .d-head", {
       kind: c.kind,
       model: "Gemini Neon (High) · 思考 高",
       queue: c.queue,
@@ -187,7 +186,6 @@ test("mobile 360px/390px/430px zh/en light/dark: zero overlap between engine bad
       where: "host-a",
     });
 
-    const m = await inspectHeader(page, "#v-duomu > .d-head");
     assert.equal(m.overflowX, false, `${c.name}: zero horizontal overflow`);
     assert.ok(m.title && m.name && m.kind && m.meta, `${c.name}: header title/name/kind/meta visible`);
     assert.equal(m.modelVisible, false, `${c.name}: redundant #router-model hidden on phone`);
@@ -308,7 +306,7 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
   ]) {
     const page = await open(t, { width: vp.width, height: vp.height, mobile: false, lang: "zh", theme: "light" }, "#/collie");
     await page.locator("#v-duomu > .d-head").waitFor({ state: "visible" });
-    await seedDuomuHeader(page, {
+    const m = await inspectHeader(page, "#v-duomu > .d-head", {
       kind: "antigravity",
       model: "Gemini Neon (High)",
       queue: "1 条事件排队中",
@@ -316,10 +314,8 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
       idle: false,
       where: "host-a",
     });
-    const m = await inspectHeader(page, "#v-duomu > .d-head");
-    const modelDisplay = await page.evaluate(() => getComputedStyle(document.querySelector("#router-model")).display);
     assert.equal(m.overflowX, false, `${vp.name}: zero horizontal overflow`);
-    assert.notEqual(modelDisplay, "none", `${vp.name}: #router-model is not hidden by mobile CSS`);
+    assert.notEqual(m.modelDisplay, "none", `${vp.name}: #router-model is not hidden by mobile CSS`);
     if (vp.width >= 1440) {
       assert.equal(m.modelVisible, true, `${vp.name}: #router-model stays visible on desktop`);
       assert.equal(m.whereVisible, true, `${vp.name}: #router-where stays visible on desktop`);
@@ -353,7 +349,8 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
     await page.keyboard.press("Escape");
     for (const badgeCount of [1, 0]) {
       const label = `half-900-team-quota-badge${badgeCount}`;
-      await seedDuomuHeader(page, {
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const m = await inspectHeader(page, "#v-duomu > .d-head", {
         kind: "antigravity",
         model: "Gemini Neon (High)",
         queue: "1 条事件排队中",
@@ -361,8 +358,6 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
         idle: false,
         where: "host-a",
       });
-      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-      const m = await inspectHeader(page, "#v-duomu > .d-head");
       assert.equal(m.overflowX, false, `${label}: zero horizontal overflow`);
       assert.ok(m.kind && m.kind.fits && m.kind.width >= 75, `${label}: antigravity badge fully readable without truncation (w=${m.kind?.width})`);
       assert.ok(m.slots && m.slotText, `${label}: Team Quota slot visible`);
