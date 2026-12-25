@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.setValue
 import java.io.IOException
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -83,7 +84,7 @@ internal class MainChatRepository(
         private set
     var readThrough by androidx.compose.runtime.mutableLongStateOf(0L)
         private set
-    private var oldest = ""
+    private var oldest: ChatLine? = null
     private var initialized = false
     private val topicCursors = mutableStateMapOf<String, String>()
 
@@ -100,15 +101,14 @@ internal class MainChatRepository(
             topicCursors.clear()
             pageTopics.clear()
             removedIds.clear()
-            oldest = ""
+            oldest = null
             initialized = true
         }
-        val first = fresh.firstOrNull()?.id.orEmpty()
-        if (oldest.isEmpty() || (first.isNotEmpty() &&
-            (first.drop(1).toLongOrNull() ?: Long.MAX_VALUE) < (oldest.drop(1).toLongOrNull() ?: 0L))
-        ) {
+        val first = fresh.firstOrNull()
+        val priorOldest = oldest
+        if (priorOldest == null || (first != null && chatLineOrder.compare(first, priorOldest) < 0)) {
             oldest = first
-            before = if (data.optBoolean("earlier")) first else ""
+            before = if (data.optBoolean("earlier")) first?.id.orEmpty() else ""
         }
         val read = data.optJSONObject("read")
         readThrough = maxOf(readThrough, read.string("id").drop(1).toLongOrNull() ?: 0)
@@ -194,7 +194,7 @@ internal class MainChatRepository(
             val name = topic.orEmpty()
             if (!initial || name !in topicCursors) topicCursors[name] = next
         } else {
-            oldest = next.ifEmpty { oldest }
+            oldest = older.firstOrNull() ?: oldest
             before = if (response.optBoolean("more")) next else ""
         }
     }
@@ -210,7 +210,7 @@ internal class MainChatRepository(
     }
 
     suspend fun seen(line: ChatLine) {
-        if (line.number <= readThrough || line.role == "event") return
+        if (line.number <= readThrough || !line.tracksRead) return
         val result = api.post(device(), "/api/super/read", JSONObject().put("id", line.id))
         readThrough = maxOf(readThrough, result.string("id").drop(1).toLongOrNull() ?: 0)
     }
@@ -223,7 +223,7 @@ internal class MainChatRepository(
             val line = ChatLine(
                 id, "user", reply.string("text").ifEmpty { message.body(client).getString("text") },
                 reply.string("topic").ifEmpty { message.topic.orEmpty() }, client,
-                message.quote?.text.orEmpty(), receipt = "queued",
+                message.quote?.text.orEmpty(), receipt = "queued", at = Instant.now(),
             )
             wire = mergeLines(wire, listOf(line))
         }

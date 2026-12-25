@@ -47,10 +47,15 @@ internal data class ChatLine(
     val automaticChoice: String? = null,
     val tone: String = "",
     val reminder: Boolean = false,
+    val at: Instant? = null,
+    val channel: String = "",
 ) {
     val number get() = id.drop(1).toLongOrNull() ?: 0L
     val canQuote get() = !decision && role != "event" && !removed
+    val tracksRead get() = channel.isEmpty() && role != "event"
 }
+
+internal val chatLineOrder = compareBy<ChatLine>({ it.at ?: Instant.MAX }, { it.number })
 
 internal fun chatLines(json: JSONObject): List<ChatLine> {
     if (!json.has("entries") || (!json.isNull("entries") && json.optJSONArray("entries") == null)) {
@@ -74,6 +79,8 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
             answer = row.optBoolean("answer"),
             tone = row.string("tone"),
             reminder = row.optJSONObject("inbox_reminder") != null,
+            at = runCatching { Instant.parse(row.string("at")) }.getOrNull(),
+            channel = row.string("channel"),
             automaticChoice = row.optJSONObject("auto_pick")?.takeIf {
                 it.string("state") == "fired" && it.optJSONObject("correction") == null
             }?.string("choice")?.takeIf { it.isNotBlank() },
@@ -84,11 +91,12 @@ internal fun chatLines(json: JSONObject): List<ChatLine> {
 // A historical page may overlap a newer live snapshot. Never roll back a live edit.
 internal fun mergeLines(old: List<ChatLine>, incoming: List<ChatLine>, history: Boolean = false): List<ChatLine> {
     val ordered = if (history) incoming + old else old + incoming
-    return ordered.associateBy { it.id }.values.filterNot { it.removed }
-        .distinctBy { it.client.ifBlank { it.id } }.sortedBy { it.number }
+    val merged = ordered.associateBy { it.id }.values.filterNot { it.removed }
+        .distinctBy { it.client.ifBlank { it.id } }
+    return if (merged.any { it.channel.isNotEmpty() }) merged.sortedWith(chatLineOrder) else merged.sortedBy { it.number }
 }
 
-internal fun List<ChatLine>.unreadAfter(number: Long) = filter { it.role == "collie" && it.number > number }
+internal fun List<ChatLine>.unreadAfter(number: Long) = filter { it.tracksRead && it.role == "collie" && it.number > number }
 
 // Per-draft overrides for /api/super/say. null machine means the Hub default,
 // while an explicitly selected empty machine means execution on the Hub itself.

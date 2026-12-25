@@ -65,6 +65,9 @@ func (sp *Super) sayQuoteLocked(id string) *Quote {
 		return nil
 	}
 	e, _ := sp.entryLocked(id)
+	if e == nil {
+		e = loadMainLarkChatEntry(sp.db, id)
+	}
 	switch {
 	case e == nil:
 		q, _ := sp.derefReplyQuoteLocked(id)
@@ -144,7 +147,7 @@ func (sp *Super) entryForPinLocked(id string) *Entry {
 			return &e
 		}
 	}
-	return nil
+	return loadMainLarkChatEntry(sp.db, id)
 }
 
 // Pin idempotently pins or unpins one chat:main message and persists it.

@@ -279,6 +279,10 @@ func (h *extHost) settleOutboxIfChanged(o *OutboxItem, from ...string) (bool, er
 			o.AttemptAt = started.(time.Time)
 		}
 	}
+	if o != nil && o.State == extproto.DeliverySent && !o.ManualHuman && h.sp != nil && h.store.db == h.sp.db &&
+		strings.HasPrefix(o.Conv, larkBotID+":") {
+		return h.settleMainLarkOutbox(o, from...)
+	}
 	if o == nil || o.State != extproto.DeliverySent || !o.ManualHuman || o.WatchRuleID != "" || h.sp == nil || h.sp.db == nil {
 		return h.store.putOutIfChanged(o, from...)
 	}

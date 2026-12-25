@@ -79,6 +79,11 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 			if err := store.updateMsgViewLocked(id, in.ID, in.Text, in.View); err != nil {
 				return InboxConv{}, nil, fmt.Errorf("update message: %w", err)
 			}
+			if prev.isBotOwnerDM() && in.Owner && in.ChatKind == "dm" && in.BindingEpoch == h.setting(larkBotID).BindingEpoch {
+				if err := sp.updateMainLarkChatLocked(id, "in:"+in.ID, in.Text); err != nil {
+					return InboxConv{}, nil, err
+				}
+			}
 		}
 		return InboxConv{}, nil, nil
 	}
@@ -221,6 +226,16 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 			log.Printf("ext: roll back incoming message: %v", err)
 		}
 	}()
+	projected := keep && c.isBotOwnerDM() && in.Owner && botAllowed
+	if projected {
+		added, err := sp.insertMainLarkChat(tx, id, "in:"+in.ID, "user", in.Text, in.At)
+		if err != nil {
+			return InboxConv{}, nil, err
+		}
+		if !added {
+			return InboxConv{}, nil, nil
+		}
+	}
 	if keep {
 		added, err := putInboxMsg(tx, InboxMsg{ID: in.ID, Conv: id, At: in.At, Sender: in.Sender, SenderName: in.SenderName, Avatar: in.SenderAvatar, Mine: in.fromYou(), AtMe: in.AtMe, Text: in.Text, View: in.View, LarkMessage: in.LarkMessage})
 		if err != nil {
@@ -355,6 +370,8 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 		sp.st.Triggers = append(sp.st.Triggers, t)
 		sp.changed()
 		withTrigger = true
+	} else if projected {
+		sp.notifySubscribersLocked()
 	}
 	sp.applySelfReplyCancelLocked(selfCancel)
 	watchWake, watchNotify, watchSem = sp.applyIngressEvalLocked(watchRes, stagedThreads)

@@ -162,6 +162,7 @@
     "msg.pin": ["钉住", "Pin"],
     "msg.unpin": ["取消钉住", "Unpin"],
     "msg.pinned": ["已钉住", "Pinned"],
+    "msg.feishu": ["飞书", "Feishu"],
     "msg.quoteReply": ["引用回复", "Quote reply"],
     "msg.quoteToMain": ["引用到主会话", "Quote to main chat"],
     "msg.quoteToMainSub": ["在 Duomu 输入框里附上这段", "Attach in Duomu's input box"],

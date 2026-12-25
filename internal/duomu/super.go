@@ -285,6 +285,12 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	if sp.st, err = loadState(db); err != nil {
 		return nil, err
 	}
+	if err := sp.backfillMainLarkChat(); err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			log.Printf("close state database: %v", closeErr)
+		}
+		return nil, fmt.Errorf("backfill owner bot chat: %w", err)
+	}
 	if err := sp.initStateSaveVersions(); err != nil {
 		if closeErr := db.Close(); closeErr != nil {
 			log.Printf("close state database: %v", closeErr)

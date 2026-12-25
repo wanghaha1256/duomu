@@ -327,12 +327,16 @@ func enrichBookmarkStatuses(items []Bookmark, snap bookmarkSourceSnap) error {
 			part := needEntryIDs[start:end]
 			placeholders := strings.Repeat("?,", len(part))
 			placeholders = placeholders[:len(placeholders)-1]
-			args := make([]any, 0, len(part)+1)
+			args := make([]any, 0, len(part)*2+1)
 			args = append(args, mainThread)
 			for _, id := range part {
 				args = append(args, id)
 			}
-			rows, err := snap.db.Query(`SELECT id FROM entries WHERE thread = ? AND id IN (`+placeholders+`) AND COALESCE(json_extract(data, '$.removed'), 0) = 0`, args...)
+			for _, id := range part {
+				args = append(args, idNum(id))
+			}
+			rows, err := snap.db.Query(`SELECT id FROM entries WHERE thread = ? AND id IN (`+placeholders+`) AND COALESCE(json_extract(data, '$.removed'), 0) = 0
+				UNION ALL SELECT 'e'||n FROM main_lark_chat WHERE n IN (`+placeholders+`)`, args...)
 			if err != nil {
 				return err
 			}

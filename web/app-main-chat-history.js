@@ -396,7 +396,7 @@ duomuApp.register(function* (shared) {
     const box = (0, shared.$)("#super-thread");
     const cutoff = sc.getBoundingClientRect().top + 24;
     let pick = null;
-    for (const row of box.querySelectorAll(".msg[data-id]")) {
+    for (const row of box.querySelectorAll(".msg[data-id]:not([data-channel])")) {
       if (row.getBoundingClientRect().bottom <= cutoff) pick = row;
       else break;
     }
@@ -443,7 +443,7 @@ duomuApp.register(function* (shared) {
     const exact = superMessage(id);
     if (exact) return exact;
     const box = (0, shared.$)("#super-thread");
-    const rows = [...box.querySelectorAll(".msg[data-id]")];
+    const rows = [...box.querySelectorAll(".msg[data-id]:not([data-channel])")];
     return rows.find((row) => duomuChatUnread.atOrAfter(row.dataset.id, id)) || rows.at(-1);
   }
   async function loadSuperReadAnchor(id, current) {

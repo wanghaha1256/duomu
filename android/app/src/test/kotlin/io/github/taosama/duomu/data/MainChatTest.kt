@@ -62,6 +62,23 @@ class MainChatTest {
         assertEquals(2, mergeLines(b, listOf(first.copy(removed = true))).size)
     }
 
+    @Test fun feishuHistoryUsesMessageTimeAndDoesNotAdvanceTheMainReadCursor() = runBlocking {
+        val rows = """{"entries":[
+            {"id":"e30","at":"2026-01-01T00:00:00.000000001Z","thread":"chat:main","role":"user","channel":"lark-bot","text":"old Feishu"},
+            {"id":"e8","at":"2026-01-01T08:00:00.000000002+08:00","thread":"chat:main","role":"collie","text":"native"},
+            {"id":"e31","at":"2026-01-01T00:00:01Z","thread":"chat:main","role":"collie","channel":"lark-bot","text":"Feishu reply"}],
+            "earlier":true}"""
+        repo.snapshot(JSONObject(rows))
+        repo.snapshot(JSONObject(rows))
+        assertEquals(listOf("e30", "e8", "e31"), repo.lines.map { it.id })
+        assertEquals(listOf("e8"), repo.lines.unreadAfter(0).map { it.id })
+        assertTrue(repo.lines.last().canQuote)
+        repo.seen(repo.lines.last())
+        assertTrue(calls.isEmpty())
+        repo.page(null)
+        assertEquals("e30", calls.last().url.queryParameter("before"))
+    }
+
     @Test fun snapshotDropsOtherThreadsAndResetsHistoryOnRevisionChange() {
         repo.snapshot(JSONObject("""{"entries":[
             {"id":"e2","role":"user","text":"ok"},

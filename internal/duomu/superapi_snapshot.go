@@ -509,6 +509,7 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 		es = es[len(es)-superSnapshotEntries:]
 		v.Earlier = true
 	}
+	es, v.Earlier = sp.mergeMainLarkSnapshot(es, v.Earlier)
 	if startup {
 		first := startupChatStart(es)
 		es = es[first:]

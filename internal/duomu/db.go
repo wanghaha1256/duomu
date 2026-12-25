@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS threads  (id TEXT PRIMARY KEY, last_at INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS entries_thread ON entries(thread, n);
+CREATE INDEX IF NOT EXISTS entries_chat_time ON entries(thread, at, ` + entrySubsecond + `, n)
+    WHERE thread IN ('chat:main','');
 CREATE INDEX IF NOT EXISTS idx_entries_at ON entries(at);
 CREATE INDEX IF NOT EXISTS entries_client_id ON entries(data->>'client_id')
     WHERE data->>'client_id' IS NOT NULL;
@@ -92,6 +94,11 @@ CREATE INDEX IF NOT EXISTS ext_outbox_conv ON ext_outbox(conv, at);
 CREATE INDEX IF NOT EXISTS ext_outbox_state ON ext_outbox(state, at);
 CREATE INDEX IF NOT EXISTS ext_outbox_watch_rule ON ext_outbox(json_extract(data, '$.watch_rule_id'), at) WHERE json_extract(data, '$.watch_rule_id') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ext_msgs_at ON ext_msgs(conv, at);
+CREATE TABLE IF NOT EXISTS main_lark_chat (
+    conv TEXT NOT NULL, message TEXT NOT NULL, n INTEGER NOT NULL UNIQUE,
+    at INTEGER NOT NULL, ns INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(conv,message)
+);
+CREATE INDEX IF NOT EXISTS main_lark_chat_time ON main_lark_chat(at,ns,n);
 ` + inboxSearchChangeSchema + inboxListChangeSchema + `
 CREATE TABLE IF NOT EXISTS inbox_drafts (
   id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL,

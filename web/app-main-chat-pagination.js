@@ -78,9 +78,20 @@ duomuApp.register(function* (shared) {
     older = older.map(update);
     if (historyWindow) historyWindow.entries = historyWindow.entries.map(update);
   }
+  function compareChronological(left, right) {
+    const leftAt = Date.parse(left.at), rightAt = Date.parse(right.at);
+    if (Number.isFinite(leftAt) && Number.isFinite(rightAt)) {
+      if (leftAt !== rightAt) return leftAt - rightAt;
+      const fraction = (at) => (at.match(/\.(\d+)/)?.[1] || "").padEnd(9, "0");
+      const leftNs = fraction(left.at), rightNs = fraction(right.at);
+      if (leftNs !== rightNs) return leftNs < rightNs ? -1 : 1;
+    }
+    return Number(left.id?.slice(1) || 0) - Number(right.id?.slice(1) || 0);
+  }
   function liveEntries() {
     const have = new Set(shared.sup.entries.map((e) => e.id));
-    return [...older.filter((e) => !have.has(e.id)), ...shared.sup.entries];
+    const entries = [...older.filter((e) => !have.has(e.id)), ...shared.sup.entries];
+    return older.length && entries.some((e) => e.channel === "lark-bot") ? entries.sort(compareChronological) : entries;
   }
   function chatEntries() {
     const live = liveEntries();
@@ -155,9 +166,10 @@ duomuApp.register(function* (shared) {
   }
   function joinLive() {
     const { entries, more, newer, before, after } = historyWindow;
-    const first = liveEntries()[0]?.id;
-    if (newer && (!first || !duomuChatUnread.atOrAfter(after, first))) return;
-    const prefix = entries.filter((e) => !first || !duomuChatUnread.atOrAfter(e.id, first));
+    const first = liveEntries()[0];
+    const edge = entries.find((e) => e.id === after) || entries.at(-1);
+    if (newer && (!first || !edge || compareChronological(edge, first) < 0)) return;
+    const prefix = entries.filter((e) => !first || compareChronological(e, first) < 0);
     if (prefix.length) {
       older = [...prefix, ...older];
       olderMore = more;

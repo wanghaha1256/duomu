@@ -564,7 +564,7 @@ duomuApp.register(function* (shared) {
         }
         if (at) lastAt = at;
         if (!unreadDivider && talk && e.id && unread &&
-            duomuChatUnread.atOrAfter(e.id, water.firstUnread)) {
+            !e.channel && duomuChatUnread.atOrAfter(e.id, water.firstUnread)) {
           unreadDivider = true;
           push(`<div class="super-unread-separator" id="super-unread-separator">${(0, shared.esc)(globalThis.DuomuI18n?.t("chat.unreadSep") ?? "未读消息")} <b>${unread}</b></div>`,
             KEYS.unread);
@@ -603,7 +603,7 @@ duomuApp.register(function* (shared) {
           const attHTML = typeof shared.notifyStashContextHTML === "function" ? (0, shared.notifyStashContextHTML)(e, stashedByMessage.get(e.id)) : "";
           const bmHTML = e.id && bookmarkBtn ? bookmarkBtn(e.id) : "";
           const depKey = "u\0" + renderLang + "\0" + renderTheme + "\0" + todayStr
-            + "\0" + (e.id || "") + "\0" + (e.at || "") + "\0" + (e.receipt?.state === "sending" ? 1 : 0)
+            + "\0" + (e.id || "") + "\0" + (e.at || "") + "\0" + (e.channel || "") + "\0" + (e.receipt?.state === "sending" ? 1 : 0)
             + "\0" + (pinned ? 1 : 0) + "\0" + qHTML + "\0" + moreHTML + "\0" + recHTML + "\0" + attHTML + "\0" + bmHTML
             + "\0" + (e.text || "");
           seenTalkKeys.add(rk);
@@ -627,7 +627,7 @@ duomuApp.register(function* (shared) {
           const rem = e.inbox_reminder;
           const remKey = rem ? (rem.href || "") + "|" + (rem.draft ? 1 : 0) : "";
           const depKey = "c\0" + renderLang + "\0" + renderTheme + "\0" + todayStr
-            + "\0" + (e.id || "") + "\0" + (e.at || "") + "\0" + (e.cwd || "") + "\0" + (e.machine || "")
+            + "\0" + (e.id || "") + "\0" + (e.at || "") + "\0" + (e.channel || "") + "\0" + (e.cwd || "") + "\0" + (e.machine || "")
             + "\0" + (cont ? 1 : 0) + "\0" + (pinned ? 1 : 0)
             + "\0" + qHTML + "\0" + optsHTML + "\0" + workerLinksSig(wLinks) + "\0" + moreHTML + "\0" + bmHTML
             + "\0" + remKey + "\0" + (e.retry_trigger || "") + "\0" + entryFilesSig(e.files) + "\0" + (e.text || "");

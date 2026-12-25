@@ -138,7 +138,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
                 } else bottom()
             }
         }
-        if (seen == 0L) seen = if (follow) latest.lastOrNull()?.number ?: 0 else repo.readThrough
+        if (seen == 0L) seen = if (follow) latest.lastOrNull { it.tracksRead }?.number ?: 0 else repo.readThrough
         initialized = true
         if (target != null) workspace.jump = null
     }
@@ -167,7 +167,7 @@ private fun ChatTimeline(workspace: ChatWorkspace, navigate: (String) -> Unit, s
             val end = list.layoutInfo.viewportEndOffset
             visible.lastOrNull { row ->
                 row.offset + row.size <= end && latest.getOrNull(row.index - 1)?.let {
-                    it.id == row.key && it.role != "event"
+                    it.id == row.key && it.tracksRead
                 } == true
             }?.key
         }.collectLatest { id ->

@@ -187,7 +187,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	sp.flush() // what memory has but the DB not yet
 	const contextRows = 24
 	read := func(cursor int64, newer, inclusive bool, limit int) ([]*Entry, bool, error) {
-		es, err := mainEntryPage(sp.db, cursor, newer, inclusive, limit+1)
+		es, err := mainChatPage(sp.db, cursor, newer, inclusive, limit+1)
 		more := len(es) > limit
 		if more {
 			es = es[:limit]
@@ -230,7 +230,13 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if askEntry(target) && !isMainThread(target.Thread) {
-			at := slices.IndexFunc(es, func(e *Entry) bool { return idNum(e.ID) > around })
+			timed := mainLarkChatExists(sp.db)
+			at := slices.IndexFunc(es, func(e *Entry) bool {
+				if timed {
+					return compareMainChatTime(e, target) > 0
+				}
+				return idNum(e.ID) > around
+			})
 			if at < 0 {
 				at = len(es)
 			}

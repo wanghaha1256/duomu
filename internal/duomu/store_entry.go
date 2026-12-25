@@ -10,6 +10,7 @@ type Entry struct {
 	Text    string         `json:"text"`
 	At      time.Time      `json:"at"`
 	Ref     string         `json:"ref,omitempty"`
+	Channel string         `json:"channel,omitempty"`
 	PaneID  string         `json:"pane_id,omitempty"` // the original terminal for a worker error
 	Failure *launchFailure `json:"launch_failure,omitempty"`
 	Tone    string         `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error
