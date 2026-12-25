@@ -204,7 +204,7 @@ test("option buttons prevent double-click, handle slow-network unknown receipts 
       await conflictBtn.scrollIntoViewIfNeeded();
       if (mobile) await conflictBtn.tap();
       else await conflictBtn.click();
-      await page.waitForTimeout(420);
+      await page.locator("#toasts").getByText("已经处理过了", { exact: true }).waitFor();
 
       const conflictBubbles = await page.evaluate(() => {
         const msgs = [...document.querySelectorAll("#super-thread .mine .msg.user")];
@@ -252,6 +252,7 @@ test("option buttons prevent double-click, handle slow-network unknown receipts 
       // 4. Manual quoted exact option label hitting 409 Conflict (e77840):
       // quoting the card and typing its exact option text must NOT leave a failed bubble.
       await page.evaluate(() => {
+        document.querySelector("#toasts")?.replaceChildren();
         const btn = document.querySelector('#super-thread .re-btn[data-re="e77840"]');
         if (!btn) throw new Error("missing quote button for e77840");
         btn.click();
@@ -259,7 +260,7 @@ test("option buttons prevent double-click, handle slow-network unknown receipts 
       await page.locator("#re-draft:not([hidden])").waitFor();
       await page.locator("#super-input").fill("保持现状");
       await page.evaluate(() => document.querySelector("#super-composer")?.requestSubmit());
-      await page.waitForTimeout(420);
+      await page.locator("#toasts").getByText("已经处理过了", { exact: true }).waitFor();
 
       const manualConflictBubbles = await page.evaluate(() => {
         const msgs = [...document.querySelectorAll("#super-thread .mine .msg.user")];
@@ -321,7 +322,7 @@ test("option buttons prevent double-click, handle slow-network unknown receipts 
       await enConflictBtn.scrollIntoViewIfNeeded();
       if (mobile) await enConflictBtn.tap();
       else await enConflictBtn.click();
-      await page.waitForTimeout(420);
+      await page.locator("#toasts").getByText("Already resolved", { exact: true }).waitFor();
 
       const enBtnToasts = await page.evaluate(() => [...document.querySelectorAll("#toasts .toast")].map((n) => n.textContent.trim()));
       assert.ok(enBtnToasts.some((t) => t === "Already resolved"), `expected English 409 toast, got ${JSON.stringify(enBtnToasts)}`);
@@ -338,7 +339,7 @@ test("option buttons prevent double-click, handle slow-network unknown receipts 
       await page.locator("#re-draft:not([hidden])").waitFor();
       await page.locator("#super-input").fill("保持现状");
       await page.evaluate(() => document.querySelector("#super-composer")?.requestSubmit());
-      await page.waitForTimeout(420);
+      await page.locator("#toasts").getByText("Already resolved", { exact: true }).waitFor();
 
       const enManualToasts = await page.evaluate(() => [...document.querySelectorAll("#toasts .toast")].map((n) => n.textContent.trim()));
       assert.ok(enManualToasts.some((t) => t === "Already resolved"), `expected English manual-quote 409 toast, got ${JSON.stringify(enManualToasts)}`);

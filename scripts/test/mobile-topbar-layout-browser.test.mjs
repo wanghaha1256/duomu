@@ -56,10 +56,10 @@ function rectsOverlap(a, b) {
 }
 
 async function inspectHeader(page, headerSelector, fixture = null) {
-  return page.evaluate(({ sel, fixture }) => {
+  return page.evaluate(async ({ sel, fixture }) => {
     const head = document.querySelector(sel);
     if (fixture) {
-      const { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "" } = fixture;
+      const { kind = "antigravity", model = "Gemini Neon (High)", queue = "", badgeCount = 0, idle = false, statusText = "", apply = false, where = "", waitForQuotaLayout = false } = fixture;
       const engine = head.querySelector("#router-kind");
       if (engine) engine.textContent = kind;
       const modelLabel = head.querySelector("#router-model");
@@ -88,6 +88,9 @@ async function inspectHeader(page, headerSelector, fixture = null) {
         } else {
           recall.replaceChildren();
         }
+      }
+      if (waitForQuotaLayout) {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       }
     }
     const vis = (el) => {
@@ -349,7 +352,6 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
     await page.keyboard.press("Escape");
     for (const badgeCount of [1, 0]) {
       const label = `half-900-team-quota-badge${badgeCount}`;
-      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const m = await inspectHeader(page, "#v-duomu > .d-head", {
         kind: "antigravity",
         model: "Gemini Neon (High)",
@@ -357,6 +359,7 @@ test("desktop 1440x900 and half-screen 900x760 preserve full metadata and 32px i
         badgeCount,
         idle: false,
         where: "host-a",
+        waitForQuotaLayout: true,
       });
       assert.equal(m.overflowX, false, `${label}: zero horizontal overflow`);
       assert.ok(m.kind && m.kind.fits && m.kind.width >= 75, `${label}: antigravity badge fully readable without truncation (w=${m.kind?.width})`);
