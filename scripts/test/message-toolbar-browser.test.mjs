@@ -14,11 +14,22 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-function fixture(snapshot, { shortcuts, rich }, at) {
+function fixture(snapshot, { shortcuts, rich, feishu }, at) {
+  if (feishu) {
+    return {
+      ...snapshot,
+      entries: [
+        { id: "e90", at, thread: "chat:main", role: "user", channel: "lark-bot", text: "先在机器人私聊提问。" },
+        { id: "e91", at, thread: "chat:main", role: "collie", channel: "lark-bot", text: "这是飞书回复。" },
+        { id: "e92", at, thread: "chat:main", role: "collie", text: "这是常规主对话。" },
+      ],
+      pending: [], other_pending: [], topics: [], pinned: [], earlier: false,
+    };
+  }
   const finished = new Date(Date.parse(at) + 60_000).toISOString();
   const entries = [
-    { id: "e1", at, topic: "发布检查", role: "user", channel: "lark-bot", text: "看一下上游恢复了吗？把报告重新上传一下。", receipt: { state: "delivered", finished } },
-    { id: "e2", at, topic: "发布检查", role: "collie", channel: "lark-bot", text: "已确认上游恢复。\n\n[查看检查清单](https://example.invalid/checklist)\n\n<details>\n<summary>展开检查结果</summary>\n\n复测通过。\n</details>" },
+    { id: "e1", at, topic: "发布检查", role: "user", text: "看一下上游恢复了吗？把报告重新上传一下。", receipt: { state: "delivered", finished } },
+    { id: "e2", at, topic: "发布检查", role: "collie", text: "已确认上游恢复。\n\n[查看检查清单](https://example.invalid/checklist)\n\n<details>\n<summary>展开检查结果</summary>\n\n复测通过。\n</details>" },
     { id: "e3", at, topic: "补充核对", role: "user", text: "好，再核对一遍。" },
     { id: "e4", at, topic: "补充核对", role: "collie", text: "核对完成。", options: ["现在查看", "稍后查看"] },
   ];
@@ -203,6 +214,29 @@ const cases = [
   { name: "mobile-dark", width: 390, theme: "dark", mobile: true, washes: true, shortcuts: false, rich: true },
 ];
 
+test("main chat labels only Feishu messages at desktop and mobile widths", async () => {
+  for (const width of [1440, 960, 390]) {
+    const mobile = width === 390;
+    const context = await browser.newContext({
+      viewport: { width, height: mobile ? 844 : 900 },
+      isMobile: mobile, hasTouch: mobile, locale: "zh-CN", serviceWorkers: "block",
+    });
+    try {
+      await installFixture(context, { feishu: true });
+      const page = await context.newPage();
+      await page.goto("http://collie-test.local/#/collie");
+      const thread = page.locator("#super-thread");
+      const badges = thread.locator('.msg[data-channel="lark-bot"] .pill.plain');
+      await badges.nth(1).waitFor();
+      assert.deepEqual(await badges.allTextContents(), ["飞书", "飞书"]);
+      assert.equal(await thread.locator('[data-id="e92"] .pill.plain').count(), 0);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 for (const scenario of cases) {
   test(`message toolbar: ${scenario.name}`, async t => {
     const { width, theme, washes, rich, shortcuts, mobile = false, coarse = mobile } = scenario;
@@ -224,8 +258,6 @@ for (const scenario of cases) {
     await page.goto("http://collie-test.local/#/collie");
     await page.locator('#super-thread [data-id="e4"] .reply-opt').first().waitFor();
     await page.evaluate(() => document.fonts.ready);
-    const badges = page.locator('#super-thread .msg[data-channel="lark-bot"] .pill.plain');
-    assert.deepEqual(await badges.allTextContents(), ["飞书", "飞书"]);
     const data = {};
     const ids = rich ? ["e1", "e2", "e3", "e4", "e5", "e6", "e7"] : ["e1", "e2", "e3", "e4"];
     for (const id of ids) data[id] = await measure(page, id, coarse);
