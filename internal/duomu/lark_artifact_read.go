@@ -199,9 +199,6 @@ func classifyLarkArtifactCLIError(out larkCLIEnvelope) error {
 		detail = strings.ToLower(strings.Join([]string{out.Error.Type, out.Error.Subtype, out.Error.Message}, " "))
 		structured = strings.ToLower(out.Error.Type + " " + out.Error.Subtype)
 		code = strings.Trim(strings.TrimSpace(string(out.Error.Code)), `"`)
-		if code == "null" {
-			code = ""
-		}
 		hint = strings.ToLower(out.Error.Hint)
 	}
 	spaced := strings.NewReplacer("_", " ", "-", " ").Replace(detail)
@@ -375,9 +372,7 @@ func (s *Server) readLarkDocument(ctx context.Context, ref larkArtifactRef, docU
 		if !larkArtifactBlockID.MatchString(ref) || resource.Data == "" || len(resource.Data) > remaining {
 			continue
 		}
-		if result.HTMLBlocks == nil {
-			result.HTMLBlocks = make(map[string]string)
-		}
+		ensureMap(&result.HTMLBlocks)
 		result.HTMLBlocks[ref] = resource.Data
 		remaining -= len(resource.Data)
 	}

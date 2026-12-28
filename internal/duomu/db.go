@@ -1,6 +1,7 @@
 package duomu
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -83,6 +84,8 @@ CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, device TEXT NOT
 CREATE TABLE IF NOT EXISTS apns_tokens (id TEXT PRIMARY KEY, device TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ext_convs  (id TEXT PRIMARY KEY, ext TEXT NOT NULL, last_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ext_msgs   (conv TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (conv, id));
+CREATE TABLE IF NOT EXISTS ext_msg_recalls (conv TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (conv, id));
+CREATE INDEX IF NOT EXISTS ext_msg_recalls_at ON ext_msg_recalls(at);
 CREATE TABLE IF NOT EXISTS lark_doc_floors (
  doc TEXT NOT NULL, comment TEXT NOT NULL, reply TEXT NOT NULL,
  trigger TEXT NOT NULL DEFAULT '', outref TEXT NOT NULL DEFAULT '',
@@ -284,6 +287,10 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := migratePaneSeen(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migrateWorkerInstanceCallerToken(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -730,8 +737,34 @@ type rowQuerier interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
 
+type rowContextQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 func loadRows[T any](db rowQuerier, q string, into func(*T), args ...any) error {
 	rows, err := db.Query(q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return err
+		}
+		v := new(T)
+		if json.Unmarshal([]byte(data), v) == nil {
+			into(v)
+		}
+	}
+	return rows.Err()
+}
+
+func loadRowsContext[T any](ctx context.Context, db rowContextQuerier, q string, into func(*T), args ...any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -850,9 +883,7 @@ func loadState(db *sql.DB) (*State, error) {
 			}
 			for id, on := range auto {
 				if on && pinnedSet[id] {
-					if st.PinAuto == nil {
-						st.PinAuto = map[string]bool{}
-					}
+					ensureMap(&st.PinAuto)
 					st.PinAuto[id] = true
 				}
 			}
@@ -1103,9 +1134,7 @@ func externalSubscribedWorkers(st *State) map[string]bool {
 		if th == nil || !isExternalOrDraftThread(id) || len(th.Subscribers) == 0 {
 			continue
 		}
-		if out == nil {
-			out = map[string]bool{}
-		}
+		ensureMap(&out)
 		for _, sub := range th.Subscribers {
 			if sub != "" {
 				out[sub] = true
@@ -1121,9 +1150,7 @@ func externalSubscribedWorkers(st *State) map[string]bool {
 // subscriptions, inherent worker flags, and generation-matched historical
 // external/draft triggers. Errors are non-fatal so Hub startup is never blocked.
 func loadSearchExcludedSessions(db *sql.DB, st *State, kv map[string]string) error {
-	if st.ExcludedSessions == nil {
-		st.ExcludedSessions = map[string]bool{}
-	}
+	ensureMap(&st.ExcludedSessions)
 	persisted := map[string]bool{}
 	if rows, err := db.Query(`SELECT session_key FROM search_session_excluded`); err == nil {
 		for rows.Next() {
@@ -1399,9 +1426,7 @@ func saveStateTransaction(db *sql.DB, st *State, deletedTimers []string, extraKV
 	})
 	putKV("dismissed", js(dismissed))
 	mutedAsks := st.MutedAsks
-	if mutedAsks == nil {
-		mutedAsks = map[string]MutedAsk{}
-	}
+	ensureMap(&mutedAsks)
 	putKV("muted_asks", js(mutedAsks))
 	pinned := st.Pinned
 	if pinned == nil {
@@ -1567,9 +1592,7 @@ func saveStateTransaction(db *sql.DB, st *State, deletedTimers []string, extraKV
 		return err
 	}
 	if len(writtenExcluded) > 0 || len(flushedExcluded) > 0 {
-		if st.ExcludedSessions == nil {
-			st.ExcludedSessions = map[string]bool{}
-		}
+		ensureMap(&st.ExcludedSessions)
 		for _, k := range writtenExcluded {
 			if k != "" {
 				st.ExcludedSessions[k] = true

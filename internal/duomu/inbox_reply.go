@@ -117,11 +117,7 @@ func loadInboxUploadFiles(refs []inboxReplyFile) ([]sendFile, error) {
 // uploaded files/images) from the inbox UI through the extension's normal outbox
 // & idempotent ref pipeline.
 func (h *extHost) sendInboxReply(c InboxConv, text string, aiFooter bool, ri runInfo, files []sendFile, replyTo, replyMode string) (*OutboxItem, error) {
-	return h.sendInboxReplyVia(c, text, aiFooter, ri, files, replyTo, replyMode, nil)
-}
-
-func (h *extHost) sendInboxReplyVia(c InboxConv, text string, aiFooter bool, ri runInfo, files []sendFile, replyTo, replyMode string, personal *larkBotPersonalRoute) (*OutboxItem, error) {
-	return h.sendInboxReplyWithWatch(c, text, aiFooter, ri, files, replyTo, replyMode, personal, "", "")
+	return h.sendInboxReplyWithWatch(c, text, aiFooter, ri, files, replyTo, replyMode, nil, "", "")
 }
 
 // putInboxReplyOut holds an approved watch reply to its rule's quota.
@@ -132,6 +128,30 @@ func (h *extHost) putInboxReplyOut(o *OutboxItem) error {
 	h.sp.mu.Lock()
 	defer h.sp.mu.Unlock()
 	return h.sp.putWatchReplyOutLocked(o)
+}
+
+func (h *extHost) extNoFooter(ext string) bool {
+	m := h.manifest(ext)
+	return m != nil && m.Contributes.Channel.NoFooter
+}
+
+func (h *extHost) inboxAIFooter(c InboxConv, ri runInfo) string {
+	if h.extNoFooter(c.Ext) {
+		return ""
+	}
+	vars := map[string]string{
+		"agent": ri.Agent, "model": ri.Model, "effort": ri.Effort, "machine": ri.Machine, "worker": ri.Worker,
+		"ctx": ri.Ctx, "time": time.Now().Format("15:04"), "by": "你", "elapsed": "—",
+	}
+	for k, v := range vars {
+		if v == "" {
+			vars[k] = "默认"
+			if k == "by" || k == "ctx" || k == "worker" || k == "machine" {
+				vars[k] = "—"
+			}
+		}
+	}
+	return renderFooter(h.footer(), vars)
 }
 
 func (h *extHost) sendInboxReplyWithWatch(c InboxConv, text string, aiFooter bool, ri runInfo, files []sendFile, replyTo, replyMode string, personal *larkBotPersonalRoute, watchRuleID, watchMsgKey string) (*OutboxItem, error) {
@@ -160,21 +180,7 @@ func (h *extHost) sendInboxReplyWithWatch(c InboxConv, text string, aiFooter boo
 	}
 	footer := ""
 	if aiFooter {
-		if m := h.manifest(c.Ext); m == nil || !m.Contributes.Channel.NoFooter {
-			vars := map[string]string{
-				"agent": ri.Agent, "model": ri.Model, "effort": ri.Effort, "machine": ri.Machine, "worker": ri.Worker,
-				"ctx": ri.Ctx, "time": time.Now().Format("15:04"), "by": "你", "elapsed": "—",
-			}
-			for k, v := range vars {
-				if v == "" {
-					vars[k] = "默认"
-					if k == "by" || k == "ctx" || k == "worker" || k == "machine" {
-						vars[k] = "—"
-					}
-				}
-			}
-			footer = renderFooter(h.footer(), vars)
-		}
+		footer = h.inboxAIFooter(c, ri)
 	}
 	if err := h.checkLarkSend(c, o, false, text, footer); err != nil {
 		return nil, err
@@ -373,16 +379,12 @@ func (s *Server) inboxReply(w http.ResponseWriter, r *http.Request) {
 		}
 		s.sup.mu.Unlock()
 	}
-	if watchRuleID != "" {
-		if inc, found := s.sup.watchRuleIncludeAIFooter(watchRuleID); found {
-			watchNoAIFooter = !inc
-		}
-	}
+	watchNoAIFooter = s.sup.resolveWatchNoAIFooter(watchRuleID, watchNoAIFooter)
 	aiFooter := false
-	if !watchNoAIFooter && !noFooter {
+	if !noFooter {
 		if body.AIFooter != nil {
 			aiFooter = *body.AIFooter
-		} else if watchRuleID != "" && !body.Personal {
+		} else if watchRuleID != "" && !watchNoAIFooter && !body.Personal {
 			aiFooter = true
 		}
 	}

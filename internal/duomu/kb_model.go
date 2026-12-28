@@ -89,19 +89,19 @@ func (e *kbSmallModelExecutor) CompleteJSON(ctx context.Context, req kbModelRequ
 			_, err = parseKBTopicPoints(raw)
 		}
 		if err == nil {
-			e.observeOutcome(prov, model, apiKey, nil)
+			e.observeOutcome(prov, model, apiKey, settings.Machine, nil)
 			return raw, nil
 		}
 	}
 	if !isContextCanceledOnly(ctx.Err()) {
-		e.observeOutcome(prov, model, apiKey, err)
+		e.observeOutcome(prov, model, apiKey, settings.Machine, err)
 	}
 	return nil, withKBModelResponse(err, call.responseDetails)
 }
 
-func (e *kbSmallModelExecutor) observeOutcome(prov SmallModelProvider, model, apiKey string, err error) {
+func (e *kbSmallModelExecutor) observeOutcome(prov SmallModelProvider, model, apiKey, machine string, err error) {
 	out := smallModelOutcome{
-		providerID: prov.ID, providerName: prov.Name, model: model,
+		providerID: prov.ID, providerName: prov.Name, model: model, machine: machine,
 		caller: "知识库整理", apiKey: apiKey, proxyURL: prov.ProxyURL, err: err,
 	}
 	switch h := e.host.(type) {
@@ -169,13 +169,4 @@ func (f *kbFakeExecutor) CompleteJSON(_ context.Context, req kbModelRequest) (js
 	reply := f.replies[0]
 	f.replies = f.replies[1:]
 	return reply, nil
-}
-
-// kbModelCall records non-secret telemetry for one generation.
-type kbModelCall struct {
-	Lane     string
-	BytesIn  int
-	BytesOut int
-	Status   string
-	At       int64
 }

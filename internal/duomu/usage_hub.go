@@ -140,17 +140,12 @@ func (h *usageHub) collectOnce(ctx context.Context) {
 func (h *usageHub) cursor(machineID string) usageCursor {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.lastCursor == nil {
-		return usageCursor{}
-	}
 	return h.lastCursor[machineID]
 }
 
 func (h *usageHub) setCursor(machineID string, c usageCursor) {
 	h.mu.Lock()
-	if h.lastCursor == nil {
-		h.lastCursor = map[string]usageCursor{}
-	}
+	ensureMap(&h.lastCursor)
 	h.lastCursor[machineID] = c
 	h.mu.Unlock()
 }
@@ -381,9 +376,6 @@ func (h *usageHub) fleetCoverage() usageFleetCoverage {
 		total++
 		if m.Local || m.Online {
 			online++
-			if m.Local {
-				onlineSet[""] = true
-			}
 			if m.ID != "" {
 				onlineSet[m.ID] = true
 			}
@@ -396,9 +388,6 @@ func (h *usageHub) fleetCoverage() usageFleetCoverage {
 		if name != "" {
 			offlineNames = append(offlineNames, name)
 		}
-	}
-	if total == 0 {
-		return usageFleetCoverage{online: 1, total: 1}
 	}
 	partial := online < total
 	cov := usageFleetCoverage{
@@ -414,9 +403,6 @@ func (h *usageHub) fleetCoverage() usageFleetCoverage {
 }
 
 func applyFleetCoverage(p *usagePace, cov usageFleetCoverage) {
-	if p == nil {
-		return
-	}
 	p.OnlineMachines = cov.online
 	p.TotalMachines = cov.total
 	p.OfflineMachines = cov.offlineNames

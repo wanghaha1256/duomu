@@ -191,9 +191,11 @@ duomuApp.register(function* (shared) {
       if (!confirmDraft) ta?.focus();
       return;
     }
-    const withFooter = confirmDraft
-      ? !!(0, shared.$)("#inbox-detail [data-conv-draft-footer]")?.checked
-      : !!(reminder && linked?.watchRuleID && !linked.watchNoAIFooter && !personal);
+    const aiDirect = !confirmDraft && button.hasAttribute("data-conv-ai-direct");
+    const footerEl = confirmDraft || aiDirect ? (0, shared.$)("#inbox-detail [data-conv-draft-footer]") : null;
+    const footerManual = confirmDraft ? !!draft?.footerManual : aiDirect ? !!shared.inboxAiFooterManual : false;
+    const includeAIFooter = !reminder || (footerManual && !!footerEl);
+    const withFooter = confirmDraft || aiDirect ? !!footerEl?.checked : false;
     const buttonHTML = button.innerHTML;
     const composerPanel = typeof button.closest === "function" ? (confirmDraft ? button.closest(".conv-draft") : button.hasAttribute("data-conv-ai-direct") ? button.closest(".conv-dock") : null) : null;
     const composerControls = composerPanel ? [...composerPanel.querySelectorAll("textarea, button, input")] : [];
@@ -209,8 +211,11 @@ duomuApp.register(function* (shared) {
         if (!text && !sendFiles.length) { (0, shared.toast)((globalThis.DuomuI18n?.t("inbox.emptyBothErr") ?? "回复内容和附件不能都为空"), "attn"); return; }
       }
       const upFiles = sendFiles.map((f) => ({ path: f.path, name: f.name, mime: f.file?.type || "" }));
-      const res = await (0, shared.api)("/api/inbox/reply", { body: { id, text, ai_footer: withFooter, files: upFiles, ...larkReply, ...(personal ? { personal: true } : {}), ...(reminder ? { reminder_entry_id: reminder } : {}) } });
-      if (reminder) (0, shared.markInboxReminderUsed)(reminder);
+      const res = await (0, shared.api)("/api/inbox/reply", { body: { id, text, ...(includeAIFooter ? { ai_footer: withFooter } : {}), files: upFiles, ...larkReply, ...(personal ? { personal: true } : {}), ...(reminder ? { reminder_entry_id: reminder } : {}) } });
+      if (reminder) {
+        (0, shared.markInboxReminderUsed)(reminder);
+        if (linked?.prefilled && linked.draft === reminder) linked.prefilled = false;
+      }
       shared.inboxDetails.delete(id);
       fileDraft.files = fileDraft.files.filter((f) => {
         if (!files.includes(f)) return true;
@@ -226,14 +231,18 @@ duomuApp.register(function* (shared) {
           const consumed = confirmDraft ? sameDraft : sameInput;
           if (consumed) {
             const clearInput = confirmDraft ? sameInput : mode === "reply" || mode === "ai";
-            if (confirmDraft) {
+            if (confirmDraft || (reminder && sameDraft && shared.inboxDraft?.reminderId === reminder)) {
               shared.inboxDraft = null;
               globalThis.duomuInboxMention?.clear(id, "aiDraft");
-              if (reminder) shared.inboxMode = "reply";
+              if (confirmDraft && reminder) shared.inboxMode = "reply";
             }
             if (clearInput) {
               shared.inboxInput = "";
               globalThis.duomuInboxMention?.clear(id, "reply");
+            }
+            if (reminder) {
+              shared.inboxAiFooter = true;
+              shared.inboxAiFooterManual = false;
             }
           }
           if (res.state === "sent" && !topicContext && sameInput && sameDraft) advanceRevisions = { ...shared.inboxEditorRevisions };
@@ -242,10 +251,26 @@ duomuApp.register(function* (shared) {
           shared.inboxNeedBottom = true;
         } else {
           const saved = shared.inboxTopicDrafts.get(topicContext);
-          if (saved && revisions[mentionKey] === saved.revisions[mentionKey]) {
-            if (confirmDraft) saved.draft = null;
-            else saved.input = "";
-            if (saved.mentions) delete saved.mentions[mentionKey];
+          if (saved && saved.revisions) {
+            const sameInput = revisions.reply === saved.revisions.reply;
+            const sameDraft = revisions.aiDraft === saved.revisions.aiDraft;
+            const consumed = confirmDraft ? sameDraft : sameInput;
+            if (consumed) {
+              const clearInput = confirmDraft ? sameInput : mode === "reply" || mode === "ai";
+              if (confirmDraft || (reminder && sameDraft && saved.draft?.reminderId === reminder)) {
+                saved.draft = null;
+                if (saved.mentions) delete saved.mentions.aiDraft;
+              }
+              if (clearInput) {
+                saved.input = "";
+                if (saved.mentions) delete saved.mentions.reply;
+              }
+              if (reminder) {
+                saved.aiFooter = true;
+                saved.aiFooterManual = false;
+              }
+              if (saved.mentions && !Object.keys(saved.mentions).length) saved.mentions = null;
+            }
           }
         }
         shared.inboxLoading = null;
@@ -289,11 +314,14 @@ duomuApp.register(function* (shared) {
     if (!convId || !msgId || !actionId || !sig || inboxCardActions.has(key)) return;
     inboxCardActions.add(key);
     const isBtn = el.tagName === "BUTTON";
-    if (isBtn) (0, shared.busy)(el);
-    else {
-      el.disabled = true;
-      if (el._pick) (0, shared.syncPick)(el);
-    }
+    const setBusy = (on) => {
+      if (isBtn) (0, shared.busy)(el, on);
+      else {
+        el.disabled = on;
+        if (el._pick) (0, shared.syncPick)(el);
+      }
+    };
+    setBusy(true);
     const priorView = shared.inboxDetail?.msgs?.find((m) => m.id === msgId)?.view;
     try {
       if (el.dataset.imConfirmTitle && !await confirmInboxAction(el)) return;
@@ -334,11 +362,7 @@ duomuApp.register(function* (shared) {
       (0, shared.toast)(err.message, "attn");
     } finally {
       inboxCardActions.delete(key);
-      if (isBtn) (0, shared.busy)(el, false);
-      else {
-        el.disabled = false;
-        if (el._pick) (0, shared.syncPick)(el);
-      }
+      setBusy(false);
     }
   }
   (0, shared.$)("#auto-body").addEventListener("change", async (e) => {

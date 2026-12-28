@@ -18,6 +18,33 @@ import (
 	"time"
 )
 
+// runCmdInOwnSession runs cmd in its own session (Setsid) and returns a
+// non-nil cleanup function that kills the process group. Callers must defer
+// cleanup() so any helper spawned in the same session stays alive only until
+// the caller finishes (for example, an outer HTTP fallback).
+func runCmdInOwnSession(cmd *exec.Cmd) (func(), error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return func() {}, err
+	}
+	pgid := cmd.Process.Pid
+	cleanup := func() {
+		if pgid > 0 {
+			pid := pgid
+			pgid = 0
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
+	return cleanup, cmd.Wait()
+}
+
 const (
 	modelErrNotInstalled  = "not_installed"
 	modelErrAuthRequired  = "auth_required"
@@ -108,26 +135,10 @@ func probeAgyVariants(ctx context.Context, home string, aliasFallback func() map
 	}
 	env := buildAgyProbeEnv(ctx, runtime.GOOS, home, asideEnv(os.Environ()), nil, aliasFallback)
 	cmd.Env = setEnvKV(env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = time.Second
 	var stdout, stderr cappedBuf
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	var err error
-	if err = cmd.Start(); err == nil {
-		pgid := cmd.Process.Pid
-		defer func() {
-			if pgid > 0 {
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			}
-		}()
-		err = cmd.Wait()
-	}
+	cleanup, err := runCmdInOwnSession(cmd)
+	defer cleanup()
 	outStr := stdout.String()
 	if err != nil {
 		code := classifyAgyModelsFailure(ctx, outStr, stderr.String(), err)

@@ -15,20 +15,8 @@ const (
 	closeRecordTTL             = 60 * time.Second
 )
 
-func isASCIIUint(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func isCanonicalUint(s string) bool {
-	return len(s) > 0 && s[0] >= '1' && s[0] <= '9' && isASCIIUint(s)
+	return len(s) > 0 && s[0] >= '1' && s[0] <= '9' && isDigitsASCII(s)
 }
 
 func isCanonicalWorkspaceID(local string) bool {
@@ -59,7 +47,7 @@ func isCanonicalCloseID(method, localID string) bool {
 // (optional leading '+', leading zeros allowed, e.g. "1", "+1", "01", "+02").
 func parseHerdrPositiveUint(s string) (int, bool) {
 	s = strings.TrimPrefix(s, "+")
-	if !isASCIIUint(s) {
+	if !isDigitsASCII(s) {
 		return 0, false
 	}
 	n, err := strconv.Atoi(s)
@@ -133,15 +121,6 @@ func (h *Herdr) resolveCloseTarget(ctx context.Context, mc *Machine, method, loc
 	}
 }
 
-func wsPrefixOfPane(pane string) string {
-	local, machine := split(pane)
-	ws, _, ok := strings.Cut(local, ":")
-	if !ok || ws == "" {
-		return ""
-	}
-	return join(ws, machine)
-}
-
 func matchesClosedTarget(pane, workspaceID, method, closedID string) bool {
 	if closedID == "" {
 		return true
@@ -155,7 +134,7 @@ func matchesClosedTarget(pane, workspaceID, method, closedID string) bool {
 	case "pane.close":
 		return pane == closedID
 	case "workspace.close":
-		return workspaceID == closedID || wsPrefixOfPane(pane) == closedID
+		return workspaceID == closedID || workspaceOfPane(pane) == closedID
 	default:
 		return false
 	}
@@ -177,9 +156,7 @@ func (h *Herdr) recordClose(machine, method, fullID string) {
 	now := time.Now()
 	h.closeMu.Lock()
 	defer h.closeMu.Unlock()
-	if h.closes == nil {
-		h.closes = map[string]*machineCloses{}
-	}
+	ensureMap(&h.closes)
 	mc := h.closes[machine]
 	if mc == nil {
 		mc = &machineCloses{}
@@ -309,14 +286,25 @@ func (sp *Super) recordRouterLive(id routerCacheIdentity, byName map[string]live
 	sampleAt := sampledAt[id.machine]
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if !sp.routerIdentityCurrentLocked(id, sampleAt) || sampleAt.Before(sp.routerLiveSampleAt) {
+	if !sp.routerIdentityCurrentLocked(id, sampleAt) || (!sp.routerLiveSampleAt.IsZero() && !sampleAt.After(sp.routerLiveSampleAt)) {
 		return
 	}
 	if a, ok := byName[routerName]; ok {
 		if !sp.routerLiveSampleValidLocked(id, a, sampleAt) {
 			return
 		}
+		sp.confirmRouterCallerLocked(a)
 		cp := a
+		if old := sp.lastRouterLive; old != nil && old.agent.Status == "blocked" &&
+			(cp.Status != "blocked" || !sameRouterLoginAgent(old.agent, cp)) {
+			sp.clearRouterConfirmedLoginLocked(old.agent.Pane)
+		}
+		if sp.routerConfirmedLoginPane != "" && (cp.Pane != sp.routerConfirmedLoginPane ||
+			(sp.routerConfirmedLoginWorkspace != "" && cp.WorkspaceID != "" && cp.WorkspaceID != sp.routerConfirmedLoginWorkspace) ||
+			cp.Status != "blocked" ||
+			(strings.TrimSpace(cp.Session) != "" && strings.TrimSpace(cp.Session) != sp.routerConfirmedLoginSession)) {
+			sp.clearRouterConfirmedLoginLocked("")
+		}
 		sp.lastRouterLive = &routerLiveCache{
 			agent: cp, machine: id.machine, name: id.name,
 			gen: id.gen, closeSeq: id.closeSeq, epoch: id.epoch, sampleAt: sampleAt, at: now,
@@ -327,6 +315,11 @@ func (sp *Super) recordRouterLive(id routerCacheIdentity, byName map[string]live
 		return
 	}
 	if answered[id.machine] {
+		// The last confirmed login can still be cancelled after its pane exits,
+		// but unfinished reads must not recreate that confirmation.
+		if sp.lastRouterLive != nil {
+			sp.routerLoginRevokeSeq++
+		}
 		sp.lastRouterLive = nil
 		sp.routerLiveKnown = true
 		sp.routerLiveKnownAt = now

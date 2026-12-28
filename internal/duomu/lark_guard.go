@@ -23,7 +23,7 @@ const (
 	larkInstructionsMax = 2000
 )
 
-func normalizeLarkInstructions(raw any) string {
+func normalizeLarkText(raw any) string {
 	s, _ := raw.(string)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
@@ -35,7 +35,7 @@ func validateLarkInstructions(raw any) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("附加规则必须是文本")
 	}
-	s = normalizeLarkInstructions(s)
+	s = normalizeLarkText(s)
 	if utf8.RuneCountInString(s) > larkInstructionsMax {
 		return "", fmt.Errorf("附加规则最多 %d 个字", larkInstructionsMax)
 	}
@@ -49,7 +49,7 @@ func (h *extHost) larkInstructions() string {
 	h.mu.Lock()
 	raw := h.settingLocked(larkxID).Config[larkInstructionsKey]
 	h.mu.Unlock()
-	return normalizeLarkInstructions(raw)
+	return normalizeLarkText(raw)
 }
 
 var errLarkAccess = errors.New("只有已打开处理且允许任何人唤起的飞书会话可开启危险操作")
@@ -89,8 +89,12 @@ func (c *InboxConv) setLarkAccess(previous InboxConv, allow *bool) error {
 		c.AllowDangerous = false
 		if previous.larkPublic() {
 			c.LarkPublicEpoch++
+			c.LarkPublicOpenedAt = time.Time{}
 		}
 		return nil
+	}
+	if !previous.larkPublic() {
+		c.LarkPublicOpenedAt = time.Now()
 	}
 	if allow != nil {
 		c.AllowDangerous = *allow
@@ -133,6 +137,14 @@ type larkDelivery struct {
 	cwd, instructions string
 	imagePaths        []string
 	imagesUnavailable bool
+	isDoc             bool
+}
+
+func isLarkDocTrigger(t *Trigger) bool {
+	if t == nil {
+		return false
+	}
+	return (t.LarkRequest != nil && t.LarkRequest.Doc != nil) || t.WatchOriginChatKind == "doc"
 }
 
 func (sp *Super) larkDeliveryLocked(t *Trigger) (larkDelivery, bool) {
@@ -156,11 +168,50 @@ func (sp *Super) draftPolicyTriggerLocked(t *Trigger) (*Trigger, error) {
 	return t, nil
 }
 
+func (sp *Super) scopedDraftDeliveryLocked(auth *draftAuthScope, convSnapshot map[string]bool) (larkDelivery, bool) {
+	if auth == nil || auth.Conv == "" {
+		return larkDelivery{actor: larkUnknown, mode: larkRestricted}, false
+	}
+	owner := callerTier(auth.CallerTier) == callerTierOwnerExt
+	d := larkDelivery{actor: larkMember, mode: larkRestricted}
+	if owner {
+		d = larkDelivery{actor: larkOwner, mode: larkOwner}
+	}
+	if convSnapshot != nil {
+		return d, convSnapshot[auth.Conv]
+	}
+	if sp.s == nil || sp.s.ext == nil || sp.s.ext.store == nil {
+		return d, false
+	}
+	c, ok := sp.s.ext.store.conv(auth.Conv)
+	if owner || !ok {
+		return d, ok
+	}
+	if auth.HasPublicEpoch {
+		if c.Ext == larkxID && (!c.larkPublic() || c.LarkPublicEpoch != auth.PublicEpoch) {
+			return d, false
+		}
+		if c.Ext == larkBotID && (!c.On || c.LarkPublicEpoch != auth.PublicEpoch) {
+			return d, false
+		}
+	}
+	if c.Ext == larkxID && !c.LarkPublicOpenedAt.IsZero() && (auth.MinTime.IsZero() || auth.MinTime.Before(c.LarkPublicOpenedAt)) {
+		return d, false
+	}
+	if c.Ext == larkBotID && !c.BotOpenedAt.IsZero() && (auth.MinTime.IsZero() || auth.MinTime.Before(c.BotOpenedAt)) {
+		return d, false
+	}
+	return d, true
+}
+
 // larkDeliveryLockedWithSnapshot serves callers holding an open write
 // transaction. A non-nil convSnapshot replaces the live store.conv read so the
 // transaction never waits for store.mu: conversation writes hold store.mu
 // while writing to the single-connection pool that the transaction owns.
 func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[string]bool) (larkDelivery, bool) {
+	if t.Source == inboxDraftSource && t.DraftAuthScope != nil {
+		return sp.scopedDraftDeliveryLocked(t.DraftAuthScope, convSnapshot)
+	}
 	if t.Source == larkBotSource {
 		return sp.larkBotDeliveryLocked(t)
 	}
@@ -170,10 +221,7 @@ func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[str
 	if t.WatchOriginSource == larkSource {
 		req := t.LarkRequest
 		if req == nil {
-			if t.WatchReplyMode != "" {
-				return larkDelivery{actor: larkUnknown, mode: larkRestricted}, false
-			}
-			return larkDelivery{actor: larkUnknown, mode: larkRestricted}, true
+			return larkDelivery{actor: larkUnknown, mode: larkRestricted}, t.WatchReplyMode == ""
 		}
 		if req.Actor == larkOwner {
 			return larkDelivery{actor: larkOwner, mode: larkOwner}, true
@@ -182,7 +230,7 @@ func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[str
 		if req.Actor == larkMember {
 			actor = larkMember
 		}
-		d := larkDelivery{actor: actor, mode: larkRestricted}
+		d := larkDelivery{actor: actor, mode: larkRestricted, isDoc: isLarkDocTrigger(t)}
 		if t.WatchReplyMode != "" {
 			// Message rules authorize through their own configuration and reply
 			// mode: the per-conversation /ai switch and public-access grant are
@@ -195,8 +243,10 @@ func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[str
 				if !convSnapshot[id] {
 					return d, false
 				}
-			} else if _, ok := sp.s.ext.store.conv(id); !ok {
+			} else if c, ok := sp.s.ext.store.conv(id); !ok {
 				return d, false
+			} else if c.Kind == "doc" {
+				d.isDoc = true
 			}
 		}
 		return d, true
@@ -222,7 +272,7 @@ func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[str
 	if req.Actor == larkOwner {
 		return larkDelivery{actor: larkOwner, mode: larkOwner}, true
 	}
-	d := larkDelivery{actor: larkUnknown, mode: larkRestricted}
+	d := larkDelivery{actor: larkUnknown, mode: larkRestricted, isDoc: isLarkDocTrigger(t)}
 	if req.Actor == larkMember {
 		d.actor = larkMember
 	}
@@ -234,16 +284,16 @@ func (sp *Super) larkDeliveryLockedWithSnapshot(t *Trigger, convSnapshot map[str
 	if !ok {
 		return d, false
 	}
+	if c.Kind == "doc" {
+		d.isDoc = true
+	}
 	if c.larkPublic() && c.LarkPublicEpoch == req.PublicEpoch {
 		if d.actor == larkMember && c.AllowDangerous && req.Grant != 0 && req.Grant == c.LarkGrant {
 			d.mode, d.grant = larkAllowed, req.Grant
 		}
 		return d, true
 	}
-	if otherWake {
-		return d, true
-	}
-	return d, false
+	return d, otherWake
 }
 
 // larkxReplyAllowed rechecks a queued reply against the trigger's current
@@ -281,16 +331,22 @@ func (h *extHost) larkxReplyAllowed(o *OutboxItem) (bool, error) {
 	return true, nil // timer and legacy records carry no public grant
 }
 
-func (sp *Super) cancelLarkDeliveryLocked(t *Trigger) {
+const larkCancelReasonAccessRevoked = "access-revoked"
+
+func (sp *Super) cancelLarkDeliveryLocked(t *Trigger) string {
 	if len(t.Deliveries) != 0 {
-		return // recovery checks the terminal before resolving an in-flight attempt
+		return "" // recovery checks the terminal before resolving an in-flight attempt
 	}
 	if sp.updateDeliveryLocked([]*Trigger{t}, nil, func(t *Trigger) {
-		t.Status, t.Targets = "ignored", nil
+		t.Status, t.Targets, t.CancelReason = "ignored", nil, larkCancelReasonAccessRevoked
 	}) {
-		log.Printf("%s guard policy=%s cancel trigger=%s thread=%q reason=access-revoked", t.Source, larkPolicyVersion, t.ID, t.Thread)
+		log.Printf("%s guard policy=%s cancel trigger=%s thread=%q reason=%s", t.Source, larkPolicyVersion, t.ID, t.Thread, larkCancelReasonAccessRevoked)
 		sp.changed()
+		if t.Source == inboxDraftSource && t.Ref != "" {
+			return t.Ref
+		}
 	}
+	return ""
 }
 
 func (d larkDelivery) writePrompt(b *strings.Builder, t *Trigger, target, bin string) {
@@ -301,14 +357,8 @@ func (d larkDelivery) writePromptForAnchor(b *strings.Builder, t *Trigger, ancho
 	if anchorID == "" {
 		anchorID = t.ID
 	}
-	src := t.Source
-	thread := t.Thread
-	if t.WatchOriginSource != "" {
-		src = t.WatchOriginSource
-		if t.WatchOriginThread != "" {
-			thread = t.WatchOriginThread
-		}
-	}
+	src := t.effectiveExtSource()
+	thread := t.effectiveExtThread()
 	isLarkx := src == larkSource || (t.DraftRequest != nil && t.DraftRequest.Source == larkSource)
 	fmt.Fprintf(b, "Duomu 飞书投递标记（v%s） source=%s actor=%s mode=%s trigger=%s thread=%q\n", larkPolicyVersion, strings.TrimPrefix(src, extThreadPrefix), d.actor, d.mode, anchorID, thread)
 	if d.mode == larkOwner {
@@ -331,6 +381,9 @@ func (d larkDelivery) writePromptForAnchor(b *strings.Builder, t *Trigger, ancho
 			fmt.Fprintf(b, "需要取回长正文时，只用 `%s show <事件ID>` 读取本轮事件（%s）。\n", bin, strings.Join(memberIDs, " / "))
 		} else {
 			fmt.Fprintf(b, "需要取回长正文时，只用 `%s show %s` 读取当前事件。\n", bin, anchorID)
+		}
+		if !d.isDoc && !isLarkDocTrigger(t) {
+			fmt.Fprintf(b, "如需查看本会话更早历史（受限范围最多 2 页 / 7 天），运行 `%s context --re %s`。\n", bin, anchorID)
 		}
 	}
 	b.WriteString("在群聊里，查不到或无法核实答案时，直接告诉提问人。不要替提问人向其他群友追问或 @ 他们，包括在最终答复里。\n")

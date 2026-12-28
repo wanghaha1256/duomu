@@ -36,8 +36,6 @@ type archivedCacheEntry struct {
 
 var archivedCache struct {
 	sync.Mutex
-	at     time.Time
-	ids    map[string]bool
 	byHome map[string]archivedCacheEntry
 }
 
@@ -46,9 +44,6 @@ var archivedCache struct {
 func (s *Server) archivedIDs() map[string]bool {
 	archivedCache.Lock()
 	defer archivedCache.Unlock()
-	if time.Since(archivedCache.at) < 5*time.Second && archivedCache.ids != nil {
-		return archivedCache.ids
-	}
 	if ent, ok := archivedCache.byHome[s.home]; ok && time.Since(ent.at) < 5*time.Second && ent.ids != nil {
 		return ent.ids
 	}
@@ -66,17 +61,13 @@ func (s *Server) archivedIDs() map[string]bool {
 	for _, id := range found {
 		ids[id] = true
 	}
-	if archivedCache.byHome == nil {
-		archivedCache.byHome = map[string]archivedCacheEntry{}
-	}
+	ensureMap(&archivedCache.byHome)
 	archivedCache.byHome[s.home] = archivedCacheEntry{at: time.Now(), ids: ids}
 	return ids
 }
 
 func forgetArchived() {
 	archivedCache.Lock()
-	archivedCache.at = time.Time{}
-	archivedCache.ids = nil
 	clear(archivedCache.byHome)
 	archivedCache.Unlock()
 }

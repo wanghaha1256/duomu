@@ -30,14 +30,18 @@ type Machine struct {
 	nativeArchives   bool
 	autoArchiveCheck bool
 	sessionSearch    bool   // node maintains local FTS5 session index and serves /api/node/search/sessions
-	sessionSearchErr string // node reported local session search index initialization failure
-	wbPrivate        bool   // node can filter private Router questions from its structured transcript responses
+	sessionSearchErr      string // node reported local session search index initialization failure
+	wbPrivate             bool   // node can filter private Router questions from its structured transcript responses
+	smallModelLocalImages bool   // node can read local larkx media-cache images inside /api/internal/small-model/http
+	smallModelMixedImages bool   // node can append local media-cache images to array content (mixed Hub + Node images)
 	// Agents it has installed (herdr kinds); nil when not known.
 	Agents []string `json:"agents"`
-	Home   string   `json:"home,omitempty"`
+	Home   string `json:"home,omitempty"`
 	// RealHome is the symlink-resolved Home reported by the node ("" for
 	// older nodes); recovery folds physical cwds back onto Home with it.
 	RealHome       string    `json:"real_home,omitempty"`
+	hubURL         string    // remote only: hub base URL this node connects to
+	dataDir        string    // remote only: node's DUOMU_HOME data directory
 	Bin            string    `json:"-"`
 	Local          bool      `json:"local"`
 	Online         bool      `json:"online"`
@@ -199,9 +203,7 @@ func (h *Herdr) LoadRunsWithSwitches(runs map[string][2]string, switches map[str
 	for k, v := range runs {
 		h.runs[k] = v
 	}
-	if h.runSwitchedAt == nil {
-		h.runSwitchedAt = map[string][2]time.Time{}
-	}
+	ensureMap(&h.runSwitchedAt)
 	for k, v := range switches {
 		if !v[0].IsZero() || !v[1].IsZero() {
 			h.runSwitchedAt[k] = v
@@ -231,9 +233,7 @@ func (h *Herdr) RememberRunSwitch(pane, model, effort string) {
 	}
 	h.mu.Lock()
 	h.runs[pane] = [2]string{model, effort}
-	if h.runSwitchedAt == nil {
-		h.runSwitchedAt = map[string][2]time.Time{}
-	}
+	ensureMap(&h.runSwitchedAt)
 	now := h.now()
 	h.runSwitchedAt[pane] = [2]time.Time{now, now}
 	h.persistRunsLocked()
@@ -251,9 +251,7 @@ func (h *Herdr) RememberEffortSwitch(pane, effort string) {
 	cur := h.runs[pane]
 	cur[1] = effort
 	h.runs[pane] = cur
-	if h.runSwitchedAt == nil {
-		h.runSwitchedAt = map[string][2]time.Time{}
-	}
+	ensureMap(&h.runSwitchedAt)
 	sw := h.runSwitchedAt[pane]
 	sw[1] = h.now()
 	h.runSwitchedAt[pane] = sw
@@ -532,9 +530,7 @@ func (h *Herdr) call(ctx context.Context, method string, params any) (json.RawMe
 		}
 		if id != "" {
 			h.mu.Lock()
-			if h.askGen == nil {
-				h.askGen = map[string]uint64{}
-			}
+			ensureMap(&h.askGen)
 			delete(h.asks, id)
 			delete(h.compactChk, id)
 			h.askGen[id]++
@@ -693,6 +689,26 @@ func (h *Herdr) paneOfName(ctx context.Context, name string) string {
 	}
 	h.Agents(context.WithValue(ctx, cachedListsKey{}, false)) // refreshes the live name index
 	return h.listedPaneOfName(name)
+}
+
+func (h *Herdr) SupportsSmallModelLocalImages(machine string) bool {
+	if h == nil || machine == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	m := h.remote[machine]
+	return m != nil && m.Online && m.smallModelLocalImages
+}
+
+func (h *Herdr) SupportsSmallModelMixedImages(machine string) bool {
+	if h == nil || machine == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	m := h.remote[machine]
+	return m != nil && m.Online && m.smallModelLocalImages && m.smallModelMixedImages
 }
 
 func machineOf(id string) string { _, m := split(id); return m }

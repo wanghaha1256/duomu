@@ -147,6 +147,7 @@
     if (I.getLang() !== "en" || !text) return String(text ?? "");
     let s = String(text);
     s = s.replace(/^(?:Duomu|Collie) 正在重启/, "Duomu is restarting");
+    s = s.replace(/^已取消\s+(.+?)\s+启动$/, "Cancelled $1 startup");
     s = s.replace(/^定时任务触发：/, "Timer triggered: ");
     s = s.replace(/^定时触发：/, "Timer triggered: ");
     return s;
@@ -157,6 +158,22 @@
     const raw = String(text);
     if (Object.prototype.hasOwnProperty.call(QUOTA_EXACT, raw)) return QUOTA_EXACT[raw];
     const map = {
+      "登录 · 选择认证方式": "Sign-in · Choose auth method",
+      "条款确认 · 数据使用": "Terms · Data use",
+      "请求格式无效": "Invalid request format",
+      "缺少会话窗格标识，请刷新后再试": "Missing session pane ID — refresh and try again",
+      "暂时无法连接终端服务，请稍后再试": "Terminal service unavailable — please try again later",
+      "Duomu 正在启动、交接或处理消息，请稍后再试": "Duomu is starting, handing over, or busy — please try again later",
+      "目标电脑未响应，请检查设备连接": "The target computer did not respond — check its connection",
+      "Duomu 正在交接或重启，请稍后再试": "Duomu is handing over or restarting — please try again later",
+      "无法确认目标电脑上的会话状态，请检查设备连接": "Could not verify session status on the target computer — check device connection",
+      "会话已变化，请刷新后再试": "Session changed — refresh and try again",
+      "无法读取终端屏幕，请稍后再试": "Could not read terminal screen — please try again later",
+      "Duomu 当前不在登录认证页，请使用重启或切换 Agent": "Duomu is not on a sign-in prompt — use Restart or Switch Agent",
+      "未能关闭登录窗格，请稍后再试": "Could not close the sign-in pane — please try again later",
+      "未能确认原会话的工作区": "Could not confirm the session workspace",
+      "无法确认原会话属于当前 Duomu": "Could not confirm the session belongs to this Duomu",
+      "未能关闭原会话": "Could not close the session",
       "已经处理过了": "Already resolved",
       "这条确认已经处理": "This confirmation has already been resolved",
       "请从卡片上选择一项": "Please select an option from the card",
@@ -220,6 +237,11 @@
     s = s.replace(/^(.+?)\s*离线（有正在运行的任务）$/, "$1 offline (running tasks)");
     s = s.replace(/^小模型调用失败：(.+)$/, "Small model failed: $1");
     s = s.replace(/^小模型调用失败$/, "Small model failed");
+    s = s.replace(/^节点隧道异常（小模型调用受影响）：(.+?)（(.+)）$/, "Node tunnel issue (small model affected): $1 ($2)");
+    s = s.replace(/^节点隧道异常（小模型调用受影响）：(.+)$/, "Node tunnel issue (small model affected): $1");
+    s = s.replace(/^节点隧道异常：(.+)$/, "Node tunnel issue: $1");
+    s = s.replace(/^节点隧道已恢复：(.+?)（(.+)）$/, "Node tunnel recovered: $1 ($2)");
+    s = s.replace(/^节点隧道已恢复：(.+)$/, "Node tunnel recovered: $1");
     s = s.replace(/未命名提供方/g, "Unnamed provider");
     s = s.replace(/^(.+?)\s*会话\s+(\S+)\s+提示词缓存命中率\s+(\d+%)\s*，连续\s*(\d+)\s*次低于\s*(\d+%)$/,
       "$1 session $2 prompt cache hit rate $3, below $5 for $4 turns");
@@ -240,6 +262,12 @@
     s = s.replace(/连续失败\s*(\d+)\s*次/g, "Failed $1 times in a row");
     s = s.replace(/近\s*(\d+)\s*分钟失败\s*(\d+)\/(\d+)\s*次（(\d+%)，([^）]+)）/g, "$2/$3 failed in last $1m ($4, $5)");
     s = s.replace(/近\s*(\d+)\s*分钟失败\s*(\d+)\/(\d+)\s*次（(\d+%)）/g, "$2/$3 failed in last $1m ($4)");
+    s = s.replace(/已连续成功\s*(\d+)\s*次（此前共失败\s*(\d+)\s*次，([^）]+)）/g, "$1 consecutive successes ($2 failures previously, $3)");
+    s = s.replace(/已连续成功\s*(\d+)\s*次/g, "$1 consecutive successes");
+    s = s.replace(/小模型节点隧道监测/g, "Small-model node tunnel monitor");
+    s = s.replace(/节点隧道已恢复正常调用/g, "Node tunnel resumed normal calls");
+    s = s.replace(/已升级提示主会话状态条并推送/g, "Escalated to main status bar and pushed");
+    s = s.replace(/主会话状态条已自动收起并推送恢复/g, "Auto-cleared from status bar and sent recovery push");
     s = s.replace(/；使用方：/g, "; Used by: ");
     s = s.replace(/^使用方：/g, "Used by: ");
     s = s.replace(/；最近报错：/g, "; Last error: ");
@@ -276,6 +304,8 @@
     s = s.replace(/返回不是合法 JSON/g, "Invalid JSON response");
     s = s.replace(/返回内容无法解析/g, "Unparseable response");
     s = s.replace(/执行电脑离线/g, "Execution machine offline");
+    s = s.replace(/节点隧道超时/g, "Node tunnel timed out");
+    s = s.replace(/节点隧道断连/g, "Node tunnel disconnected");
     s = s.replace(/网络连接失败/g, "Network connection failed");
     s = s.replace(/请求超时/g, "Request timed out");
     s = s.replace(/调用失败/g, "Call failed");
@@ -301,6 +331,10 @@
       "Switch model in Integrations -> Small Model or KB settings");
     s = s.replace(/到「接入 → 小模型」检查或换模型/g,
       "Check or switch model in Integrations -> Small Model");
+    s = s.replace(/检查节点\s+(.+?)\s+的网络连接与运行状态，无需更换模型/g,
+      "Check network connection and status of node $1; no need to switch model");
+    s = s.replace(/检查节点网络连接与运行状态，无需更换模型/g,
+      "Check node network connection and status; no need to switch model");
 
     // Failover / quota reset hints in Chinese (including bare M月D日, 今日, 明日, 可于…后重试, …后重试)
     s = s.replace(/(?:可于\s*)?(\d+)\s*天后重试[.。!?]?/g, "retry in $1d");
@@ -350,7 +384,32 @@
     return s.replace(/\s{2,}/g, " ").trim();
   }
 
-  I.registerLocalizers({ localizeQuotaText, localizeEventText, localizeServerText, localizeAlertText });
+  const SERVER_ERROR_CODES = {
+    invalid_request: ["请求格式无效", "Invalid request format"],
+    missing_pane_id: ["缺少会话窗格标识，请刷新后再试", "Missing session pane ID — refresh and try again"],
+    terminal_unavailable: ["暂时无法连接终端服务，请稍后再试", "Terminal service unavailable — please try again later"],
+    router_busy: ["Duomu 正在启动、交接或处理消息，请稍后再试", "Duomu is starting, handing over, or busy — please try again later"],
+    machine_unreachable: ["无法确认目标电脑上的会话状态，请检查设备连接", "Could not verify session status on the target computer — check device connection"],
+    session_changed: ["会话已变化，请刷新后再试", "Session changed — refresh and try again"],
+    screen_unreadable: ["无法读取终端屏幕，请稍后再试", "Could not read terminal screen — please try again later"],
+    not_login_prompt: ["Duomu 当前不在登录认证页，请使用重启或切换 Agent", "Duomu is not on a sign-in prompt — use Restart or Switch Agent"],
+    login_choice_submitted: ["登录选项已提交，请等待终端刷新", "Sign-in option submitted — wait for the terminal to refresh"],
+    dialog_submitting: ["正在提交终端选项，请稍后再试", "Submitting a terminal option — please try again shortly"],
+    close_failed: ["未能关闭登录窗格，请稍后再试", "Could not close the sign-in pane — please try again later"],
+  };
+
+  function localizeServerError(err) {
+    const msg = typeof err === "object" && err ? err.message : String(err ?? "");
+    if (I.getLang() !== "en" && msg) return String(msg);
+    const code = typeof err === "object" && err ? String(err.code || err.data?.code || "") : "";
+    if (code && Object.prototype.hasOwnProperty.call(SERVER_ERROR_CODES, code)) {
+      const pair = SERVER_ERROR_CODES[code];
+      return I.getLang() === "en" ? pair[1] : pair[0];
+    }
+    return localizeServerText(msg);
+  }
+
+  I.registerLocalizers({ localizeQuotaText, localizeEventText, localizeServerText, localizeServerError, localizeAlertText });
 
   if (typeof document !== "undefined" && document.body) {
     I.applyDOM(document);

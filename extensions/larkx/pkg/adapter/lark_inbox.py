@@ -67,11 +67,38 @@ def raw_id(value):
     return value if value.isascii() and value.isdecimal() and value != "0" and len(value) <= 20 else ""
 
 
+def topic_ids_match(root, tid, row_root, row_tid):
+    return not ((row_root and row_root != root) or (row_tid and tid and row_tid != tid))
+
+
+def _topic_member(raw, chat, root, tid):
+    row_root, row_tid = raw_id(raw.get("rootId")), raw_id(raw.get("threadId"))
+    return (_matches_chat(raw, chat) and topic_ids_match(root, tid, row_root, row_tid)
+            and (str(raw.get("id") or "") == root or row_root == root or row_tid == tid
+                 or raw_id(raw.get("_root")) == root or raw_id(raw.get("_thread")) == tid))
+
+
 def _count(value):
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _urgent_context(adapter, chat, mid):
+    client = require_client(adapter)
+    owner = str(client.auth.user_id or adapter.me or "")
+    raw = pull_message(adapter, client, chat, mid)
+    if not owner or str(raw.get("fromId") or "") != owner:
+        raise ValueError("只能加急本人发送的飞书消息")
+    if not urgentable(adapter, raw, owner):
+        raise ValueError("这条飞书消息暂不可加急")
+    info = (adapter.chats_now([chat]) or {}).get(chat) or {}
+    if not info:
+        raise ValueError("飞书里没有这个会话或当前账号无权查看")
+    if not _can_create_urgent(info, owner):
+        raise ValueError("当前群设置仅群主和管理员可发起加急")
+    return client, owner, raw, info
 
 
 def require_client(adapter):
@@ -125,13 +152,44 @@ def _request(adapter, method, data, *, forwarding=False, uncertain_message="", c
         raise uncertain from e
 
 
+class GatewayStatusError(peer.Error):
+    def __init__(self, status):
+        super().__init__("gateway_read_failed", "gateway status %s" % status)
+        self.status = status
+
+
+def gateway_api(adapter, client, method, params):
+    """Calls a gateway RPC while checking outer Packet.status before decoding payload on real LarkClient."""
+    lark_client_cls = getattr(getattr(getattr(adapter, "U", None), "client", None), "LarkClient", None)
+    if (lark_client_cls is not None
+            and getattr(type(client), "api", None) is lark_client_cls.api
+            and "api" not in getattr(client, "__dict__", {})):
+        cmd, req_cls, resp_cls = adapter.U.gateway.resolve_cmd(method)
+        req_msg = adapter.U.gateway.request_from_dict(req_cls, params or {}) if req_cls is not None else None
+        pkt = adapter.U.gateway.build_packet(cmd, adapter.U.ids.generate_long_request_id(), req_msg=req_msg)
+        raw = client._gateway_post(pkt)
+        if not raw:
+            raise peer.Error("gateway_read_failed", "飞书网关返回空响应")
+        resp_pkt = adapter.U.P.Packet.FromString(raw)
+        if resp_pkt.status:
+            raise GatewayStatusError(resp_pkt.status)
+        if resp_cls is not None and resp_pkt.payload:
+            return adapter.U.gateway.response_to_dict(resp_cls, resp_pkt.payload)
+        return adapter.U.decoders.protobuf_to_dict(resp_pkt)
+    reply = client.api(method, params) or {}
+    if isinstance(reply, dict) and reply.get("status"):
+        raise GatewayStatusError(reply["status"])
+    return reply
+
+
 def _matches_chat(raw, chat):
     ids = [str(raw[key]) for key in ("chatId", "channelId") if raw.get(key) not in (None, "", 0, "0")]
     return bool(ids) and all(value == chat for value in ids)
 
 
 def pull_message(adapter, client, chat, mid):
-    reply = _request(adapter, "messages.PullMessagesByIdsRequest", {"messageIds": [mid]}, client=client)
+    reply = _request(adapter, "messages.PullMessagesByIdsRequest", {"messageIds": [mid]},
+                     client=client, require_payload=True)
     raw = (reply.get("messages") or {}).get(mid)
     if not raw or str(raw.get("id") or "") != mid or not _matches_chat(raw, chat):
         raise ValueError("找不到当前会话里的这条飞书消息")
@@ -409,21 +467,38 @@ class Inbox:
         adapter.cache_chat_profiles(chat, (uid for uid in users if uid != adapter.me and not names.peek("user:" + uid)))
         return {uid: ("你" if uid == adapter.me else names.peek("user:" + uid)) for uid in users}
 
-    def message(self, chat, mid):
+    def _resolve_topic_thread_id(self, chat, mid):
+        raw = self.message(chat, mid)
+        M = self.adapter.U.L.entities.Message
+        topic_mode = require_client(self.adapter).is_thread_chat(chat)
+        root = message_view.topic_root(M, mid, raw_id(raw.get("rootId")), raw.get("threadMessageType"),
+                                       topic_mode=topic_mode, position=raw.get("position"))
+        tid = raw_id(raw.get("threadId")) if (topic_mode or root) else ""
+        if not tid:
+            raise ValueError("这条消息还没有可打开的话题")
+        return tid
+
+    def quote_message(self, chat, mid):
+        """Read a same-chat message, including removal markers and system messages."""
         if not raw_id(chat) or not raw_id(mid):
             raise ValueError("无效的飞书消息")
-        reply = require_client(self.adapter).api("messages.PullMessagesByIdsRequest", {"messageIds": [mid]}) or {}
+        reply = gateway_api(self.adapter, require_client(self.adapter), "messages.PullMessagesByIdsRequest", {"messageIds": [mid]}) or {}
         raw = (reply.get("messages") or {}).get(mid)
+        if not raw or str(raw.get("id") or "") != mid or not _matches_chat(raw, chat):
+            raise ValueError("该消息不可操作或不属于当前会话")
+        return raw
+
+    def message(self, chat, mid):
+        raw = self.quote_message(chat, mid)
         M = self.adapter.U.L.entities.Message
-        if (not raw or str(raw.get("id") or "") != mid or not _matches_chat(raw, chat)
-                or raw.get("status") == M.DELETED or raw.get("type") in (None, M.SYSTEM)):
+        if raw.get("status") == M.DELETED or raw.get("type") in (None, M.SYSTEM):
             raise ValueError("该消息不可操作或不属于当前会话")
         return raw
 
     def topic(self, chat, tid, mid=""):
         if not raw_id(chat) or not raw_id(tid):
             raise ValueError("无效的飞书话题")
-        reply = require_client(self.adapter).api("thread.PullThreadsByIDsRequest", {
+        reply = gateway_api(self.adapter, require_client(self.adapter), "thread.PullThreadsByIDsRequest", {
             "threadIds": [tid], "lastMessageCount": TOPIC_PREVIEW_REPLIES,
         }) or {}
         topic = (reply.get("threads") or {}).get(tid)
@@ -437,19 +512,20 @@ class Inbox:
     def comments(self, chat, tid, mid, comment_id="", *, locale=""):
         root, topic, reply = self.topic(chat, tid, mid)
         history = self.adapter.history
-        rows = history.thread_rows(chat, reply, self.adapter.me)
+        rows = {rid: {**raw, "_root": root, "_thread": tid}
+                for rid, raw in history.thread_rows(chat, reply, self.adapter.me).items()
+                if _topic_member(raw, chat, root, tid)}
         start = _count(topic.get("messageStartPosition"))
         last = _count(topic.get("lastVisibleMessagePosition", topic.get("lastMessagePosition")))
         positions = list(range(max(start, last - TOPIC_WINDOW + 1), last + 1))
         if positions and (_count(topic.get("replyCount")) or last > start):
-            response = require_client(self.adapter).api("thread.PullThreadMessagesByPositionsRequest", {
+            response = gateway_api(self.adapter, require_client(self.adapter), "thread.PullThreadMessagesByPositionsRequest", {
                 "threadId": tid, "positions": positions, "channelId": chat, "channelType": 1,
             }) or {}
-            if "status" in response and response["status"]:
-                raise ValueError("飞书未能读取话题评论")
+            if response.get("status"):
+                raise GatewayStatusError(response["status"])
             for position, raw in (response.get("messages") or {}).items():
-                if _matches_chat(raw, chat) and (str(raw.get("threadId") or "") == tid or
-                                                str(raw.get("rootId") or "") == root):
+                if _topic_member(raw, chat, root, tid):
                     rid = str(raw.get("id") or "")
                     if rid != root:
                         rows[rid] = {**raw, "_root": root, "_thread": tid,
@@ -461,7 +537,8 @@ class Inbox:
                 log.debug("topic target %s: %s", comment_id, err)
                 raw = {}
             raw_tid, raw_root = raw_id(raw.get("threadId")), raw_id(raw.get("rootId"))
-            if raw_tid == tid or (not raw_tid and raw_root == root and int(raw.get("position") or 0) < 0):
+            if _topic_member(raw, chat, root, tid) and (raw_tid == tid or (
+                    raw_root == root and int(raw.get("position") or 0) < 0)):
                 rows[comment_id] = {**raw, "_root": root, "_thread": tid}
         if root not in rows:
             raw = self.message(chat, root)
@@ -490,30 +567,57 @@ class Inbox:
             history = self.adapter.history
             locale = inbox_locale(params.get("lang"))
             with gateway_locale(locale):
-                raw = self.message(chat, mid)
-                if raw.get("isRemoved") or raw.get("isNoTraceRemoved"):
-                    raise ValueError("该消息不可读取")
+                if not raw_id(chat) or not raw_id(mid):
+                    raise peer.Error("invalid_params", "无效的飞书消息")
+                is_known_recalled = getattr(self.adapter, "is_known_recalled", None)
+                if callable(is_known_recalled) and is_known_recalled(chat, mid):
+                    raise peer.Error("message_recalled", "该消息已撤回或移除")
+                reply = _request(self.adapter, "messages.PullMessagesByIdsRequest", {"messageIds": [mid]},
+                                 client=client, require_payload=True)
+                raw = (reply.get("messages") or {}).get(mid)
+                M = self.adapter.U.L.entities.Message
+                if not raw:
+                    raise peer.Error("message_not_found", "该消息不存在或已被移除")
+                if str(raw.get("id") or "") != mid or not _matches_chat(raw, chat):
+                    raise peer.Error("message_unreadable", "该消息不属于当前会话或不可读取")
+                no_trace = bool(raw.get("isNoTraceRemoved") or raw.get("is_no_trace_removed"))
+                if message_view.is_removed(M, raw) or raw.get("status") == M.DELETED:
+                    forget = getattr(self.adapter, "_forget_recalled", None)
+                    if callable(forget):
+                        forget(chat, mid, no_trace=no_trace)
+                    raise peer.Error("message_recalled", "该消息已撤回或移除")
+                if raw.get("type") in (None, M.SYSTEM):
+                    raise peer.Error("message_unreadable", "该消息不可读取")
                 messages = history.render_rows(chat, [raw], locale=locale)
             if self.adapter.client is not client or self.adapter.history is not history:
                 raise ValueError("飞书登录账号已变更")
+            for msg in messages:
+                if (msg.get("view") or {}).get("kind") == "recalled":
+                    raise peer.Error("message_recalled", "该消息已撤回或移除")
             return {"messages": messages}
         if action == "recall":
             return self.recall(chat, mid)
         if action == "topic":
             locale = inbox_locale(params.get("lang"))
             with gateway_locale(locale):
+                # Distinguish root-message placeholders (thread_id == message_id) from real native thread IDs.
+                if tid and mid and tid == mid:
+                    tid = ""
                 if not tid and mid:
-                    raw = self.message(chat, mid)
-                    M = self.adapter.U.L.entities.Message
-                    topic_mode = require_client(self.adapter).is_thread_chat(chat)
-                    root = message_view.topic_root(M, mid, raw_id(raw.get("rootId")), raw.get("threadMessageType"),
-                                                   topic_mode=topic_mode, position=raw.get("position"))
-                    tid = raw_id(raw.get("threadId")) if (topic_mode or root) else ""
-                    if not tid:
-                        raise ValueError("这条消息还没有可打开的话题")
+                    tid = self._resolve_topic_thread_id(chat, mid)
                 comment_id = params.get("comment_id") or ""
-                return {"messages": self._cached(("comments", chat, tid, mid, comment_id, locale),
-                                                 lambda: self.comments(chat, tid, mid, comment_id, locale=locale))}
+                try:
+                    return {"messages": self._cached(("comments", chat, tid, mid, comment_id, locale),
+                                                     lambda: self.comments(chat, tid, mid, comment_id, locale=locale))}
+                except ValueError:
+                    # If a stale/placeholder thread_id was supplied alongside a root message_id,
+                    # re-resolve the authoritative native thread_id from the root message once.
+                    if mid and tid and tid == raw_id(params.get("thread_id")):
+                        resolved_tid = self._resolve_topic_thread_id(chat, mid)
+                        if resolved_tid and resolved_tid != tid:
+                            return {"messages": self._cached(("comments", chat, resolved_tid, mid, comment_id, locale),
+                                                             lambda: self.comments(chat, resolved_tid, mid, comment_id, locale=locale))}
+                    raise
         if action == "reaction":
             self.message(chat, mid)
             try:
@@ -599,7 +703,10 @@ class Inbox:
                 if write_may_have_arrived:
                     self.recall_requested.add(key)
                 self.recall_pending.remove(key)
-            history.invalidate(chat, recalled_id=mid if confirmed else "")
+            if confirmed and adapter.history is history:
+                adapter._forget_recalled(chat, mid)
+            else:
+                history.invalidate(chat)
             self.invalidate(chat)
 
     def recall_just_sent(self, client, mid):
@@ -836,10 +943,9 @@ class Inbox:
         # stalled/looping/exhausted pagination, or unattributed count fails closed.
         reasons = {}
         allowed_ids = set()
-        success_ids = set()
-        max_success_count = 0
-        cat_ids = {ids_field: set() for _, ids_field, _ in URGENT_RESTRICTION_FIELDS}
-        cat_max_count = {ids_field: 0 for _, ids_field, _ in URGENT_RESTRICTION_FIELDS}
+        fields = (("successCount", "successChatterIds", None), *URGENT_RESTRICTION_FIELDS)
+        cat_ids = {key: set() for _, key, _ in fields}
+        cat_max_count = dict.fromkeys(cat_ids, 0)
         saw_chatter_data = False
         cursor = 0
         page_token = ""
@@ -865,17 +971,7 @@ class Inbox:
             )
             if not isinstance(reply, dict) or not reply:
                 raise ValueError("飞书未返回有效的加急限制信息")
-            if "successCount" in reply:
-                saw_chatter_data = True
-                max_success_count = max(max_success_count, _count(reply.get("successCount")))
-            if "successChatterIds" in reply:
-                saw_chatter_data = True
-                for uid in reply.get("successChatterIds") or ():
-                    sid = raw_id(uid)
-                    if sid:
-                        allowed_ids.add(sid)
-                        success_ids.add(sid)
-            for count_field, ids_field, reason in URGENT_RESTRICTION_FIELDS:
+            for count_field, ids_field, reason in fields:
                 if count_field in reply:
                     saw_chatter_data = True
                     cat_max_count[ids_field] = max(cat_max_count[ids_field], _count(reply.get(count_field)))
@@ -884,7 +980,8 @@ class Inbox:
                     for uid in reply.get(ids_field) or ():
                         sid = raw_id(uid)
                         if sid:
-                            reasons[sid] = reason
+                            if reason is not None:
+                                reasons[sid] = reason
                             allowed_ids.add(sid)
                             cat_ids[ids_field].add(sid)
             has_more = reply.get("hasMore")
@@ -907,10 +1004,8 @@ class Inbox:
             raise ValueError("飞书加急限制分页未完整返回")
         if not saw_chatter_data:
             raise ValueError("飞书加急限制响应缺少有效名单数据")
-        if len(success_ids) < max_success_count:
-            raise ValueError("飞书加急限制计数与返回名单不一致")
-        for _, ids_field, _ in URGENT_RESTRICTION_FIELDS:
-            if len(cat_ids[ids_field]) < cat_max_count[ids_field]:
+        for ids_field, count in cat_max_count.items():
+            if len(cat_ids[ids_field]) < count:
                 raise ValueError("飞书加急限制计数与返回名单不一致")
         return reasons, allowed_ids
 
@@ -979,18 +1074,7 @@ class Inbox:
             raise ValueError("消息尚未从飞书回读，暂时无法加急")
         import inbox_receipts
         adapter = self.adapter
-        client = require_client(adapter)
-        owner = str(client.auth.user_id or adapter.me or "")
-        raw = pull_message(adapter, client, chat, mid)
-        if not owner or str(raw.get("fromId") or "") != owner:
-            raise ValueError("只能加急本人发送的飞书消息")
-        if not urgentable(adapter, raw, owner):
-            raise ValueError("这条飞书消息暂不可加急")
-        info = (adapter.chats_now([chat]) or {}).get(chat) or {}
-        if not info:
-            raise ValueError("飞书里没有这个会话或当前账号无权查看")
-        if not _can_create_urgent(info, owner):
-            raise ValueError("当前群设置仅群主和管理员可发起加急")
+        client, owner, raw, info = _urgent_context(adapter, chat, mid)
 
         chat_entity = adapter.U.L.entities.Chat
         reasons, allowed_ids = {}, set()
@@ -1004,92 +1088,65 @@ class Inbox:
         at_ids = message_at_ids(adapter, raw)
         at_set = set(at_ids)
 
-        if info.get("type") == chat_entity.P2P:
+        is_dm = info.get("type") == chat_entity.P2P
+        if is_dm:
             peer_row = self._resolve_dm_peer(chat, owner, client)
             if peer_row.get("bot"):
                 raise ValueError("不支持对机器人发起加急")
             peer_id = peer_row["id"]
-            peer_row["mentioned"] = peer_id in at_set
-            read_state_known = False
-            read_ids, unread_ids = [], []
-            try:
-                state = (adapter.history.receipts._states(chat, [mid], client) or {}).get(mid) or {}
+
+        read_ids, unread_ids = [], []
+        read_state_known = False
+        try:
+            state = (adapter.history.receipts._states(chat, [mid], client) or {}).get(mid) or {}
+            if is_dm:
                 pstate = inbox_receipts.peer_state(state, peer_id)
                 if pstate is not None:
                     read_state_known = True
-                    peer_row["unread"] = not pstate
-                    if pstate:
-                        read_ids = [peer_id]
-                    else:
-                        unread_ids = [peer_id]
-            except Exception as exc:
-                log.debug("urgent dm read state for %s/%s: %s", chat, mid, exc)
-            if restrictions_unknown:
-                peer_row["sms_phone"] = False
-                peer_row["sms_phone_reason"] = "restriction_unknown"
-            elif peer_id in reasons:
-                peer_row["sms_phone"] = False
-                peer_row["sms_phone_reason"] = reasons[peer_id]
-            if adapter.client is not client:
-                raise peer.Error("not_signed_in", "飞书登录会话已变更，请重新打开消息")
-            return {"urgent_targets": {
-                "kind": "dm",
-                "can_urgent": True,
-                "read_state_known": read_state_known,
-                **({"restrictions_unknown": True} if restrictions_unknown else {}),
-                "peer": peer_row,
-                "members": [],
-                "at_user_ids": at_ids,
-                "unread_ids": unread_ids,
-                "read_ids": read_ids,
-            }}
-
-        read_state_known = False
-        read_ids, unread_ids = [], []
-        try:
-            state = (adapter.history.receipts._states(chat, [mid], client) or {}).get(mid) or {}
-            parsed = inbox_receipts.group_members(state, owner)
-            if parsed is not None:
-                read_ids, unread_ids = parsed
-                read_state_known = True
+                    (read_ids if pstate else unread_ids).append(peer_id)
+            else:
+                parsed = inbox_receipts.group_members(state, owner)
+                if parsed is not None:
+                    read_ids, unread_ids = parsed
+                    read_state_known = True
         except Exception as exc:
-            log.debug("urgent read state for %s/%s: %s", chat, mid, exc)
+            fmt = "urgent dm read state for %s/%s: %s" if is_dm else "urgent read state for %s/%s: %s"
+            log.debug(fmt, chat, mid, exc)
         unread_set = set(unread_ids)
         read_set = set(read_ids)
-
-        rows = self._cached(("members", chat, owner, id(client)), lambda: self._pull_chat_members(chat, client))
-        roster_by_id = {row["id"]: row for row in rows}
-        verified_extras = self._resolve_group_extras(
-            chat, (*at_ids, *unread_ids, *read_ids), owner, roster_by_id, allowed_ids, client
-        )
 
         def build_item(row):
             uid = row["id"]
             item = dict(row)
             item["mentioned"] = uid in at_set
-            if read_state_known:
-                if uid in unread_set:
-                    item["unread"] = True
-                elif uid in read_set:
-                    item["unread"] = False
-            if restrictions_unknown:
+            if read_state_known and (uid in read_set or uid in unread_set):
+                item["unread"] = uid in unread_set
+            reason = "restriction_unknown" if restrictions_unknown else reasons.get(uid)
+            if reason is not None:
                 item["sms_phone"] = False
-                item["sms_phone_reason"] = "restriction_unknown"
-            elif uid in reasons:
-                item["sms_phone"] = False
-                item["sms_phone_reason"] = reasons[uid]
+                item["sms_phone_reason"] = reason
             return item
 
-        members = [build_item(row) for row in rows if row["id"] != owner and not row.get("bot")]
-        members.extend(build_item(row) for row in verified_extras.values())
+        members = []
+        if is_dm:
+            peer_row = build_item(peer_row)
+        else:
+            rows = self._cached(("members", chat, owner, id(client)), lambda: self._pull_chat_members(chat, client))
+            roster_by_id = {row["id"]: row for row in rows}
+            verified_extras = self._resolve_group_extras(
+                chat, (*at_ids, *unread_ids, *read_ids), owner, roster_by_id, allowed_ids, client
+            )
+            members = [build_item(row) for row in rows if row["id"] != owner and not row.get("bot")]
+            members.extend(build_item(row) for row in verified_extras.values())
 
         if adapter.client is not client:
             raise peer.Error("not_signed_in", "飞书登录会话已变更，请重新打开消息")
         return {"urgent_targets": {
-            "kind": "group",
+            "kind": "dm" if is_dm else "group",
             "can_urgent": True,
             "read_state_known": read_state_known,
             **({"restrictions_unknown": True} if restrictions_unknown else {}),
+            **({"peer": peer_row} if is_dm else {}),
             "members": members,
             "at_user_ids": at_ids,
             "unread_ids": unread_ids,
@@ -1103,18 +1160,7 @@ class Inbox:
         if utype not in URGENT_TYPES:
             raise ValueError("加急方式必须是 app、sms 或 phone")
         adapter = self.adapter
-        client = require_client(adapter)
-        owner = str(client.auth.user_id or adapter.me or "")
-        raw = pull_message(adapter, client, chat, mid)
-        if not owner or str(raw.get("fromId") or "") != owner:
-            raise ValueError("只能加急本人发送的飞书消息")
-        if not urgentable(adapter, raw, owner):
-            raise ValueError("这条飞书消息暂不可加急")
-        info = (adapter.chats_now([chat]) or {}).get(chat) or {}
-        if not info:
-            raise ValueError("飞书里没有这个会话或当前账号无权查看")
-        if not _can_create_urgent(info, owner):
-            raise ValueError("当前群设置仅群主和管理员可发起加急")
+        client, owner, raw, info = _urgent_context(adapter, chat, mid)
 
         chat_entity = adapter.U.L.entities.Chat
         is_dm = info.get("type") == chat_entity.P2P
@@ -1180,8 +1226,6 @@ class Inbox:
 
         confirmed = list(dict.fromkeys(str(uid) for uid in (reply.get("chatterIds") or ()) if str(uid)))
         invisible = list(dict.fromkeys(str(uid) for uid in (reply.get("invisibleChatterIds") or ()) if str(uid)))
-        if not reply.get("urgent") and not confirmed and not invisible:
-            raise peer.Error("uncertain", UNCERTAIN_URGENT)
         confirmed_set = set(confirmed)
         invisible_set = set(invisible)
         unconfirmed = [uid for uid in targets if uid not in confirmed_set and uid not in invisible_set]

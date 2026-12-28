@@ -20,13 +20,10 @@ duomuApp.register(function* (shared) {
     get syncBookmarkTabUI() { return syncBookmarkTabUI; },
     get syncTabRail() { return syncTabRail; },
     get openBookmarksPanel() { return openBookmarksPanel; },
-    get openBookmarkReader() { return openBookmarkReader; },
-    get closeBookmarkReader() { return closeBookmarkReader; },
     get jumpToBookmark() { return jumpToBookmark; },
     get bookmarkSearchItemHTML() { return bookmarkSearchItemHTML; },
     get matchBookmarksForSearch() { return matchBookmarksForSearch; },
     get parseBookmarkSearchQuery() { return parseBookmarkSearchQuery; },
-    get syncMsgBookmarkButtons() { return syncMsgBookmarkButtons; },
   };
 
   const B = globalThis.duomuBookmarks;
@@ -594,7 +591,7 @@ duomuApp.register(function* (shared) {
     syncTabRail({ reveal: revealTab });
   }
 
-  function openBookmarksPanel({ entryFilter = "", focusId = "", dock = null } = {}) {
+  function openBookmarksPanel({ entryFilter = "", focusId = "" } = {}) {
     bmFilter.entry = entryFilter || "";
     if (entryFilter) {
       bmComposing = false;
@@ -607,11 +604,6 @@ duomuApp.register(function* (shared) {
       shared.toggleTaskPanel?.(true, { tab: "bookmarks" });
     } else {
       shared.selectTaskTab?.("bookmarks");
-    }
-    if (dock === true && !shared.narrow() && !shared.taskDock?.pinned) {
-      taskPanel?.querySelector(".tp-pin")?.click();
-    } else if (dock === false && shared.taskDock?.pinned) {
-      taskPanel?.querySelector(".tp-pin")?.click();
     }
     shared.renderTaskPanel?.();
     if (focusId) {

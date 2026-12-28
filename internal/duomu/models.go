@@ -144,9 +144,7 @@ func (c *modelCache) get(ctx context.Context, kind string, refresh bool, probe f
 
 func (c *modelCache) getWithBackoff(ctx context.Context, key string, refresh bool, backoff time.Duration, probe func(context.Context) (*ModelInfo, bool)) (*ModelInfo, error) {
 	c.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]*modelMark)
-	}
+	ensureMap(&c.entries)
 	mk := c.entries[key]
 	if mk == nil {
 		mk = &modelMark{}
@@ -436,12 +434,7 @@ func unionEfforts(models []ModelOpt) []string {
 	return out
 }
 
-// codexModelList asks a short-lived `codex app-server` for its models.
-func codexModelList(ctx context.Context, bin string) []ModelOpt {
-	models, _ := codexModelListWithDefault(ctx, bin)
-	return models
-}
-
+// codexModelListWithDefault asks a short-lived `codex app-server` for its models.
 func codexModelListWithDefault(ctx context.Context, bin string) ([]ModelOpt, string) {
 	raw, err := codexOnce(ctx, bin, "model/list", map[string]any{})
 	if err != nil {

@@ -26,8 +26,8 @@ var cliCommands = map[string]func([]string) error{
 	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "report": cliReport,
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"search": cliSearch, "ledger": cliLedger, "help": cliHelp,
-	"topic": cliTopic,
-	"task":  cliTask, "timer": cliTimer, "watch": cliWatch, "thread": cliThread, "say": cliSay, "hook": cliHook, "pair": cliPair, "wb": cliWB,
+	"topic": cliTopic, "outbox-gc": cliOutboxGC,
+	"task": cliTask, "timer": cliTimer, "watch": cliWatch, "thread": cliThread, "say": cliSay, "hook": cliHook, "pair": cliPair, "wb": cliWB,
 	"kb":       cliKB,
 	"worktree": cliWorktree, "command-family": cliCommandFamily,
 }
@@ -52,12 +52,7 @@ func runCLI(cmd string, args []string) {
 }
 
 func cliCall(method, path string, body any) ([]byte, error) {
-	var rd io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		rd = bytes.NewReader(b)
-	}
-	return cliDo(method, path, rd, -1, "application/json", 30*time.Second)
+	return cliCallTimeout(method, path, body, 30*time.Second)
 }
 
 // cliCallTimeout is cliCall with an explicit deadline. A graceful stop can
@@ -244,7 +239,36 @@ func cliConnect(req *http.Request, hub, local string, dialGuard func() bool) (*h
 }
 
 // cliTarget finds the paired hub, or the hub on this machine.
+// When DUOMU_CALLER_TOKEN is present in the environment (injected into managed
+// workers and the Router), it is used directly instead of reading the hub
+// master token or node token from disk.
 func cliTarget() (base, token string, err error) {
+	if callerTok, ok := lookupDuomuEnv("CALLER_TOKEN"); ok {
+		if hubURL, hasHub := lookupDuomuEnv("HUB_URL"); hasHub {
+			a := strings.TrimSpace(hubURL)
+			if !strings.Contains(a, "://") {
+				a = "http://" + a
+			}
+			return strings.TrimRight(a, "/"), callerTok, nil
+		}
+		home, _ := os.UserHomeDir()
+		dir, err := resolveDataDir(home)
+		if err != nil {
+			return "", "", err
+		}
+		if c, ok := loadNodeConfigFrom(dir); ok && strings.TrimSpace(c.Hub) != "" {
+			return strings.TrimRight(strings.TrimSpace(c.Hub), "/"), callerTok, nil
+		}
+		addr, err := os.ReadFile(filepath.Join(dir, "addr"))
+		if err != nil {
+			return "", "", fmt.Errorf("duomu server is not running (no %s/addr)", dir)
+		}
+		a := strings.TrimSpace(string(addr))
+		if !strings.Contains(a, "://") {
+			a = "http://" + a
+		}
+		return strings.TrimRight(a, "/"), callerTok, nil
+	}
 	home, _ := os.UserHomeDir()
 	dir, err := resolveDataDir(home)
 	if err != nil {

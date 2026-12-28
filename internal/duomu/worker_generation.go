@@ -18,9 +18,7 @@ func (sp *Super) registerWorkerSpawnLocked(w *Worker, cancel context.CancelFunc)
 	if sp == nil || w == nil || w.Name == "" || cancel == nil {
 		return
 	}
-	if sp.workerSpawnCancels == nil {
-		sp.workerSpawnCancels = map[string]workerSpawnHandle{}
-	}
+	ensureMap(&sp.workerSpawnCancels)
 	sp.workerSpawnCancels[w.Name] = workerSpawnHandle{w: w, cancel: cancel}
 }
 
@@ -138,9 +136,7 @@ func (sp *Super) filterTickLiveLocked(observed, settled map[string]*Worker, live
 			}
 			delete(filtered, name)
 			if !staleEnded {
-				if unconfirmed == nil {
-					unconfirmed = map[string]bool{}
-				}
+				ensureMap(&unconfirmed)
 				unconfirmed[name] = true
 			}
 		}
@@ -148,9 +144,7 @@ func (sp *Super) filterTickLiveLocked(observed, settled map[string]*Worker, live
 	for name, cur := range sp.st.Workers {
 		if sp.isPendingStartingRecoveryLocked(cur) ||
 			(settled != nil && !cur.Ended && !cur.Stopped && cur.Status != "failed" && settled[name] != cur && filtered[name].Pane == "") {
-			if unconfirmed == nil {
-				unconfirmed = map[string]bool{}
-			}
+			ensureMap(&unconfirmed)
 			unconfirmed[name] = true
 		}
 	}
@@ -266,12 +260,6 @@ func (sp *Super) nameTakenLocked(n string, liveNames map[string]bool) bool {
 	w := sp.st.Workers[n]
 	return (w != nil && (!w.Ended || w.stopping || w.launching || w.launchCleanupPending() || w.BotAgentRetiring)) ||
 		liveNames[n] || sp.s.herdr.hasName(n) || n == routerName || n == sp.routerAgentLocked()
-}
-
-func (sp *Super) workerByPane(pane string) string {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	return sp.workerByPaneLocked(pane)
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {

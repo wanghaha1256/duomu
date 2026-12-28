@@ -4,20 +4,23 @@ import "encoding/json"
 
 // Error codes. Extensions may add their own for their methods.
 const (
-	ErrNotInitialized = "not_initialized"
-	ErrUnknownMethod  = "unknown_method"
-	ErrWrongProtocol  = "wrong_protocol"
-	ErrNoContribution = "no_contribution"
-	ErrInvalidParams  = "invalid_params"
-	ErrTimeout        = "timeout"
-	ErrClosed         = "closed"
-	ErrInternal       = "internal"
-	ErrNotReady       = "not_ready" // channel.send: the connector is starting
-	ErrNotSignedIn    = "not_signed_in"
-	ErrCannotSend     = "cannot_send"
-	ErrHubUnavailable = "hub_unavailable"
-	ErrNotRunning     = "not_running" // the extension's program isn't up (the process side answers)
-	ErrUncertain      = "uncertain"   // channel.send: it may have gone out; never sent again
+	ErrNotInitialized    = "not_initialized"
+	ErrUnknownMethod     = "unknown_method"
+	ErrWrongProtocol     = "wrong_protocol"
+	ErrNoContribution    = "no_contribution"
+	ErrInvalidParams     = "invalid_params"
+	ErrTimeout           = "timeout"
+	ErrClosed            = "closed"
+	ErrInternal          = "internal"
+	ErrNotReady          = "not_ready" // channel.send: the connector is starting
+	ErrNotSignedIn       = "not_signed_in"
+	ErrCannotSend        = "cannot_send"
+	ErrHubUnavailable    = "hub_unavailable"
+	ErrNotRunning        = "not_running"        // the extension's program isn't up (the process side answers)
+	ErrUncertain         = "uncertain"          // channel.send: it may have gone out; never sent again
+	ErrMessageRecalled   = "message_recalled"   // authoritative: message was recalled or removed on source platform
+	ErrMessageNotFound   = "message_not_found"  // authoritative: message does not exist or was no-trace removed
+	ErrMessageUnreadable = "message_unreadable" // authoritative: message cannot be read or is outside this chat
 )
 
 // Methods the host calls.
@@ -71,9 +74,10 @@ type ExtensionInfo struct {
 }
 
 type InitializeResult struct {
-	Protocol int    `json:"protocol"`
-	ID       string `json:"id"`
-	Version  string `json:"version"`
+	Protocol     int      `json:"protocol"`
+	ID           string   `json:"id"`
+	Version      string   `json:"version"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Contribution names the connector a call is about.
@@ -277,9 +281,11 @@ type Message struct {
 	At          string           `json:"at,omitempty"`
 	Quote       string           `json:"quote,omitempty"`
 	Forward     string           `json:"forward,omitempty"`
-	Thread      string           `json:"thread,omitempty"`
-	Context     []ContextMessage `json:"context,omitempty"`
-	Images      []Blob           `json:"images,omitempty"`
+	Thread             string           `json:"thread,omitempty"`
+	Context            []ContextMessage `json:"context,omitempty"`
+	ContextHasMore     bool             `json:"context_has_more,omitempty"`
+	ContextUnavailable bool             `json:"context_unavailable,omitempty"`
+	Images             []Blob           `json:"images,omitempty"`
 	Files       []Blob           `json:"files,omitempty"`
 	MediaRefs   []MediaRef       `json:"media_refs,omitempty"`
 	Unsupported []string         `json:"unsupported,omitempty"`
@@ -694,11 +700,20 @@ const MReadState = "connector.read.state"
 // MReadMark marks chats read in the chat app.
 const MReadMark = "connector.read.mark"
 
+// ReadTarget pins connector.read.mark for one chat to the source boundary
+// known when the user acted, so messages arriving afterward are not marked read.
+type ReadTarget struct {
+	Account  string `json:"account,omitempty"`
+	Position *int64 `json:"position,omitempty"`
+	MaxBadge *int64 `json:"max_badge,omitempty"`
+}
+
 // ReadChats is the params of connector.read.state and connector.read.mark.
 type ReadChats struct {
-	Contribution string         `json:"contribution,omitempty"`
-	Chats        []string       `json:"chats"`
-	MaxUnread    map[string]int `json:"max_unread,omitempty"` // mark only: skip chats with more unread messages
+	Contribution string                `json:"contribution,omitempty"`
+	Chats        []string              `json:"chats"`
+	MaxUnread    map[string]int        `json:"max_unread,omitempty"` // mark only: skip chats with more unread messages
+	Targets      map[string]ReadTarget `json:"targets,omitempty"`    // mark only: cap write-back to click-time position
 }
 
 // MReadThrough marks only the messages up to a verified position in a chat.
@@ -738,8 +753,12 @@ type ChatRead struct {
 	TopicGroup *bool `json:"topic_group,omitempty"`
 }
 
-// ReadMarked is connector.read.mark's result: the chats marked, and why the others weren't.
+// ReadMarked is connector.read.mark's result: the chats marked, any chats
+// intentionally skipped as local-only (e.g. topic groups), why the rest
+// failed, and the source boundaries sampled during the call.
 type ReadMarked struct {
-	Marked []string          `json:"marked"`
-	Failed map[string]string `json:"failed,omitempty"`
+	Marked     []string                      `json:"marked"`
+	Skipped    map[string]string             `json:"skipped,omitempty"`
+	Failed     map[string]string             `json:"failed,omitempty"`
+	Boundaries map[string]*InboxReadBoundary `json:"boundaries,omitempty"`
 }

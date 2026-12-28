@@ -73,6 +73,7 @@ type routerFallbackRuntime struct {
 	RecoveryEntryID           string                         `json:"recovery_entry_id,omitempty"`
 	Cooldowns                 map[string]routerCooldownEntry `json:"cooldowns,omitempty"`
 	PreservedWorkspaces       map[string]string              `json:"preserved_workspaces,omitempty"`
+	RetiredRecoveryPanes      map[string]retiredRecoveryPane `json:"retired_recovery_panes,omitempty"`
 	Intent                    *routerSwitchIntent            `json:"intent,omitempty"`
 	PendingTail               *coldSwitchTailRef             `json:"pending_tail,omitempty"`
 }
@@ -97,15 +98,6 @@ func (sp *Super) loadRouterFallback() error {
 	return sp.ensureRouterHubIDLocked()
 }
 
-func writeRouterFallback(tx *sql.Tx, state routerFallbackRuntime) error {
-	data, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routerFallbackKey, string(data))
-	return err
-}
-
 func (sp *Super) saveRouterFallbackLocked() error {
 	return sp.commitRouterFallbackLocked(sp.routerFallback)
 }
@@ -116,7 +108,7 @@ func (sp *Super) commitRouterFallbackLocked(state routerFallbackRuntime) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := writeRouterFallback(tx, state); err != nil {
+	if err := writeRouterProgressKV(tx, routerFallbackKey, state); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -131,7 +123,16 @@ func (sp *Super) publishRouterFallbackLocked(next routerFallbackRuntime) {
 	if sp.routerFallback.Phase != next.Phase || sp.routerFallback.SwitchGen != next.SwitchGen {
 		sp.invalidateRouterPrimaryProbeLocked()
 	}
+	old := sp.routerFallback.Intent
 	sp.routerFallback = next
+	if old != nil && old.NewCallerID != "" &&
+		(next.Intent == nil || next.Intent.NewCallerID != old.NewCallerID || next.Intent.State == coldSwitchInterrupted) {
+		// Dropping an anchor must release a reserved credential. A Router
+		// already published owns its credential independently of the intent.
+		sp.revokeRouterCallerTokensLocked(func(rec routerCallerTokenRecord) bool {
+			return rec.ID == old.NewCallerID && !rec.Active && rec.GraceUntil.IsZero()
+		})
+	}
 }
 
 func (sp *Super) effectiveRouterSettingsLocked() routerTargetRef {

@@ -60,9 +60,7 @@ func (s *Server) kbReaderLinks(conv string, msg *InboxMsg) map[string]string {
 		if !ok || !kbReadableLarkDocument(ref) {
 			return
 		}
-		if links == nil {
-			links = map[string]string{}
-		}
+		ensureMap(&links)
 		links[ref.canonical] = strconv.FormatInt(expiry, 10) + "." + s.kbReaderLinkSig(conv, msg.ID, ref.canonical, expiry)
 	}
 	var walkNodes func([]extproto.MessageNode)
@@ -195,12 +193,7 @@ func kbDocumentReaderCandidates(ctx context.Context, db *sql.DB, objectID, src s
 		return nil, nil
 	}
 
-	args := make([]any, 0, len(chatRefs)+2)
-	args = append(args, src)
-	for _, r := range chatRefs {
-		args = append(args, r)
-	}
-	args = append(args, ref.token)
+	args := append([]any{src}, idsToAny(chatRefs, ref.token)...)
 	rows, err := db.QueryContext(ctx, `SELECT payload_json FROM kb_outbox
 		WHERE source=? AND ref IN (`+placeholders(len(chatRefs))+`)
 			AND `+storedOutboxClause+` AND instr(payload_json, ?)>0

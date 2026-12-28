@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,6 +253,163 @@ func TestLarkPromptTuning(t *testing.T) {
 	}
 }
 
+func TestLarkGuardContextHintByMode(t *testing.T) {
+	const wantPrefix = "如需查看本会话更早历史（受限范围最多 2 页 / 7 天），运行 `"
+
+	for _, tc := range []struct {
+		name      string
+		actor     string
+		mode      string
+		anchorID  string
+		memberIDs []string
+		tr        *Trigger
+		wantHint  bool
+		wantShow  string
+	}{
+		{
+			name:     "restricted_single",
+			actor:    larkMember,
+			mode:     larkRestricted,
+			anchorID: "t-rest",
+			wantHint: true,
+			wantShow: "需要取回长正文时，只用 `duomu show t-rest` 读取当前事件。\n",
+		},
+		{
+			name:      "restricted_coalesced",
+			actor:     larkMember,
+			mode:      larkRestricted,
+			anchorID:  "t-anchor",
+			memberIDs: []string{"t-m1", "t-anchor"},
+			wantHint:  true,
+			wantShow:  "需要取回长正文时，只用 `duomu show <事件ID>` 读取本轮事件（t-m1 / t-anchor）。\n",
+		},
+		{
+			name:     "allowed_single",
+			actor:    larkMember,
+			mode:     larkAllowed,
+			anchorID: "t-allow",
+			wantHint: true,
+			wantShow: "需要取回长正文时，只用 `duomu show t-allow` 读取当前事件。\n",
+		},
+		{
+			name:     "owner_unchanged",
+			actor:    larkOwner,
+			mode:     larkOwner,
+			anchorID: "t-owner",
+			wantHint: false,
+		},
+		{
+			name:     "restricted_doc_comment_excluded",
+			actor:    larkMember,
+			mode:     larkRestricted,
+			anchorID: "t-doc-rest",
+			tr: &Trigger{
+				ID:          "t-doc-rest",
+				Source:      larkSource,
+				Thread:      "ext:larkx:doc:abc",
+				LarkRequest: &larkRequest{Actor: larkMember, Doc: &larkDocReplyRoute{Comment: "c1", Reply: "r1"}},
+			},
+			wantHint: false,
+			wantShow: "需要取回长正文时，只用 `duomu show t-doc-rest` 读取当前事件。\n",
+		},
+		{
+			name:     "allowed_doc_comment_excluded",
+			actor:    larkMember,
+			mode:     larkAllowed,
+			anchorID: "t-doc-allow",
+			tr: &Trigger{
+				ID:          "t-doc-allow",
+				Source:      larkSource,
+				Thread:      "ext:larkx:doc:abc",
+				LarkRequest: &larkRequest{Actor: larkMember, Doc: &larkDocReplyRoute{Comment: "c1", Reply: "r1"}},
+			},
+			wantHint: false,
+			wantShow: "需要取回长正文时，只用 `duomu show t-doc-allow` 读取当前事件。\n",
+		},
+		{
+			name:     "restricted_watch_doc_excluded",
+			actor:    larkMember,
+			mode:     larkRestricted,
+			anchorID: "t-doc-watch",
+			tr: &Trigger{
+				ID:                  "t-doc-watch",
+				Source:              watchSource,
+				WatchOriginSource:   larkSource,
+				WatchOriginThread:   "ext:larkx:doc:abc",
+				WatchOriginChatKind: "doc",
+			},
+			wantHint: false,
+			wantShow: "需要取回长正文时，只用 `duomu show t-doc-watch` 读取当前事件。\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b strings.Builder
+			d := larkDelivery{actor: tc.actor, mode: tc.mode}
+			tr := tc.tr
+			if tr == nil {
+				tr = &Trigger{ID: tc.anchorID, Source: larkSource, Thread: "ext:larkx:chat1"}
+			}
+			d.writePromptForAnchor(&b, tr, tc.anchorID, tc.memberIDs, routerName, "duomu")
+			prompt := b.String()
+			wantLine := wantPrefix + "duomu context --re " + tc.anchorID + "`。\n"
+			if tc.wantShow != "" && !strings.Contains(prompt, tc.wantShow) {
+				t.Fatalf("mode=%s missing expected show line %q:\n%s", tc.mode, tc.wantShow, prompt)
+			}
+			if tc.wantHint {
+				if !strings.Contains(prompt, tc.wantShow+wantLine) {
+					t.Fatalf("mode=%s missing expected show+context block:\nwant:\n%s%s\ngot:\n%s",
+						tc.mode, tc.wantShow, wantLine, prompt)
+				}
+			} else {
+				if strings.Contains(prompt, wantPrefix) || strings.Contains(prompt, "context --re") {
+					t.Fatalf("%s prompt must not include context --re hint:\n%s", tc.name, prompt)
+				}
+			}
+		})
+	}
+
+	t.Run("doc_conv_resolved_via_larkDeliveryLocked_excludes_context_hint", func(t *testing.T) {
+		sp, h, _ := newExtTestHub(t)
+		docSource := extproto.LarkDocSource{Account: "acct1", Token: "dox1", Type: 22}
+		docWatch := larkDocWatch{Target: extproto.LarkDocTarget{Token: "dox1", Type: 22, Kind: "docx"}}
+		docConv := InboxConv{
+			ID:     convID(larkxID, "doc:dox1"),
+			Ext:    larkxID,
+			Chat:   "doc:dox1",
+			Name:   "需求评审文档",
+			Kind:   "doc",
+			Anyone: true,
+			Doc:    &docSource,
+			DocAI:  &docWatch,
+		}
+		seedContextConv(t, h, docConv)
+		docTr := &Trigger{
+			ID:     "t-doc-real",
+			Source: larkSource,
+			Thread: docConv.thread(),
+			LarkRequest: &larkRequest{
+				Actor:       larkMember,
+				PublicEpoch: docConv.LarkPublicEpoch,
+				Doc:         &larkDocReplyRoute{Source: docSource, Watch: docWatch, Comment: "c1", Reply: "r1"},
+			},
+			Text: "请帮我确认文档第 2 节",
+		}
+		sp.mu.Lock()
+		d, ok := sp.larkDeliveryLocked(docTr)
+		sp.mu.Unlock()
+		if !ok || d.mode != larkRestricted || !d.isDoc {
+			t.Fatalf("larkDeliveryLocked(doc) = %+v, ok=%v; want restricted isDoc=true", d, ok)
+		}
+		prompt := sp.deliveryPrompt(routerName, "duomu", []*Trigger{docTr}, d, false, 120)
+		if strings.Contains(prompt, wantPrefix) || strings.Contains(prompt, "context --re") {
+			t.Fatalf("real doc delivery prompt must not emit context --re:\n%s", prompt)
+		}
+		if !strings.Contains(prompt, "需要取回长正文时，只用 `duomu show t-doc-real` 读取当前事件。") {
+			t.Fatalf("real doc delivery prompt lost show instruction:\n%s", prompt)
+		}
+	})
+}
+
 func TestLarkCredentialPatterns(t *testing.T) {
 	for _, secret := range []string{
 		"sk-" + strings.Repeat("Ab9", 13), "ghp_" + strings.Repeat("t6Z", 12),
@@ -385,4 +543,276 @@ func TestLarkInboxReplyChecksBeforeKeepingFiles(t *testing.T) {
 	if len(sent) != 1 || sent[0]["text"] != out.Text || sent[0]["files"] != float64(0) {
 		t.Fatal("the extension did not receive the link in place of the file")
 	}
+}
+
+func TestLarkRevokeCancelsQueuedScopedDraftImmediately(t *testing.T) {
+	newScopedFixture := func(t *testing.T) (*Super, *extHost, InboxConv, *inboxDraft, *Trigger) {
+		t.Helper()
+		sp, h, _ := newExtTestHub(t)
+		m := &ExtManifest{ID: larkxID}
+		c, _, err := h.fileIncoming(m, incomingMsg{Chat: "pub-draft", ChatKind: chatGroup, ID: "seed", At: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/inbox/conv", strings.NewReader(`{"id":"`+c.ID+`","on":true,"anyone":true}`))
+		sp.s.inboxSetConv(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("enable public access: %d %s", w.Code, w.Body)
+		}
+		updated, ok := h.store.conv(c.ID)
+		if !ok || !updated.larkPublic() {
+			t.Fatalf("expected public lark conv, got %+v", updated)
+		}
+		authScope := &draftAuthScope{
+			CallerTier:     uint8(callerTierScopedExt),
+			Conv:           updated.ID,
+			Thread:         updated.thread(),
+			MinTime:        updated.LarkPublicOpenedAt,
+			HasPublicEpoch: true,
+			PublicEpoch:    updated.LarkPublicEpoch,
+		}
+		d, err := h.queueActionDraft(updated.ID, "Duomu", routerName, "请起草回复", nil, authScope, "")
+		if err != nil {
+			t.Fatalf("queueActionDraft: %v", err)
+		}
+		sp.mu.Lock()
+		trig, err := sp.deliveryTriggerLocked(d.triggerID)
+		sp.mu.Unlock()
+		if err != nil || trig == nil || trig.Status != "queued" {
+			t.Fatalf("queued draft trigger = %+v %v", trig, err)
+		}
+		return sp, h, updated, d, trig
+	}
+
+	revokePublic := func(t *testing.T, sp *Super, convID string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/inbox/conv", strings.NewReader(`{"id":"`+convID+`","anyone":false}`))
+		sp.s.inboxSetConv(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("revoke public access: %d %s", w.Code, w.Body)
+		}
+	}
+
+	assertAuthCanceled := func(t *testing.T, sp *Super, h *extHost, draftID, trigID string) {
+		t.Helper()
+		sp.mu.Lock()
+		trig, err := sp.deliveryTriggerLocked(trigID)
+		sp.mu.Unlock()
+		if err != nil || trig == nil || trig.Status != "ignored" || len(trig.Targets) != 0 {
+			t.Fatalf("canceled draft trigger = %+v %v, want ignored with no targets", trig, err)
+		}
+		got, err := h.lookupDraft(draftID)
+		if err != nil || got == nil {
+			t.Fatalf("lookupDraft: %+v %v", got, err)
+		}
+		if got.Status != "error" || got.Error != draftAuthCanceled || got.WaitFor != "" {
+			t.Fatalf("settled draft = %+v, want status=error error=%q", got, draftAuthCanceled)
+		}
+		if got.Error == draftExpired {
+			t.Fatalf("revoked draft must not report timeout error %q", draftExpired)
+		}
+		var persistedStatus string
+		if err := sp.db.QueryRow(`SELECT status FROM inbox_drafts WHERE id=?`, draftID).Scan(&persistedStatus); err != nil || persistedStatus != "error" {
+			t.Fatalf("persisted inbox_drafts status = %q, %v", persistedStatus, err)
+		}
+	}
+
+	t.Run("tick_settles_immediately", func(t *testing.T) {
+		sp, h, c, d, trig := newScopedFixture(t)
+		f := newFakeHerdr(t)
+		sp.s.herdr.local.conn.dial = f.dial
+		f.add("router-test", "router", routerName, "claude", sp.routerDir())
+
+		revokePublic(t, sp, c.ID)
+		sp.tick(t.Context())
+		assertAuthCanceled(t, sp, h, d.ID, trig.ID)
+	})
+
+	t.Run("prepareDelivery_settles_immediately", func(t *testing.T) {
+		sp, h, c, d, trig := newScopedFixture(t)
+		revokePublic(t, sp, c.ID)
+
+		if _, _, _, ready := sp.prepareDelivery(routerName, "fake-pane", []*Trigger{trig}); ready {
+			t.Fatal("revoked scoped draft must not be prepared for delivery")
+		}
+		assertAuthCanceled(t, sp, h, d.ID, trig.ID)
+	})
+
+	t.Run("advanceActionDrafts_recovers_if_trigger_ignored_before_settlement", func(t *testing.T) {
+		sp, h, _, d, trig := newScopedFixture(t)
+
+		// Simulate crash/direct call where cancelLarkDeliveryLocked persisted
+		// trigger status=ignored before completeDraft ran.
+		sp.mu.Lock()
+		canceledID := sp.cancelLarkDeliveryLocked(trig)
+		sp.mu.Unlock()
+		if canceledID != d.ID {
+			t.Fatalf("cancelLarkDeliveryLocked returned %q, want %q", canceledID, d.ID)
+		}
+
+		// Even if advanceActionDrafts runs after draftTimeout, it settles with
+		// draftAuthCanceled instead of misclassifying as draftExpired.
+		h.advanceActionDrafts(d.CreatedAt.Add(draftTimeout + time.Second))
+		assertAuthCanceled(t, sp, h, d.ID, trig.ID)
+	})
+
+	t.Run("unscoped_human_draft_stays_pending_when_public_revoked", func(t *testing.T) {
+		sp, h, c, _, _ := newScopedFixture(t)
+		f := newFakeHerdr(t)
+		sp.s.herdr.local.conn.dial = f.dial
+		f.add("router-test", "router", routerName, "claude", sp.routerDir())
+
+		humanDraft, err := h.queueActionDraft(c.ID, "Duomu", routerName, "人类收件箱草稿", nil, nil, "")
+		if err != nil {
+			t.Fatalf("queueActionDraft human: %v", err)
+		}
+		revokePublic(t, sp, c.ID)
+		sp.mu.Lock()
+		humanTrig, err := sp.deliveryTriggerLocked(humanDraft.triggerID)
+		_, ok := sp.larkDeliveryLockedWithSnapshot(humanTrig, nil)
+		sp.mu.Unlock()
+		if err != nil || humanTrig == nil || !ok {
+			t.Fatalf("unscoped draft must stay allowed after public revoke: trig=%+v ok=%v err=%v", humanTrig, ok, err)
+		}
+		got, err := h.lookupDraft(humanDraft.ID)
+		if err != nil || got == nil || got.Status != "pending" {
+			t.Fatalf("unscoped draft = %+v %v, want pending", got, err)
+		}
+	})
+
+	t.Run("worker_stop_ignored_reopen_db_does_not_misclassify_as_auth_revoked", func(t *testing.T) {
+		sp, h, c, _, _ := newScopedFixture(t)
+		authScope := &draftAuthScope{
+			CallerTier:     uint8(callerTierScopedExt),
+			Conv:           c.ID,
+			Thread:         c.thread(),
+			MinTime:        c.LarkPublicOpenedAt,
+			HasPublicEpoch: true,
+			PublicEpoch:    c.LarkPublicEpoch,
+		}
+		d, err := h.queueActionDraft(c.ID, "scoped-worker", "scoped-worker", "请起草回复", nil, authScope, "")
+		if err != nil {
+			t.Fatalf("queueActionDraft: %v", err)
+		}
+		sp.mu.Lock()
+		trig, err := sp.deliveryTriggerLocked(d.triggerID)
+		if err != nil || trig == nil {
+			sp.mu.Unlock()
+			t.Fatalf("deliveryTriggerLocked: %+v %v", trig, err)
+		}
+		// Stopping the targeted worker leaves status=ignored without CancelReason,
+		// while conversation authorization remains valid.
+		if !sp.updateDeliveryLocked([]*Trigger{trig}, nil, func(tr *Trigger) {
+			tr.cancelWorkerDelivery("scoped-worker")
+		}) {
+			sp.mu.Unlock()
+			t.Fatal("failed to persist worker-stopped trigger cancellation")
+		}
+		sp.mu.Unlock()
+
+		reopened := reopenDraftHub(t, sp)
+		reopened.s.ext.advanceActionDrafts(d.CreatedAt.Add(time.Second))
+		got, err := reopened.s.ext.lookupDraft(d.ID)
+		if err != nil || got == nil {
+			t.Fatalf("lookupDraft after reopen: %+v %v", got, err)
+		}
+		if got.Status != "pending" || got.Error == draftAuthCanceled {
+			t.Fatalf("worker-stopped ignored trigger after reopen must not be misclassified as auth revoked: %+v", got)
+		}
+
+		// Once draftTimeout elapses it expires normally rather than claiming auth revocation.
+		reopened.s.ext.advanceActionDrafts(d.CreatedAt.Add(draftTimeout + time.Second))
+		expired, err := reopened.s.ext.lookupDraft(d.ID)
+		if err != nil || expired == nil || expired.Status != "error" || expired.Error != draftExpired {
+			t.Fatalf("worker-stopped draft after timeout = %+v %v, want error=%q", expired, err, draftExpired)
+		}
+	})
+
+	t.Run("real_revoke_reopen_db_settles_as_auth_canceled", func(t *testing.T) {
+		sp, _, c, d, trig := newScopedFixture(t)
+		revokePublic(t, sp, c.ID)
+
+		// Persist cancelLarkDeliveryLocked without completeDraft (simulating crash before settlement).
+		sp.mu.Lock()
+		canceledID := sp.cancelLarkDeliveryLocked(trig)
+		sp.mu.Unlock()
+		if canceledID != d.ID {
+			t.Fatalf("cancelLarkDeliveryLocked returned %q, want %q", canceledID, d.ID)
+		}
+
+		reopened := reopenDraftHub(t, sp)
+		reopened.s.ext.advanceActionDrafts(d.CreatedAt.Add(time.Second))
+		assertAuthCanceled(t, reopened, reopened.s.ext, d.ID, trig.ID)
+	})
+}
+
+func TestLarkDraftTriggerRevokedConcurrentRace(t *testing.T) {
+	sp, h, _ := newExtTestHub(t)
+	m := &ExtManifest{ID: larkxID}
+	c, _, err := h.fileIncoming(m, incomingMsg{Chat: "race-draft", ChatKind: chatGroup, ID: "seed", At: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/inbox/conv", strings.NewReader(`{"id":"`+c.ID+`","on":true,"anyone":true}`))
+	sp.s.inboxSetConv(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable public access: %d %s", w.Code, w.Body)
+	}
+	updated, ok := h.store.conv(c.ID)
+	if !ok {
+		t.Fatal("missing conv")
+	}
+	authScope := &draftAuthScope{
+		CallerTier:     uint8(callerTierScopedExt),
+		Conv:           updated.ID,
+		Thread:         updated.thread(),
+		MinTime:        updated.LarkPublicOpenedAt,
+		HasPublicEpoch: true,
+		PublicEpoch:    updated.LarkPublicEpoch,
+	}
+	d, err := h.queueActionDraft(updated.ID, "Duomu", routerName, "并发检查草稿", nil, authScope, "")
+	if err != nil {
+		t.Fatalf("queueActionDraft: %v", err)
+	}
+	sp.mu.Lock()
+	trig, err := sp.deliveryTriggerLocked(d.triggerID)
+	sp.mu.Unlock()
+	if err != nil || trig == nil {
+		t.Fatalf("deliveryTriggerLocked: %+v %v", trig, err)
+	}
+
+	const iters = 150
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			if _, err := h.draftTriggerRevoked(trig.ID); err != nil {
+				t.Errorf("draftTriggerRevoked: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			sp.mu.Lock()
+			if i%2 == 0 {
+				sp.updateDeliveryLocked([]*Trigger{trig}, nil, func(tr *Trigger) {
+					tr.Status = "queued"
+					tr.Deliveries = map[string]deliveryAttempt{routerName: {Pane: "pane-race"}}
+				})
+			} else {
+				sp.updateDeliveryLocked([]*Trigger{trig}, nil, func(tr *Trigger) {
+					tr.Status = "queued"
+					tr.Deliveries = nil
+				})
+			}
+			sp.mu.Unlock()
+		}
+	}()
+	wg.Wait()
 }

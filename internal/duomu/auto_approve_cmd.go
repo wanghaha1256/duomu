@@ -154,12 +154,16 @@ func isTrustHeading(h string) bool {
 
 func isLoginHeading(h string) bool {
 	switch h {
-	case "select login method:", "select authentication method:", "login", "log in", "sign in":
+	case "select login method:", "select authentication method:", "login", "log in", "sign in",
+		"choose how you want to use codex", "choose how you want to use codex.",
+		"how would you like to authenticate?", "sign in another way":
 		return true
 	}
 	return strings.HasPrefix(h, "login ") || strings.HasPrefix(h, "log in ") ||
-		strings.HasPrefix(h, "sign in ") || strings.HasPrefix(h, "oauth ") ||
-		strings.HasPrefix(h, "authentication ") || strings.HasPrefix(h, "authenticate ")
+		strings.HasPrefix(h, "sign in with ") || strings.HasPrefix(h, "oauth ") ||
+		strings.HasPrefix(h, "authentication ") || strings.HasPrefix(h, "authenticate ") ||
+		strings.HasPrefix(h, "welcome to codex") ||
+		strings.HasPrefix(h, "welcome to the antigravity cli")
 }
 
 func isAllowOnceChoice(c Choice) bool {
@@ -369,9 +373,7 @@ func (sp *Super) tryAutoDialog(ctx context.Context, pane, label string, w *Worke
 		sp.mu.Unlock()
 		return false
 	}
-	if sp.lastAutoApprove == nil {
-		sp.lastAutoApprove = map[string]autoApproveAttempt{}
-	}
+	ensureMap(&sp.lastAutoApprove)
 	cur := sp.lastAutoApprove[pane]
 	cur.sig, cur.inFlight, cur.approved = sig, true, false
 	sp.lastAutoApprove[pane] = cur
@@ -439,15 +441,11 @@ func (sp *Super) tryAutoDialog(ctx context.Context, pane, label string, w *Worke
 		}
 	}
 	sp.mu.Lock()
-	if sp.lastAutoApprove == nil {
-		sp.lastAutoApprove = map[string]autoApproveAttempt{}
-	}
+	ensureMap(&sp.lastAutoApprove)
 	done := sp.lastAutoApprove[pane]
 	done.sig, done.inFlight, done.approved = sig, false, true
 	sp.lastAutoApprove[pane] = done
-	if sp.lastAnswer == nil {
-		sp.lastAnswer = map[string]time.Time{}
-	}
+	ensureMap(&sp.lastAnswer)
 	sp.lastAnswer[pane] = now
 	_, machine := split(pane)
 	logInput := ActivityLogInput{
@@ -524,9 +522,7 @@ func (sp *Super) startAutoApproveOtherPanes(ctx context.Context, list []Agent, r
 		if prev.probing || prev.inFlight {
 			continue
 		}
-		if sp.lastAutoApprove == nil {
-			sp.lastAutoApprove = map[string]autoApproveAttempt{}
-		}
+		ensureMap(&sp.lastAutoApprove)
 		prev.probing = true
 		sp.lastAutoApprove[a.PaneID] = prev
 		targets = append(targets, a)

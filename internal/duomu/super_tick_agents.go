@@ -22,9 +22,10 @@ type tickAgentWorker struct {
 }
 
 type tickAgentSample struct {
-	ver       listVersion
-	sampledAt time.Time
-	cached    bool
+	ver             listVersion
+	sampledAt       time.Time
+	cached          bool
+	epoch, closeSeq uint64
 }
 
 func (prev tickAgentSample) sameOrOlder(next tickAgentSample) bool {
@@ -47,6 +48,7 @@ type tickAgentFence struct {
 
 type tickAgentFences struct {
 	routerMachine string
+	routerName    string
 	routerGen     uint64
 	machines      map[string]tickAgentFence
 }
@@ -55,14 +57,12 @@ type tickAgentFences struct {
 // retry is safer than incorporating an older worker/pane or retirement.
 func (sp *Super) tickAgentFencesLocked(observed map[string]*Worker) tickAgentFences {
 	f := tickAgentFences{
-		routerMachine: sp.routerOnLocked(), routerGen: sp.routerCacheGen,
+		routerMachine: sp.routerOnLocked(), routerName: sp.routerAgentLocked(), routerGen: sp.routerCacheGen,
 		machines: make(map[string]tickAgentFence),
 	}
 	for name, w := range observed {
 		m := f.machines[w.Machine]
-		if m.workers == nil {
-			m.workers = make(map[string]tickAgentWorker)
-		}
+		ensureMap(&m.workers)
 		// A pane can be bound while its worker is still starting. A list
 		// taken then cannot establish absence once the worker settles.
 		m.workers[name] = tickAgentWorker{
@@ -204,6 +204,7 @@ func (sp *Super) pollTickAgents(parent context.Context, started time.Time, fence
 			ver:       p.sampleVer,
 			sampledAt: p.sampledAt,
 			cached:    p.cached,
+			epoch:     p.fence.epoch, closeSeq: p.fence.closeSeq,
 		}
 		sampleStart := p.started
 		if !p.sampledAt.IsZero() && p.sampledAt.Before(sampleStart) {

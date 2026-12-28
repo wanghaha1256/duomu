@@ -1,5 +1,5 @@
 """Feishu conversations, read state and message actions."""
-import base64
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
@@ -7,6 +7,7 @@ from http import HTTPStatus
 
 import actions
 import forward_view
+import history
 import lark_inbox
 import message_view
 import richtext
@@ -22,11 +23,12 @@ TAG_BOT = "bot"  # chat_tags of a direct chat with a bot
 REQUEST_FRESH = 600  # seconds: an older message is history to Duomu, never a request
 WORKING_REACTION = "OnIt"  # the reaction a request gets when Duomu takes it: 「在做了」
 DOC_CHAT = "doc:"  # a document's comments are a chat of their own
-MEDIA_MOST = 20 << 20
 CHAT_TOPICS = 3  # Chat.ChatMode THREAD_V2: a topic group, whose unread count is new topics
 CHAT_STATE_TTL = 120  # seconds: refresh mute/fold/chat-mode state faster than display names
 AT_CHATS_TTL = 10.0  # seconds: share account-level unread @ snapshot across batches in one read sync
 READ_BATCH = 100
+MARK_READ_WORKERS = 4
+MARK_READ_429_WAITS = (0.5, 1.5)
 CHATTER_BATCH = 50
 CHAT_PROFILE_COOLDOWN = 45  # seconds after the gateway rate-limits a profile batch
 AT_ALL = "all"  # the user id of an @所有人
@@ -74,6 +76,16 @@ def chatter_translations(person):
     }
 
 
+def _is_rate_limited(exc):
+    cause = getattr(exc, "__cause__", None)
+    for err in (exc, cause):
+        resp = getattr(err, "response", None)
+        if getattr(resp, "status_code", None) == HTTPStatus.TOO_MANY_REQUESTS:
+            return True
+    msg = str(exc)
+    return "HTTP 429" in msg or "状态 429" in msg
+
+
 def unread_of(info):
     """A chat's unread count as Feishu's own list shows it: messages, or new topics in a topic group."""
     if info.get("chatMode") == CHAT_TOPICS:
@@ -100,6 +112,9 @@ class FeishuConversations:
         other = next((v for k, v in people.items() if k != self.me), None) or people.get(self.me)
         return other[1] if other else ""
 
+    def _gateway_api(self, client, method, params):
+        return lark_inbox.gateway_api(self, client, method, params)
+
     def _chatters(self, chat):
         with self._mu:
             client, names = self.client, self.names
@@ -107,7 +122,8 @@ class FeishuConversations:
             return {}
 
         def look():
-            reply = client.api("chats.PullChatChattersRequest", {"chatId": chat, "needChatters": True, "limit": 10}) or {}
+            reply = self._gateway_api(client, "chats.PullChatChattersRequest",
+                                      {"chatId": chat, "needChatters": True, "limit": 10}) or {}
             people = {}
             for uid, person in (reply.get("chatters") or {}).items():
                 kind = person.get("type")
@@ -117,6 +133,8 @@ class FeishuConversations:
                     picture_url(person.get("avatar") or {}), bot, chatter_translations(person),
                 )
                 names.put("user-i18n:" + uid, people[uid][3])
+                if kind is not None:
+                    names.put("sender_type:" + uid, 0 if person.get("isAnonymous") else kind)
             return people
 
         return names.get("chatters:" + chat, look) or {}
@@ -197,11 +215,14 @@ class FeishuConversations:
                 return set(res), token
 
             try:
-                ids = [str(i) for i in (client.api("messages.PullUnreadAtMessageIdsRequest", {}) or {}).get("messageIds") or []]
+                reply = self._gateway_api(client, "messages.PullUnreadAtMessageIdsRequest", {})
+                ids = [str(i) for i in reply.get("messageIds") or []]
                 with self._mu:
                     unknown = [i for i in ids if i not in self.msg_chat]
                 for i in range(0, len(unknown), READ_BATCH):
-                    got = (client.api("messages.PullMessagesByIdsRequest", {"messageIds": unknown[i:i + READ_BATCH]}) or {}).get("messages") or {}
+                    reply = self._gateway_api(client, "messages.PullMessagesByIdsRequest",
+                                              {"messageIds": unknown[i:i + READ_BATCH]})
+                    got = reply.get("messages") or {}
                     with self._mu:
                         for mid, m in got.items():
                             self.msg_chat[str(mid)] = str(m.get("chatId") or "")
@@ -242,32 +263,127 @@ class FeishuConversations:
         """
         return self._at_chats_snapshot()[0]
 
-    def mark_read(self, chats, max_unread=None):
-        """Marks chats read up to their last message, as opening them in Feishu does. Topic groups keep
-        a read position a topic at a time, so they are left alone. Answers (marked, {chat: why not})."""
-        marked, failed = [], {}
+    def mark_read_batch(self, chats, max_unread=None, targets=None, *, allow_unbounded=False):
+        """Marks chats read up to the click-time target position with bounded concurrency and
+        429 backoff. Chats lacking a click-time boundary stay local-only (skipped) unless
+        allow_unbounded=True (legacy explicit mark_read action). Returned boundaries always keep
+        their pre-write sample timestamp so stale tails cannot overwrite newer samples."""
+        marked_set, skipped, failed, boundaries = set(), {}, {}, {}
         max_unread = max_unread or {}
+        targets = targets or {}
+        sample = history.read_sample()
         infos = self.chats_now(chats)
+        to_write = []
+
+        def mark_tail(chat, info):
+            if chat in max_unread and unread_of(info) > max_unread[chat]:
+                failed[chat] = "会话有新的未读消息"
+            elif unread_of(info) == 0:
+                marked_set.add(chat)
+            elif info.get("lastMessagePosition") is None:
+                failed[chat] = "飞书没有返回会话末尾位置"
+            else:
+                last_pos = int(info["lastMessagePosition"])
+                to_write.append((chat, last_pos, last_pos))
+
+        seen = set()
         for chat in chats:
+            if chat in seen:
+                continue
+            seen.add(chat)
             info = infos.get(chat)
             if info is None:
                 failed[chat] = "飞书里没有这个会话"
-            elif info.get("chatMode") == CHAT_TOPICS:
-                failed[chat] = "话题群不支持"
-            elif chat in max_unread and unread_of(info) > max_unread[chat]:
-                failed[chat] = "会话有新的未读消息"
-            elif unread_of(info) == 0:
-                marked.append(chat)
-            else:
-                try:
+                continue
+            stream = "t" if info.get("chatMode") == CHAT_TOPICS else "m"
+            boundary = history.read_boundary(info, stream, self.me)
+            if boundary:
+                boundaries[chat] = {**boundary, **sample}
+            if info.get("chatMode") == CHAT_TOPICS:
+                skipped[chat] = "话题群不支持"
+            elif chat in targets and isinstance(targets[chat], dict) and (
+                targets[chat].get("position") is not None or targets[chat].get("max_badge") is not None
+            ):
+                target = targets[chat]
+                target_account = target.get("account") or ""
+                if target_account and target_account != self.me:
+                    failed[chat] = "飞书登录账号已变更"
+                elif target.get("position") is not None:
                     if info.get("lastMessagePosition") is None:
-                        raise ValueError("飞书没有返回会话末尾位置")
-                    self._write_read_position(lark_inbox.require_client(self), chat, int(info["lastMessagePosition"]))
-                except Exception as e:
-                    failed[chat] = str(e)[:200]
+                        failed[chat] = "飞书没有返回会话末尾位置"
+                    else:
+                        last_pos = int(info["lastMessagePosition"])
+                        write_pos = min(last_pos, int(target["position"]))
+                        read_pos = info.get("readPosition")
+                        if unread_of(info) == 0 or (read_pos is not None and int(read_pos) >= write_pos):
+                            marked_set.add(chat)
+                        else:
+                            to_write.append((chat, write_pos, last_pos))
+                elif boundary is not None and boundary["last_badge"] > int(target["max_badge"]):
+                    failed[chat] = "会话有新的未读消息"
                 else:
-                    marked.append(chat)
-        return marked, failed
+                    mark_tail(chat, info)
+            elif chat in max_unread or allow_unbounded:
+                mark_tail(chat, info)
+            else:
+                skipped[chat] = "缺少点击边界"
+
+        if to_write:
+            client = lark_inbox.require_client(self)
+
+            def write_one(item):
+                chat, pos, last_pos = item
+                try:
+                    self._write_read_position_with_retry(client, chat, pos)
+                except Exception as e:
+                    return chat, pos, last_pos, str(e)[:200]
+                return chat, pos, last_pos, None
+
+            if len(to_write) == 1:
+                results = [write_one(to_write[0])]
+            else:
+                workers = max(1, min(MARK_READ_WORKERS, len(to_write)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    results = list(pool.map(write_one, to_write))
+
+            for chat, pos, last_pos, err in results:
+                if err is not None:
+                    failed[chat] = err
+                else:
+                    marked_set.add(chat)
+                    if chat in boundaries:
+                        b = boundaries[chat]
+                        updated = {
+                            **b,
+                            "position": max(b["position"], pos),
+                        }
+                        if pos >= last_pos:
+                            updated["badge"] = b["last_badge"]
+                        boundaries[chat] = updated
+
+        marked = [chat for chat in dict.fromkeys(chats) if chat in marked_set]
+        if failed:
+            log.warning("mark_read: %d marked, %d skipped, %d failed: %s",
+                        len(marked), len(skipped), len(failed), failed)
+        return {"marked": marked, "skipped": skipped, "failed": failed, "boundaries": boundaries}
+
+    def mark_read(self, chats, max_unread=None):
+        """Marks chats read up to their last message, as opening them in Feishu does. Topic groups keep
+        a read position a topic at a time, so they are left alone. Answers (marked, {chat: why not})."""
+        res = self.mark_read_batch(chats, max_unread, allow_unbounded=True)
+        return res["marked"], {**res["skipped"], **res["failed"]}
+
+    def _write_read_position_with_retry(self, client, chat, position):
+        waits = MARK_READ_429_WAITS
+        for attempt in range(len(waits) + 1):
+            try:
+                self._write_read_position(client, chat, position)
+                return
+            except Exception as exc:
+                if attempt < len(waits) and _is_rate_limited(exc):
+                    time.sleep(waits[attempt])
+                    continue
+                raise
 
     def mark_read_through(self, chat, account, position):
         with self._mu:
@@ -290,19 +406,33 @@ class FeishuConversations:
         self.history.invalidate(chat)
         self.native_inbox.invalidate(chat)
 
+    def _lookup_chat_info(self, client, chat):
+        lark_client_cls = getattr(getattr(self.U, "client", None), "LarkClient", None)
+        if (lark_client_cls is not None
+                and getattr(type(client), "get_chat_info", None) is lark_client_cls.get_chat_info
+                and "get_chat_info" not in getattr(client, "__dict__", {})):
+            reply = self._gateway_api(client, "chats.PullChatsByIdsRequest", {"chatIds": [str(chat)]}) or {}
+            for _, info in (reply.get("chats") or {}).items():
+                return info
+            return None
+        return client.get_chat_info(chat)
+
     def chat_info(self, chat):
         """The chat as the signed-in person sees it (name, isRemind, chatMode…), refreshed every 2 minutes."""
-        if self.client is None:
+        client = self.client
+        if client is None:
             return {}
-        return self.names.get("chatinfo:" + chat, lambda: self.client.get_chat_info(chat)) or {}
+        return self.names.get("chatinfo:" + chat, lambda: self._lookup_chat_info(client, chat)) or {}
 
     def folded(self, chat):
         """The chat is in 折叠的会话: its feed card sits in a box (parentCardId). None when not known."""
-        if self.client is None:
+        client = self.client
+        if client is None:
             return None
 
         def look():
-            cards = (self.client.api("feed.PullFeedCardsByIdsRequest", {"cardIds": [chat]}) or {}).get("cards") or {}
+            reply = self._gateway_api(client, "feed.PullFeedCardsByIdsRequest", {"cardIds": [chat]}) or {}
+            cards = reply.get("cards") or {}
             card = cards.get(chat)
             return "" if card is None else ("folded" if int(card.get("parentCardId") or 0) else "open")
 
@@ -317,7 +447,8 @@ class FeishuConversations:
         for i in range(0, len(ids), READ_BATCH):
             batch = ids[i:i + READ_BATCH]
             try:
-                cards = (self.client.api("feed.PullFeedCardsByIdsRequest", {"cardIds": batch}) or {}).get("cards") or {}
+                reply = self._gateway_api(self.client, "feed.PullFeedCardsByIdsRequest", {"cardIds": batch})
+                cards = reply.get("cards") or {}
             except Exception as e:
                 log.warning("refresh folded (%d chats): %s", len(batch), e)
                 return
@@ -375,7 +506,7 @@ class FeishuConversations:
                     continue
                 names.put("user-i18n:" + uid, chatter_translations(person))
                 if "type" in person:
-                    names.put("sender_type:" + uid, person["type"])
+                    names.put("sender_type:" + uid, 0 if person.get("isAnonymous") else person["type"])
                 picture = picture_url(person.get("avatar") or {})
                 if picture or names.peek("pic:" + uid) is None:
                     names.put("pic:" + uid, picture)
@@ -391,13 +522,14 @@ class FeishuConversations:
                     return
             batch = want[i:i + CHATTER_BATCH]
             try:
-                result = client.api("chats.PullChatChattersByIDsRequest",
-                                    {"chatId": chat, "chatterIds": [int(uid) for uid in batch], "needChatters": True}) or {}
-                if result.get("status"):
-                    raise ValueError("gateway status %s" % result["status"])
+                result = self._gateway_api(client, "chats.PullChatChattersByIDsRequest", {
+                    "chatId": chat, "chatterIds": [int(uid) for uid in batch], "needChatters": True,
+                })
             except Exception as e:
                 log.warning("chat profiles in %s: %s", chat, e)
-                if getattr(getattr(e, "response", None), "status_code", None) == HTTPStatus.TOO_MANY_REQUESTS:
+                status = e.status if isinstance(e, lark_inbox.GatewayStatusError) else getattr(
+                    getattr(e, "response", None), "status_code", None)
+                if status == HTTPStatus.TOO_MANY_REQUESTS:
                     with self._mu:
                         if self.client is client:
                             self._chat_profiles_retry_at = time.monotonic() + CHAT_PROFILE_COOLDOWN
@@ -405,25 +537,26 @@ class FeishuConversations:
                 continue
             yield batch, {str(uid): person for uid, person in (result.get("chatters") or {}).items()}
 
-    def user_name(self, uid, chat):
-        if not uid or self.client is None:
-            return ""
-        return self.names.get("user:" + uid, lambda: self.client.get_user_name(uid, chat or self.self_chat or "0"))
+    def _lookup_user_name(self, client, uid, chat):
+        lark_client_cls = getattr(getattr(self.U, "client", None), "LarkClient", None)
+        if (lark_client_cls is not None
+                and getattr(type(client), "get_user_name", None) is lark_client_cls.get_user_name
+                and "get_user_name" not in getattr(client, "__dict__", {})):
+            pkt = self.U.builders.build_user_info_packet(str(uid), str(chat), self.U.ids.generate_long_request_id())
+            content = client._gateway_post(pkt)
+            resp_pkt = self.U.P.Packet()
+            resp_pkt.ParseFromString(content)
+            if resp_pkt.status:
+                raise ValueError("gateway status %s" % resp_pkt.status)
+            return self.U.builders.decode_user_info_response(content, client.auth.region.locale)
+        return client.get_user_name(uid, chat)
 
-    def _download(self, msg):
-        M, data, auth = self.U.media, msg.get("content_data") or {}, self.client.auth
-        key = message_view.resource_key(M, msg.get("msg_type", 0), data)
-        if not key:
-            return None
-        try:
-            url = M.message_resource_url(msg["msg_id"], key, msg["chat_id"], host=auth.region.file_host)
-            buf, mime = M.download(auth, url, max_bytes=MEDIA_MOST)
-        except Exception as e:
-            log.warning("download %s: %s", msg.get("msg_id"), e)
-            return None
-        name = data.get("name") or ""
-        return {"name": name, "mime": (mime or "application/octet-stream").split(";")[0],
-                "data": base64.b64encode(buf).decode()}
+    def user_name(self, uid, chat):
+        client = self.client
+        if not uid or client is None:
+            return ""
+        target_chat = chat or self.self_chat or "0"
+        return self.names.get("user:" + uid, lambda: self._lookup_user_name(client, uid, target_chat))
 
     def _record_own_cid(self, cid):
         with self._mu:
@@ -445,7 +578,8 @@ class FeishuConversations:
         if self.defer_group and msg.get("chat_type") != CHAT_P2P:
             return
         if (msg.get("msg_type") not in (richtext.MSG_POST, MSG_TEXT)
-                or msg.get("status") == self.U.L.entities.Message.MODIFIED):
+                or msg.get("status") == self.U.L.entities.Message.MODIFIED
+                or message_view.is_removed(self.U.L.entities.Message, msg)):
             return
         with self._mu:
             echo = bool(msg.get("cid")) and msg["cid"] in self.own_cids
@@ -454,7 +588,7 @@ class FeishuConversations:
         # Only what Duomu will take: not ignored by 来源策略, not this adapter's own post, not history.
         if self.ignored or echo or not at or time.time() - at > REQUEST_FRESH:
             return
-        text, mention, mentions = self._written_details(self.me, msg.get("content_data") or {})
+        text, mention, mentions = self._written_details(self.me, msg.get("content_data") or {}, allow_emoji_fetch=False)
         if self.other_trigger_enabled and richtext.mention_after_trigger(text, mentions, self.trigger):
             return
         if mention or is_request(text, self.trigger):
@@ -476,6 +610,12 @@ class FeishuConversations:
 
     def emoji_picker(self):
         return self.native_inbox.emoji_picker()
+
+    def cached_emojis(self):
+        """Cached emoji table only; never triggers a network read."""
+        with self._mu:
+            cached = self._emojis
+        return cached[1] if cached else {}
 
     def emojis(self):
         """Emoji key -> (zh-CN label, CDN https URL), kept a day; {} when unavailable."""
@@ -515,13 +655,14 @@ class FeishuConversations:
                 self._emojis = (time.monotonic() + EMOJI_TTL, out)
         return out
 
-    def describe_message(self, msg, forwards=None, *, locale=""):
+    def describe_message(self, msg, forwards=None, *, locale="", allow_emoji_fetch=True):
         if not locale and msg.get("msg_type") == forward_view.MERGE_FORWARD:
             auth = getattr(self.client, "auth", None)
             region = getattr(auth, "region", None) or self.U.region.get_region(self.region)
             locale = region.locale
         locale = locale or "zh_CN"
-        view, preview = message_view.describe(self.U, msg, emojis=self.emojis, me=self.me, locale=locale)
+        emojis = self.emojis if allow_emoji_fetch else self.cached_emojis
+        view, preview = message_view.describe(self.U, msg, emojis=emojis, me=self.me, locale=locale)
         if view and view["kind"] == "forward":
             chat, entries = forward_view.snapshot_authors(msg, view, picture_url, locale)
             if forwards is None:
@@ -539,10 +680,11 @@ class FeishuConversations:
         text, mention, _ = self._written_details(sender, data)
         return text, mention
 
-    def _written_details(self, sender, data):
+    def _written_details(self, sender, data, *, allow_emoji_fetch=True):
         rich = data.get("richText") or {}
         mention = self._self_mention(sender, rich)
-        text, spans = richtext.to_text_with_mentions(self.U.L, rich, drop_at=self.me if mention else "", emojis=self.emojis)
+        emojis = self.emojis if allow_emoji_fetch else self.cached_emojis
+        text, spans = richtext.to_text_with_mentions(self.U.L, rich, drop_at=self.me if mention else "", emojis=emojis)
         text = text.strip() or data.get("text", "")
         prefix = "**%s**\n" % data["title"] if data.get("title") else ""
         if prefix:

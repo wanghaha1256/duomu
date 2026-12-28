@@ -46,6 +46,8 @@ type Trigger struct {
 	At         time.Time `json:"at"`
 	Action     string    `json:"action"` // respond | candidate | ignore (fast-path decision)
 	Status     string    `json:"status"` // queued | delivered | ignored | failed | held
+	// CancelReason records why a queued trigger was durably ignored (e.g. "access-revoked").
+	CancelReason string `json:"cancel_reason,omitempty"`
 	Targets    []string  `json:"targets,omitempty"`
 	// Deliveries records each target whose prompt may already be in its terminal.
 	Deliveries map[string]deliveryAttempt `json:"deliveries,omitempty"`
@@ -59,6 +61,8 @@ type Trigger struct {
 	LarkFiles              []string            `json:"lark_files,omitempty"`             // saved request files on the hub
 	LarkMediaRefs          []extproto.MediaRef `json:"lark_media_refs,omitempty"`        // lazy request attachments fetched via connector.inbox.media
 	LarkMediaUnavailable   bool                `json:"lark_media_unavailable,omitempty"` // at least one lazy attachment could not be fetched
+	ContextHasMore         bool                `json:"context_has_more,omitempty"`       // L1 context window did not cover older history
+	ContextUnavailable     bool                `json:"context_unavailable,omitempty"`    // L1 context resolution failed or source was unavailable
 
 	LarkMediaFirstFailureAt time.Time `json:"lark_media_first_failure_at,omitzero"` // first retryable download failure
 	// WatchOriginSource, WatchOriginThread, WatchOriginMsgID, and WatchOriginSender
@@ -73,6 +77,7 @@ type Trigger struct {
 	WatchOriginAt       time.Time           `json:"watch_origin_at,omitzero"`
 	WatchOriginSender   string              `json:"watch_origin_sender,omitempty"`
 	DraftRequest      *draftRequestAnchor `json:"draft_request,omitempty"`
+	DraftAuthScope    *draftAuthScope     `json:"draft_auth_scope,omitempty"`
 	// LarkRequestTrigger is the original request copied onto a worker report.
 	LarkRequestTrigger string   `json:"lark_request_trigger,omitempty"`
 	LarkReplyRun       *runInfo `json:"lark_reply_run,omitempty"`
@@ -115,6 +120,14 @@ type Trigger struct {
 	// the hint once the connector is ready; the single flusher clears it only when
 	// the hint is actually dispatched, guaranteeing the hint fires exactly once.
 	PendingWorking bool `json:"pending_working,omitempty"`
+}
+
+func applyTriggerContextWindow(t *Trigger, win *ContextWindow) {
+	if t == nil || win == nil {
+		return
+	}
+	t.ContextHasMore = win.HasMore
+	t.ContextUnavailable = win.Source == contextSourceUnavailable
 }
 
 // WatchBatchMsgRef identifies one source message inside a merged watch wake.

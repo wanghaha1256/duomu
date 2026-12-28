@@ -114,55 +114,23 @@
   }
 
   function ruleToDraft(rule, providers = []) {
-    if (!rule) {
-      const first = providers[0];
-      return {
-        id: "",
-        isNew: true,
-        name: "",
-        enabled: true,
-        scopes: { dm: true, group: false, all_groups: false, at_me: false },
-        chats: [],
-        include_bot: false,
-        include_muted: false,
-        include_topic_groups: false,
-        provider_id: first ? first.id : "",
-        model: first ? (first.default_model || first.models?.[0] || "") : "",
-        filter_mode: "llm",
-        filter_exact: "",
-        filter_pattern: "",
-        filter_prompt: "",
-        reaction_trigger_key: reactionTriggerDefaultKey,
-        reaction_min_count: reactionMinCountDefault,
-        reaction_reactor_min_count: "",
-        reaction_reactors: "",
-        exec_mode: "llm",
-        llm_prompt: "",
-        fixed_reply: "",
-        reaction_key: "",
-        reply_mode: "approval",
-        include_ai_footer: true,
-        batch_mode: "off",
-        batch_quiet: batchDefaultQuiet,
-        batch_max_wait: batchDefaultMaxWait,
-        quota_mode: "off",
-        quota_window: quotaDefaultWindow,
-        quota_max: quotaDefaultMax,
-      };
-    }
-    const f = rule.filter || {};
-    const scopesArr = Array.isArray(f.scopes) && f.scopes.length
-      ? f.scopes
-      : (f.scope === "dm" ? ["dm"] : f.scope === "group" ? ["group"] : f.scope === "all_groups" ? ["all_groups"] : []);
-    const sem = rule.semantic || {};
+    const isNew = !rule;
+    const first = isNew ? providers[0] : null;
+    const f = rule?.filter || {};
+    const scopesArr = isNew
+      ? ["dm"]
+      : (Array.isArray(f.scopes) && f.scopes.length
+        ? f.scopes
+        : (f.scope === "dm" ? ["dm"] : f.scope === "group" ? ["group"] : f.scope === "all_groups" ? ["all_groups"] : []));
+    const sem = rule?.semantic || {};
     const filterMode = isDirectFilterMode(sem.filter_mode) ? sem.filter_mode : "llm";
     const isDirect = isDirectFilterMode(filterMode);
     return {
-      id: rule.id || "",
-      isNew: false,
-      name: rule.name || "",
-      enabled: rule.enabled !== false,
-      persistedEnabled: rule.enabled !== false,
+      id: rule?.id || "",
+      isNew,
+      name: rule?.name || "",
+      enabled: rule?.enabled !== false,
+      ...(isNew ? {} : { persistedEnabled: rule.enabled !== false }),
       scopes: {
         dm: scopesArr.includes("dm"),
         group: scopesArr.includes("group"),
@@ -173,8 +141,8 @@
       include_bot: !!f.include_bot,
       include_muted: !!f.include_muted,
       include_topic_groups: !!f.include_topic_groups,
-      provider_id: isDirect ? "" : (sem.provider_id || ""),
-      model: isDirect ? "" : (sem.model || ""),
+      provider_id: isNew ? (first ? first.id : "") : (isDirect ? "" : (sem.provider_id || "")),
+      model: isNew ? (first ? (first.default_model || first.models?.[0] || "") : "") : (isDirect ? "" : (sem.model || "")),
       filter_mode: filterMode,
       filter_exact: sem.filter_exact || "",
       filter_pattern: sem.filter_pattern || "",
@@ -189,12 +157,12 @@
       reaction_key: sem.reaction_key || "",
       reply_mode: sem.reply_mode === "auto" ? "auto" : "approval",
       include_ai_footer: sem.include_ai_footer !== false,
-      batch_mode: rule.wake_policy?.batch?.mode === "quiet" ? "quiet" : "off",
-      batch_quiet: batchSeconds(rule.wake_policy?.batch?.quiet, batchDefaultQuiet),
-      batch_max_wait: batchSeconds(rule.wake_policy?.batch?.max_wait, batchDefaultMaxWait),
-      quota_mode: rule.wake_policy?.quota?.max > 0 ? "limit" : "off",
-      quota_window: parseQuotaWindow(rule.wake_policy?.quota?.window) ?? quotaDefaultWindow,
-      quota_max: rule.wake_policy?.quota?.max > 0 ? rule.wake_policy.quota.max : quotaDefaultMax,
+      batch_mode: rule?.wake_policy?.batch?.mode === "quiet" ? "quiet" : "off",
+      batch_quiet: batchSeconds(rule?.wake_policy?.batch?.quiet, batchDefaultQuiet),
+      batch_max_wait: batchSeconds(rule?.wake_policy?.batch?.max_wait, batchDefaultMaxWait),
+      quota_mode: rule?.wake_policy?.quota?.max > 0 ? "limit" : "off",
+      quota_window: parseQuotaWindow(rule?.wake_policy?.quota?.window) ?? quotaDefaultWindow,
+      quota_max: rule?.wake_policy?.quota?.max > 0 ? rule.wake_policy.quota.max : quotaDefaultMax,
     };
   }
 
@@ -860,8 +828,8 @@
         </div>
         <div class="mt-safety-note" data-mt-footer-row>
           <span><b>${esc(tx("mt.footerToggleTitle", null, "附带 AI 尾标"))}</b> · ${esc(d.include_ai_footer !== false
-            ? tx("mt.footerToggleOn", null, "开启：经本规则发出的自动回复与人工审批回复，均附带默认 AI 代答尾标。")
-            : tx("mt.footerToggleOff", null, "关闭：经本规则发出的自动回复和人工审批回复，均不附加 AI / Duomu 尾标。"))}</span>
+            ? tx("mt.footerToggleOn", null, "开启：自动回复附带默认 AI 代答尾标；人工审批草稿默认勾选，发送前可手动取消。")
+            : tx("mt.footerToggleOff", null, "关闭：自动回复不附加 AI / Duomu 尾标；人工审批草稿默认不勾选，发送前仍可手动勾选。"))}</span>
           <button type="button" class="switch" data-mt-toggle-footer role="switch" aria-checked="${d.include_ai_footer !== false}" aria-label="${esc(tx("mt.footerSwitchAria", null, "是否带 AI 尾标"))}"></button>
         </div>`}
         <div class="mt-safety-note">

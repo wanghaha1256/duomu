@@ -405,8 +405,8 @@ func (h *extHost) configureWithOptions(id string, restart, upgrade bool, newMani
 		x.Config[wechatConversationNameKey] = m.wechatConversationName(x.Config)
 	}
 	if m.ID == larkxID {
-		x.Config[larkPersonalToneKey] = normalizeLarkPersonalTone(x.Config[larkPersonalToneKey])
-		x.Config[larkInstructionsKey] = normalizeLarkInstructions(x.Config[larkInstructionsKey])
+		x.Config[larkPersonalToneKey] = normalizeLarkText(x.Config[larkPersonalToneKey])
+		x.Config[larkInstructionsKey] = normalizeLarkText(x.Config[larkInstructionsKey])
 	}
 	if id == larkBotID && !upgrade && (x.Enabled != before.Enabled || x.Machine != before.Machine || restart ||
 		!sameJSON(m.programConfig(x.Config), m.programConfig(before.Config))) {
@@ -581,23 +581,28 @@ func (r *extRun) session(ctx context.Context) error {
 			cfg[k] = v // to the program, never into the hub's database
 		}
 	}
-	hdr, _ := json.Marshal(extStartHeader{ID: r.man.ID, Manifest: r.man, Config: cfg, HostVersion: version, HostCapabilities: r.man.hostCapabilities(), Proxy: r.set.Proxy, MemoryLimitMB: r.set.MemoryLimitMB})
+	var bundledHash string
+	if bundled, berr := bundledFiles(r.man); berr == nil && len(bundled) > 0 {
+		bundledHash = sourceKey(r.man, bundled)
+	}
+	hdr, _ := json.Marshal(extStartHeader{ID: r.man.ID, Manifest: r.man, Config: cfg, HostVersion: version, BundledHash: bundledHash, HostCapabilities: r.man.hostCapabilities(), Proxy: r.set.Proxy, MemoryLimitMB: r.set.MemoryLimitMB})
 	if _, err := conn.Write(append(hdr, '\n')); err != nil {
 		return err
 	}
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	peer := extproto.NewPeer(bufio.NewReaderSize(conn, 64<<10), conn, "h", r.handle, r.event)
+	peer.SetWriteAbort(func() { abortStreamWrite(conn) })
 	r.mu.Lock()
 	r.peer, r.dialErr = peer, ""
+	r.proc = extProcState{State: extStarting}
 	if inboxStatusChannel(r.man.ID) {
 		r.channelAttachedAt = time.Now()
 	}
 	r.mu.Unlock()
 	go func() { <-sctx.Done(); conn.Close() }()
 	go r.housekeep(sctx, peer)
-	err = peer.Serve(sctx)
-	return err
+	return peer.Serve(sctx)
 }
 
 // housekeep: status now and then, the archive when told and as a fallback,
@@ -664,6 +669,19 @@ func (r *extRun) running() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.proc.State == extRunning
+}
+
+// messageReadPeer snapshots the connection and subprocess state together.
+func (r *extRun) messageReadPeer() (*extproto.Peer, extProcState) {
+	if r == nil || r.man == nil || !r.man.has(capLarkInbox) {
+		return nil, extProcState{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.proc.State != extRunning {
+		return nil, extProcState{}
+	}
+	return r.peer, r.proc
 }
 
 func (r *extRun) signalPull() {

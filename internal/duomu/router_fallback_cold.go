@@ -14,6 +14,7 @@ const (
 	coldSwitchPlanned         = "planned"
 	coldSwitchClosing         = "closing_old"
 	coldSwitchLaunching       = "launching_new"
+	coldSwitchInterrupted     = "recovery_interrupted"
 	coldSwitchAwaitingReceipt = "awaiting_receipt"
 	coldSwitchLaunchGrace     = shellPromptWait + aliasStartWait + 10*time.Second
 )
@@ -29,7 +30,9 @@ type routerSwitchIntent struct {
 	OldSession           string          `json:"old_session,omitempty"`
 	OldHistoryID         string          `json:"old_history_id,omitempty"`
 	NewPane              string          `json:"new_pane,omitempty"`
+	NewCwd               string          `json:"new_cwd,omitempty"`
 	NewWorkspace         string          `json:"new_workspace,omitempty"`
+	NewCallerID          string          `json:"new_caller_id,omitempty"`
 	ClosingPaneID        string          `json:"closing_pane_id,omitempty"`
 	ClosingWorkspaceID   string          `json:"closing_workspace_id,omitempty"`
 	LaunchStartedAt      time.Time       `json:"launch_started_at,omitzero"`
@@ -39,6 +42,7 @@ type routerSwitchIntent struct {
 	UpdatedAt            time.Time       `json:"updated_at"`
 	StallNotified        bool            `json:"stall_notified,omitempty"`
 	Published            bool            `json:"published,omitempty"`
+	Recovery             bool            `json:"recovery,omitempty"`
 }
 
 func (sp *Super) routerFallbackBlocksLaunchLocked() bool {
@@ -51,7 +55,8 @@ func (sp *Super) routerFallbackBlocksLaunchLocked() bool {
 func (sp *Super) reconcileColdSwitch(ctx context.Context) {
 	sp.mu.Lock()
 	rt := sp.routerFallback
-	if rt.Intent == nil || sp.s == nil || sp.s.herdr == nil ||
+	if rt.Intent == nil || rt.Intent.State == coldSwitchInterrupted || sp.s == nil || sp.s.herdr == nil ||
+		sp.routerStartupCancelled ||
 		sp.routerLaunching || sp.routerRestarting || sp.routerSwitch != nil || sp.dream != nil ||
 		sp.now().Before(rt.Intent.NotBefore) ||
 		(rt.Intent.State == coldSwitchAwaitingReceipt && sp.listedRouterPaneLocked() == rt.Intent.NewPane) {
@@ -80,16 +85,15 @@ func (sp *Super) reconcileColdSwitch(ctx context.Context) {
 func (sp *Super) updateColdIntent(intent *routerSwitchIntent, update func(*routerFallbackRuntime)) error {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	prev := sp.routerFallback
-	if prev.Intent == nil || prev.Intent.Gen != intent.Gen || prev.Intent.State != intent.State {
+	next := sp.routerFallback
+	if next.Intent == nil || next.Intent.State == coldSwitchInterrupted || next.Intent.Gen != intent.Gen || next.Intent.State != intent.State {
 		return errors.New("主会话切换状态已变更")
 	}
-	nextIntent := *prev.Intent
-	sp.routerFallback.Intent = &nextIntent
-	update(&sp.routerFallback)
+	nextIntent := *next.Intent
+	next.Intent = &nextIntent
+	update(&next)
 	nextIntent.UpdatedAt = sp.now()
-	if err := sp.saveRouterFallbackLocked(); err != nil {
-		sp.routerFallback = prev
+	if err := sp.commitRouterFallbackLocked(next); err != nil {
 		return err
 	}
 	*intent = nextIntent
@@ -97,6 +101,14 @@ func (sp *Super) updateColdIntent(intent *routerSwitchIntent, update func(*route
 }
 
 func (sp *Super) reconcileColdSwitchPass(ctx context.Context, hubID string, intent routerSwitchIntent) error {
+	sp.mu.Lock()
+	current := sp.routerFallback.Intent
+	valid := sp.routerFallback.HubInstanceID == hubID && current != nil &&
+		current.Gen == intent.Gen && current.State == intent.State && current.State != coldSwitchInterrupted
+	sp.mu.Unlock()
+	if !valid {
+		return errors.New("主会话切换状态已变更")
+	}
 	switch intent.State {
 	case coldSwitchPlanned, coldSwitchClosing:
 		closed, err := sp.closeOldColdRouter(ctx, hubID, &intent)
@@ -110,14 +122,28 @@ func (sp *Super) reconcileColdSwitchPass(ctx context.Context, hubID string, inte
 	machine := intent.Target.Machine
 	all, err := sp.listRouterWorkspaces(withRawAgentNames(ctx), machine)
 	if err != nil {
+		if intent.Recovery {
+			sp.failColdRecovery(intent.Gen, err.Error())
+		}
 		return err
 	}
 	lists, answered := all[machine]
 	if !answered {
+		if intent.Recovery {
+			targetLabel := machine
+			if targetLabel == "" {
+				targetLabel = "本机"
+			}
+			sp.failColdRecovery(intent.Gen, fmt.Sprintf("目标电脑 %s 未响应，请检查设备连接", targetLabel))
+		}
 		return nil
 	}
 	sp.prunePreservedRouterWorkspaces(all)
-	return sp.reconcileColdTarget(ctx, hubID, &intent, lists)
+	err = sp.reconcileColdTarget(ctx, hubID, &intent, lists)
+	if err != nil && intent.Recovery {
+		sp.failColdRecovery(intent.Gen, err.Error())
+	}
+	return err
 }
 
 func (sp *Super) closeOldColdRouter(ctx context.Context, hubID string, intent *routerSwitchIntent) (bool, error) {
@@ -287,9 +313,7 @@ func (sp *Super) reconcileColdTarget(ctx context.Context, hubID string, intent *
 		err := sp.updateColdIntent(intent, func(rt *routerFallbackRuntime) {
 			rt.Intent.ClosingPaneID, rt.Intent.ClosingWorkspaceID = pane.ID, ws.ID
 			rt.PreservedWorkspaces = maps.Clone(rt.PreservedWorkspaces)
-			if rt.PreservedWorkspaces == nil {
-				rt.PreservedWorkspaces = make(map[string]string)
-			}
+			ensureMap(&rt.PreservedWorkspaces)
 			rt.PreservedWorkspaces[ws.ID] = ws.Label
 		})
 		if err != nil {
@@ -374,7 +398,7 @@ func (sp *Super) reconcileClosingColdPane(ctx context.Context, hubID string, int
 
 func clearColdLaunchAnchors(intent *routerSwitchIntent, now time.Time) {
 	intent.State = coldSwitchLaunching
-	intent.NewWorkspace, intent.NewPane = "", ""
+	intent.NewWorkspace, intent.NewPane, intent.NewCwd, intent.NewCallerID = "", "", "", ""
 	intent.ClosingPaneID, intent.ClosingWorkspaceID = "", ""
 	intent.LaunchStartedAt = now
 	intent.LaunchAskPermissions, intent.LaunchModel = nil, ""
@@ -391,9 +415,7 @@ func (sp *Super) replaceColdGeneration(ctx context.Context, hubID string, intent
 		}
 		if preserve.ID != "" {
 			rt.PreservedWorkspaces = maps.Clone(rt.PreservedWorkspaces)
-			if rt.PreservedWorkspaces == nil {
-				rt.PreservedWorkspaces = make(map[string]string)
-			}
+			ensureMap(&rt.PreservedWorkspaces)
 			rt.PreservedWorkspaces[preserve.ID] = preserve.Label
 		}
 		clearColdLaunchAnchors(rt.Intent, sp.now())

@@ -28,19 +28,20 @@ duomuApp.register(function* (shared) {
       shared.inboxFilters.mount(position);
     }
   }
-  async function refreshInboxSearch() {
+  async function refreshInboxSearch(draw) {
     const query = shared.inboxQuery.trim();
     if (!query) return;
     const request = shared.inboxSearchRequest = new AbortController();
     try {
       const r = await (0, shared.api)("/api/inbox/search?q=" + encodeURIComponent(query), { hub: false, signal: request.signal });
-      if (request.signal.aborted || (0, shared.showGitHubInbox)()) return;
-      const matches = new Set(r.matches);
-      if (matches.size === shared.inboxSearchMatches.size && r.matches.every((id) => shared.inboxSearchMatches.has(id))) return;
+      if (request.signal.aborted || (0, shared.showGitHubInbox)?.()) return;
+      const list = Array.isArray(r?.matches) ? r.matches : [];
+      const matches = new Set(list);
+      if (matches.size === shared.inboxSearchMatches.size && list.every((id) => shared.inboxSearchMatches.has(id))) return;
       shared.inboxSearchMatches = matches;
-      if ((0, shared.inboxOpen)()) drawInboxSearchRows();
+      if ((0, shared.inboxOpen)?.()) (draw || drawInboxSearchRows)();
     } catch (err) {
-      if (!request.signal.aborted && (0, shared.inboxOpen)() && !(0, shared.showGitHubInbox)()) (0, shared.toast)(err.message, "attn");
+      if (!request.signal.aborted && (0, shared.inboxOpen)?.() && !(0, shared.showGitHubInbox)?.()) (0, shared.toast)(err.message, "attn");
     } finally {
       if (shared.inboxSearchRequest === request) shared.inboxSearchRequest = null;
     }
@@ -110,10 +111,16 @@ duomuApp.register(function* (shared) {
     if (button) { e.preventDefault(); button.click(); }
   });
   (0, shared.$)("#auto-body").addEventListener("change", async (e) => {
-    if (e.target.matches("[data-conv-draft-footer]") && shared.inboxDraft) {
-      shared.inboxDraft = { ...shared.inboxDraft, footer: e.target.checked };
-      const context = e.target.closest(".conv-draft")?.querySelector("[data-conv-draft-context]");
-      if (context) context.textContent = e.target.checked ? context.dataset.footerContext : context.dataset.selfContext;
+    if (e.target.matches("[data-conv-draft-footer]")) {
+      if (shared.inboxDraft?.source !== "reminder") {
+        shared.inboxAiFooter = e.target.checked;
+        shared.inboxAiFooterManual = true;
+      }
+      if (shared.inboxDraft) {
+        shared.inboxDraft = { ...shared.inboxDraft, footer: e.target.checked, footerManual: true };
+        const context = e.target.closest(".conv-draft")?.querySelector("[data-conv-draft-context]");
+        if (context) context.textContent = e.target.checked ? context.dataset.footerContext : context.dataset.selfContext;
+      }
       return;
     }
     const cfgChanged = e.target.closest("[data-ext-config]");

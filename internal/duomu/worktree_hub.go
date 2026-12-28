@@ -74,14 +74,6 @@ func persistManagedWorktree(db *sql.DB, wt *ManagedWorktree) {
 	}
 }
 
-func cloneManagedWorktree(wt *ManagedWorktree) *ManagedWorktree {
-	if wt == nil {
-		return nil
-	}
-	cp := *wt
-	return &cp
-}
-
 func mergeTaskWorktrees(existing []TaskWorktree, add TaskWorktree) []TaskWorktree {
 	if add.Path == "" {
 		return existing
@@ -308,9 +300,7 @@ func (sp *Super) reserveWorktreeDirLocked(machine, dir string) (string, error) {
 	if sp.isWorktreeReclaimingLocked(machine, clean) {
 		return "", launchError("retry", fmt.Errorf("worktree %q is currently being reclaimed; retry shortly", clean))
 	}
-	if sp.worktreePending == nil {
-		sp.worktreePending = map[string]int{}
-	}
+	ensureMap(&sp.worktreePending)
 	key := worktreeKey(machine, clean)
 	sp.worktreePending[key]++
 	return key, nil
@@ -350,9 +340,7 @@ func (sp *Super) hasPendingWorktreeReservationWithSnapLocked(snap machinePathSna
 }
 
 func (sp *Super) beginWorktreeCreateLocked(machine string) {
-	if sp.worktreeCreating == nil {
-		sp.worktreeCreating = map[string]int{}
-	}
+	ensureMap(&sp.worktreeCreating)
 	sp.worktreeCreating[machine]++
 }
 
@@ -388,9 +376,7 @@ func (sp *Super) setWorktreeCooldown(d time.Duration) {
 }
 
 func (sp *Super) ensureManagedWorktreesMapLocked() {
-	if sp.st.ManagedWorktrees == nil {
-		sp.st.ManagedWorktrees = map[string]*ManagedWorktree{}
-	}
+	ensureMap(&sp.st.ManagedWorktrees)
 }
 
 func (sp *Super) registerManagedWorktreeLocked(wt *ManagedWorktree) {
@@ -668,10 +654,6 @@ func (sp *Super) onTaskClosedLocked(task *TaskFollowup, now time.Time) bool {
 	return dueNow
 }
 
-func (sp *Super) collectBusyWorktreePathsLocked(machine string) map[string]string {
-	return sp.collectBusyWorktreePathsWithSnapLocked(sp.machinePathSnapshot(machine))
-}
-
 func (sp *Super) collectBusyWorktreePathsWithSnapLocked(snap machinePathSnapshot) map[string]string {
 	machine := snap.machine
 	busy := map[string]string{}
@@ -798,9 +780,7 @@ func (sp *Super) evaluateAndReclaimRecord(ctx context.Context, wt ManagedWorktre
 				return baseRes
 			}
 		}
-		if sp.worktreeReclaiming == nil {
-			sp.worktreeReclaiming = map[string]bool{}
-		}
+		ensureMap(&sp.worktreeReclaiming)
 		sp.worktreeReclaiming[key] = true
 	}
 	sp.mu.Unlock()
@@ -1013,13 +993,9 @@ func repoFilterMatches(wtRepo, rawFilter, resolvedForMachine string) bool {
 	return resolvedForMachine != "" && cleanWT == filepath.Clean(resolvedForMachine)
 }
 
-// ListWorktrees returns a sorted snapshot of tracked managed worktrees.
-func (sp *Super) ListWorktrees(machine, repo string, includeReclaimed bool) []ManagedWorktree {
-	return sp.ListWorktreesCtx(context.Background(), machine, repo, includeReclaimed)
-}
-
-// ListWorktreesCtx resolves --repo on the target machine(s) before filtering
-// managed worktrees so symlink aliases and subdirectories match consistently.
+// ListWorktreesCtx returns a sorted snapshot of tracked managed worktrees,
+// resolving --repo on the target machine(s) before filtering so symlink aliases
+// and subdirectories match consistently.
 func (sp *Super) ListWorktreesCtx(ctx context.Context, machine, repo string, includeReclaimed bool) []ManagedWorktree {
 	hasMachine := strings.TrimSpace(machine) != ""
 	machineFilter := ""

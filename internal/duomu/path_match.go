@@ -84,10 +84,6 @@ func (s machinePathSnapshot) same(a, b string) bool {
 	return s.normalize(a) == s.normalize(b)
 }
 
-func (h *Herdr) normalizePath(machine, dir string) string {
-	return h.pathSnapshot(machine).normalize(dir)
-}
-
 func (h *Herdr) samePath(machine, a, b string) bool {
 	return h.pathSnapshot(machine).same(a, b)
 }
@@ -212,12 +208,8 @@ func (h *Herdr) removeLocatedLocked(matchLoc func(agentLocation) bool, removePan
 			delete(h.locatedEntries, loc)
 			continue
 		}
-		if h.located == nil {
-			h.located = map[agentLocation]string{}
-		}
-		if h.locatedEntries == nil {
-			h.locatedEntries = map[agentLocation][]locatedPane{}
-		}
+		ensureMap(&h.located)
+		ensureMap(&h.locatedEntries)
 		h.located[loc] = keep[0].pane
 		h.locatedEntries[loc] = keep
 	}
@@ -284,12 +276,8 @@ func (h *Herdr) rekeyLocatedLocked(machine string) {
 	if len(grouped) == 0 {
 		return
 	}
-	if h.located == nil {
-		h.located = map[agentLocation]string{}
-	}
-	if h.locatedEntries == nil {
-		h.locatedEntries = map[agentLocation][]locatedPane{}
-	}
+	ensureMap(&h.located)
+	ensureMap(&h.locatedEntries)
 	for newLoc, items := range grouped {
 		sort.Slice(items, func(i, j int) bool {
 			if items[i].sameKey != items[j].sameKey {
@@ -335,10 +323,6 @@ func (sp *Super) herdr() *Herdr {
 
 func (sp *Super) machinePathSnapshot(machine string) machinePathSnapshot {
 	return sp.herdr().pathSnapshot(machine)
-}
-
-func (sp *Super) normalizeMachinePath(machine, dir string) string {
-	return sp.herdr().normalizePath(machine, dir)
 }
 
 func (sp *Super) sameMachinePath(machine, a, b string) bool {

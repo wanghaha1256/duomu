@@ -1,6 +1,7 @@
 package duomu
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,8 +60,9 @@ type routerChanges struct {
 // after the last sync, so a file changed or removed on one side wins over the
 // other's old copy; it is kept per computer in the kv table across restarts.
 type routerSync struct {
-	run   sync.Mutex // held for a whole sync, network included: one at a time
-	write sync.Mutex
+	run      sync.Mutex // held for a whole sync, network included: one at a time
+	write    sync.Mutex
+	writeGen uint64 // incremented under write whenever writeRouterFilesFor publishes
 
 	mu       sync.Mutex // the fields below; never held across I/O
 	machine  string
@@ -376,29 +379,50 @@ func (sp *Super) syncRouterWith(ctx context.Context, machine string) (err error)
 	if err := nodeJSON(ctx, client, "GET", "/api/router/files", nil, &remote); err != nil {
 		return err
 	}
+	rs.write.Lock()
+	snapGen := rs.writeGen
 	local, err := readRouterFiles(sp.routerDir())
+	rs.write.Unlock()
 	if err != nil {
 		return err
 	}
-	push, pull, planned := planRouterSync(local, remote.Files, base)
+	push, pull, planned, geminiConflictErr, geminiBigErr := planRouterSyncDetailed(local, remote.Files, base)
+	if geminiConflictErr != nil {
+		return geminiConflictErr
+	}
+	if geminiBigErr != nil && sp.routerNeedsGeminiRules() {
+		return geminiBigErr
+	}
 	if len(push.Put) > 0 || len(push.Del) > 0 {
 		if err := nodeJSON(ctx, client, "POST", "/api/router/files", push, nil); err != nil {
 			return err
 		}
 	}
-	_, pullsIndex := pull.Put[routerTaskIndexPath]
-	serializeIndex := pullsIndex || taskIndexNameConflict(pull.Put)
+	rs.write.Lock()
+	localNow, rerr := readRouterFiles(sp.routerDir())
+	if rerr != nil {
+		rs.write.Unlock()
+		return rerr
+	}
+	genChanged := rs.writeGen != snapGen
+	effectivePull, skippedAny := filterStalePull(pull, local, localNow, base, planned)
+	_, pullsIndex := effectivePull.Put[routerTaskIndexPath]
+	serializeIndex := pullsIndex || taskIndexNameConflict(effectivePull.Put)
 	if serializeIndex {
 		sp.mu.Lock()
 	}
-	err = applyRouterChanges(sp.routerDir(), pull)
+	err = applyRouterChanges(sp.routerDir(), effectivePull)
 	if serializeIndex {
 		sp.mu.Unlock()
 	}
+	rs.write.Unlock()
 	if err != nil {
 		return err
 	}
-	if routerChangesTouchTasks(pull) {
+	if skippedAny || genChanged {
+		sp.syncRouterNow()
+	}
+	if routerChangesTouchTasks(effectivePull) {
 		sp.bumpTasksVersion()
 	}
 	next = planned
@@ -444,11 +468,33 @@ func (sp *Super) saveSyncBase(machine string, base map[string]string) {
 	}
 }
 
+// routerNeedsGeminiRules reports whether the active router engine reads
+// GEMINI.md / .agents/rules/router-part*.md (or when no engine is configured).
+// Non-Gemini engines (e.g., claude, codex) still skip an unmirrorable Gemini
+// group atomically without blocking unrelated operations like dreams.
+func (sp *Super) routerNeedsGeminiRules() bool {
+	if sp == nil || sp.st == nil {
+		return true
+	}
+	sp.mu.Lock()
+	kind := sp.effectiveRouterSettingsLocked().Kind
+	sp.mu.Unlock()
+	if kind == "" {
+		return true
+	}
+	return kinds[kind] == "agy"
+}
+
 // planRouterSync is the three-way merge of the two copies against base. With
 // no base (a computer never synced with) the hub's copy is the truth: the
 // other side may hold files Duomu long since moved or removed.
 // It returns what to send to the node, what to apply here, and the new base.
 func planRouterSync(local, remote map[string]routerFile, base map[string]string) (push, pull routerChanges, next map[string]string) {
+	push, pull, next, _, _ = planRouterSyncDetailed(local, remote, base)
+	return push, pull, next
+}
+
+func planRouterSyncDetailed(local, remote map[string]routerFile, base map[string]string) (push, pull routerChanges, next map[string]string, geminiConflictErr, geminiBigErr error) {
 	push.Put, pull.Put, next = map[string]routerFile{}, map[string]routerFile{}, map[string]string{}
 	seen := map[string]bool{}
 	for _, m := range []map[string]routerFile{local, remote} {
@@ -459,8 +505,34 @@ func planRouterSync(local, remote map[string]routerFile, base map[string]string)
 	for p := range base {
 		seen[p] = true
 	}
+	var geminiGroup []string
+	for p := range seen {
+		if isManagedGeminiSyncPath(p, local, remote, base) {
+			geminiGroup = append(geminiGroup, p)
+		}
+	}
+	sort.Strings(geminiGroup)
+	if len(geminiGroup) > 0 {
+		geminiConflictErr, geminiBigErr = planGeminiGroupSync(geminiGroup, local, remote, base, &push, next)
+	}
+	geminiSet := make(map[string]struct{}, len(geminiGroup))
+	for _, p := range geminiGroup {
+		geminiSet[p] = struct{}{}
+	}
 	for p := range seen {
 		if p == routerReadFile { // the hub's own record of what Duomu read
+			continue
+		}
+		if _, ok := geminiSet[p]; ok {
+			continue
+		}
+		if isRemoteGeminiRulePath(p) {
+			// Unmanaged router-part<N>.md that the Hub does not own: leave it
+			// alone rather than deleting the user's file or pulling it into
+			// the Hub's reserved rule slot.
+			if b, ok := base[p]; ok {
+				next[p] = b
+			}
 			continue
 		}
 		l, lok := local[p]
@@ -495,21 +567,17 @@ func planRouterSync(local, remote map[string]routerFile, base map[string]string)
 				l.Replace = rh // the legacy file matches base and was removed on the hub
 			}
 			push.take(p, l, true)
-			rh = lh
 		case p == routerTaskIndexPath && generatedTaskIndex(r.Data):
 			if lok {
 				push.take(p, l, true)
 			}
-			rh = lh
 		case base == nil, known && rh == b: // only the hub changed it
 			push.take(p, l, lok)
-			rh = lh
 		case known && lh == b: // only the node changed it
 			pull.take(p, r, rok)
 			lh = rh
 		case !rok || (lok && !l.Mod.Before(r.Mod)): // both did, or new on both: the newer (or only) copy
 			push.take(p, l, lok)
-			rh = lh
 		default:
 			pull.take(p, r, rok)
 			lh = rh
@@ -518,7 +586,114 @@ func planRouterSync(local, remote map[string]routerFile, base map[string]string)
 			next[p] = lh
 		}
 	}
-	return push, pull, next
+	return push, pull, next, geminiConflictErr, geminiBigErr
+}
+
+func isManagedGeminiSyncPath(p string, local, remote map[string]routerFile, base map[string]string) bool {
+	if !isRemoteGeminiRulePath(p) {
+		return false
+	}
+	if p == "GEMINI.md" {
+		return true
+	}
+	l, lok := local[p]
+	r, rok := remote[p]
+	if lok && bytes.HasPrefix(l.Data, []byte(geminiRuleHeader)) {
+		return true
+	}
+	if rok && bytes.HasPrefix(r.Data, []byte(geminiRuleHeader)) {
+		return true
+	}
+	if base[p] != "" && ((!lok && !rok) || (lok && l.Big) || (rok && r.Big)) {
+		return true
+	}
+	return false
+}
+
+// planGeminiGroupSync makes the Hub authoritative for GEMINI.md and its managed
+// router-part<N>.md files, syncing them as one indivisible unit so remote clock
+// skew never pulls stale Gemini rules back onto the Hub. If any managed member
+// cannot be mirrored (>maxRouterFile) or a remote managed slot is occupied by
+// an unmanaged file, the entire group is refused with no partial transfer.
+func planGeminiGroupSync(paths []string, local, remote map[string]routerFile, base map[string]string, push *routerChanges, next map[string]string) (conflictErr, bigErr error) {
+	preserveBase := func() {
+		for _, p := range paths {
+			if b, ok := base[p]; ok {
+				next[p] = b
+			}
+		}
+	}
+	for _, p := range paths {
+		l, lok := local[p]
+		r, rok := remote[p]
+		if l.Big || r.Big {
+			preserveBase()
+			return nil, fmt.Errorf("cannot sync Gemini rules: %s exceeds %dB mirror limit", p, maxRouterFile)
+		}
+		if p != "GEMINI.md" && lok && rok && !bytes.HasPrefix(r.Data, []byte(geminiRuleHeader)) {
+			preserveBase()
+			return fmt.Errorf("cannot sync Gemini rules: remote %s is occupied by an unmanaged file", p), nil
+		}
+	}
+	for _, p := range paths {
+		l, lok := local[p]
+		r, rok := remote[p]
+		lh, rh := hashOf(l, lok), hashOf(r, rok)
+		if lh != rh {
+			push.take(p, l, lok)
+		}
+		if lh != "" {
+			next[p] = lh
+		}
+	}
+	return nil, nil
+}
+
+// filterStalePull drops pull entries whose local targets changed after the sync
+// snapshot (and always refuses any Gemini rule pull since the Hub is the sole
+// authority for generated Gemini rules), restoring planned base entries for
+// skipped paths so the next sync reconciles cleanly.
+func filterStalePull(pull routerChanges, snap, now map[string]routerFile, base, planned map[string]string) (routerChanges, bool) {
+	out := routerChanges{Put: map[string]routerFile{}}
+	skipped := false
+	restoreBase := func(p string) {
+		if b, ok := base[p]; ok {
+			planned[p] = b
+		} else {
+			delete(planned, p)
+		}
+	}
+	for p, f := range pull.Put {
+		if isRemoteGeminiRulePath(p) {
+			restoreBase(p)
+			skipped = true
+			continue
+		}
+		l1, ok1 := snap[p]
+		l2, ok2 := now[p]
+		if hashOf(l1, ok1) != hashOf(l2, ok2) {
+			restoreBase(p)
+			skipped = true
+			continue
+		}
+		out.Put[p] = f
+	}
+	for _, p := range pull.Del {
+		if isRemoteGeminiRulePath(p) {
+			restoreBase(p)
+			skipped = true
+			continue
+		}
+		l1, ok1 := snap[p]
+		l2, ok2 := now[p]
+		if hashOf(l1, ok1) != hashOf(l2, ok2) {
+			restoreBase(p)
+			skipped = true
+			continue
+		}
+		out.Del = append(out.Del, p)
+	}
+	return out, skipped
 }
 
 func (c *routerChanges) take(p string, f routerFile, ok bool) {
@@ -588,8 +763,41 @@ func routerChangesTouchTasks(c routerChanges) bool {
 }
 
 // applyRouterChanges writes and removes files inside dir, keeping their times.
+// Gemini rule files (GEMINI.md and .agents/rules/router-part<N>.md) are staged
+// and committed as one group so a mid-update failure never leaves partial rules.
 func applyRouterChanges(dir string, c routerChanges) error {
-	for p, f := range c.Put {
+	var geminiPut []string
+	var otherPut []string
+	for p := range c.Put {
+		if isRemoteGeminiRulePath(p) {
+			geminiPut = append(geminiPut, p)
+		} else {
+			otherPut = append(otherPut, p)
+		}
+	}
+	sort.Strings(geminiPut)
+	sort.Strings(otherPut)
+
+	var geminiDel []string
+	var otherDel []string
+	for _, p := range c.Del {
+		if isRemoteGeminiRulePath(p) {
+			geminiDel = append(geminiDel, p)
+		} else {
+			otherDel = append(otherDel, p)
+		}
+	}
+	sort.Strings(geminiDel)
+	sort.Strings(otherDel)
+
+	if len(geminiPut) > 0 || len(geminiDel) > 0 {
+		if err := applyGeminiRouterChanges(dir, geminiPut, geminiDel, c.Put); err != nil {
+			return err
+		}
+	}
+
+	for _, p := range otherPut {
+		f := c.Put[p]
 		full, err := routerPath(dir, p)
 		if err != nil {
 			return err
@@ -612,7 +820,7 @@ func applyRouterChanges(dir string, c routerChanges) error {
 			}
 		}
 	}
-	for _, p := range c.Del {
+	for _, p := range otherDel {
 		full, err := routerPath(dir, p)
 		if err != nil {
 			return err
@@ -622,6 +830,119 @@ func applyRouterChanges(dir string, c routerChanges) error {
 		}
 	}
 	return nil
+}
+
+func applyGeminiRouterChanges(dir string, putPaths, delPaths []string, put map[string]routerFile) error {
+	type preparedRemote struct {
+		rel       string
+		full      string
+		file      routerFile
+		hadPrev   bool
+		prevBytes []byte
+		prevMod   time.Time
+		unchanged bool
+	}
+	// Put overflow parts before GEMINI.md so parts are validated and committed first.
+	ordered := make([]string, 0, len(putPaths))
+	hasMain := false
+	for _, p := range putPaths {
+		if p == "GEMINI.md" {
+			hasMain = true
+			continue
+		}
+		ordered = append(ordered, p)
+	}
+	if hasMain {
+		ordered = append(ordered, "GEMINI.md")
+	}
+
+	targets := make([]preparedRemote, 0, len(ordered))
+	for _, p := range ordered {
+		full, err := routerPath(dir, p)
+		if err != nil {
+			return err
+		}
+		requireMarker := p != "GEMINI.md"
+		exists, allowed, prev, err := inspectGeminiRouterTarget(full, requireMarker)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return fmt.Errorf("cannot sync %s: path is occupied by an unmanaged file or directory", p)
+		}
+		var prevMod time.Time
+		if exists {
+			if fi, err := os.Stat(full); err == nil {
+				prevMod = fi.ModTime()
+			}
+		}
+		f := put[p]
+		targets = append(targets, preparedRemote{
+			rel:       p,
+			full:      full,
+			file:      f,
+			hadPrev:   exists,
+			prevBytes: prev,
+			prevMod:   prevMod,
+			unchanged: exists && bytes.Equal(prev, f.Data),
+		})
+	}
+
+	var ops []stagedFileOp
+	for _, t := range targets {
+		if t.unchanged {
+			if !t.file.Mod.IsZero() {
+				if err := os.Chtimes(t.full, t.file.Mod, t.file.Mod); err != nil {
+					cleanupStagedFiles(ops)
+					return err
+				}
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(t.full), 0o700); err != nil {
+			cleanupStagedFiles(ops)
+			return err
+		}
+		staged, err := stageArchiveFile(t.full, t.file.Data, 0o600)
+		if err != nil {
+			cleanupStagedFiles(ops)
+			return err
+		}
+		if !t.file.Mod.IsZero() {
+			if err := os.Chtimes(staged, t.file.Mod, t.file.Mod); err != nil {
+				_ = os.Remove(staged)
+				cleanupStagedFiles(ops)
+				return err
+			}
+		}
+		ops = append(ops, stagedFileOp{
+			target:    t.full,
+			staged:    staged,
+			hadPrev:   t.hadPrev,
+			prevBytes: t.prevBytes,
+			prevMod:   t.prevMod,
+		})
+	}
+	var dels []stagedDeleteOp
+	for _, p := range delPaths {
+		full, err := routerPath(dir, p)
+		if err != nil {
+			cleanupStagedFiles(ops)
+			return err
+		}
+		if p != "GEMINI.md" {
+			exists, managed, _, err := inspectGeminiRouterTarget(full, true)
+			if err != nil {
+				cleanupStagedFiles(ops)
+				return err
+			}
+			if !exists || !managed {
+				continue
+			}
+		}
+		dels = append(dels, newStagedDeleteOp(full))
+	}
+	return commitStagedAndDeletes(ops, dels, os.Rename)
 }
 
 // routerPath resolves a synced path inside dir and refuses anything outside it.

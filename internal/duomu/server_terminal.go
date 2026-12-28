@@ -20,7 +20,6 @@ type paneScreenMeta struct {
 	lastText  string
 	lastLines []string
 	seq       uint64
-	at        time.Time
 }
 
 type screenMetaCache struct {
@@ -39,12 +38,9 @@ func (c *screenMetaCache) get(id string) (paneScreenMeta, bool) {
 func (c *screenMetaCache) set(id string, v paneScreenMeta) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[string]paneScreenMeta{}
-	}
+	ensureMap(&c.m)
 	c.next++
 	v.seq = c.next
-	v.at = time.Now()
 	c.m[id] = v
 	return v.seq
 }
@@ -55,9 +51,7 @@ func (c *screenMetaCache) set(id string, v paneScreenMeta) uint64 {
 func (c *screenMetaCache) setLastText(id, raw string, sz Rect, wheel bool, kind string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[string]paneScreenMeta{}
-	}
+	ensureMap(&c.m)
 	v := c.m[id]
 	if sz.Width > 0 {
 		v.size = sz
@@ -67,7 +61,6 @@ func (c *screenMetaCache) setLastText(id, raw string, sz Rect, wheel bool, kind 
 	}
 	v.wheel = wheel
 	v.lastText = raw
-	v.at = time.Now()
 	c.m[id] = v
 }
 
@@ -297,9 +290,6 @@ func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
 func splitScreenLines(text string) []string {
 	raw := strings.ReplaceAll(text, "\r\n", "\n")
 	raw = strings.ReplaceAll(raw, "\r", "")
-	if raw == "" {
-		return []string{""}
-	}
 	return strings.Split(raw, "\n")
 }
 
@@ -310,7 +300,6 @@ func computeScreenDiff(prev, cur []string) (bestShift int, patch [][2]any, patch
 	if maxShift > 32 {
 		maxShift = 32
 	}
-	bestMatches := -1
 	score := func(shift int) int {
 		m := 0
 		for r, line := range cur {
@@ -321,7 +310,7 @@ func computeScreenDiff(prev, cur []string) (bestShift int, patch [][2]any, patch
 		}
 		return m
 	}
-	bestMatches = score(0)
+	bestMatches := score(0)
 	for d := 1; d <= maxShift; d++ {
 		if m := score(-d); m > bestMatches {
 			bestMatches, bestShift = m, -d

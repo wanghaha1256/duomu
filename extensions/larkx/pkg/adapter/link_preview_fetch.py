@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import message_view
 from card_view import DEFAULT_LOCALE, locale_key
+from user_profile import _put_weak
 from link_preview import (
     BATCH_SIZE, CACHE_MAX, LinkCache, _cache_key, _extract_message_links, _fallback_info, _link_card_node,
     _parse_doc_entry, _parse_preview_entity, classify_url, collect_links, render_links,
@@ -14,6 +15,14 @@ log = logging.getLogger("larkx")
 
 MISS_TTL = 30  # give empty or failed lookups a break from inbox polling
 MAX_CARD_URLS = BATCH_SIZE  # links one link_cards call resolves
+
+
+def _has_title(entry):
+    return isinstance(entry, dict) and bool((entry.get("title") or "").strip())
+
+
+def _put_preserve_title(cache, key, value, *, ttl=None):
+    _put_weak(cache, key, value, ttl=ttl, keep_if=_has_title)
 
 
 class LinkPreviews:
@@ -110,8 +119,7 @@ class LinkPreviews:
         finally:
             with self._lock:
                 for key in keys:
-                    if self.cache.get(key) is None:
-                        self.cache.put(key, {}, ttl=MISS_TTL)
+                    _put_weak(self.cache, key, {}, ttl=MISS_TTL)
                 self._pending.difference_update(keys)
 
 
@@ -160,19 +168,22 @@ def _resolve(U, client, cache, per_msg, keys, user_peek, locale):
                     info = _parse_doc_entry(doc_obj, base)
                     ck = _cache_key(u, locale)
                     resolved_fresh[ck] = info
-                    cache.put(ck, info)
+                    if _has_title(info):
+                        cache.put(ck, info)
+                    else:
+                        _put_preserve_title(cache, ck, info)
             for u in list(message_view.seq(resp.get("noPermUrls"))) + list(message_view.seq(resp.get("noPermUrlsV2"))):
                 ck = _cache_key(u, locale)
                 if ck not in resolved_fresh and u in url_to_base:
                     info = dict(url_to_base[u], no_perm=True)
                     resolved_fresh[ck] = info
-                    cache.put(ck, info)
+                    _put_preserve_title(cache, ck, info)
             for u in message_view.seq(resp.get("deletedUrlsV2")):
                 ck = _cache_key(u, locale)
                 if ck not in resolved_fresh and u in url_to_base:
                     info = dict(url_to_base[u], deleted=True)
                     resolved_fresh[ck] = info
-                    cache.put(ck, info)
+                    _put_preserve_title(cache, ck, info)
 
     seen_preview_cks = set()
     remaining_pids = {}
@@ -199,4 +210,8 @@ def _resolve(U, client, cache, per_msg, keys, user_peek, locale):
                     continue
                 u, base = remaining_pids[pid]
                 info = _parse_preview_entity(ent, base, user_lookup=user_peek, locale=locale)
-                cache.put(_cache_key(u, locale), info)
+                ck = _cache_key(u, locale)
+                if _has_title(info):
+                    cache.put(ck, info)
+                else:
+                    _put_preserve_title(cache, ck, info)

@@ -134,7 +134,7 @@ func heredocDelimiter(line string) (delimiter string, stripTabs bool) {
 			if !found {
 				continue
 			}
-			if at := commandAt(seg, func(string) {}); at >= 0 && isShellInterpreterCommand(seg[at]) {
+			if at := commandAt(seg); at >= 0 && isShellInterpreterCommand(seg[at]) {
 				// A shell executes its heredoc as commands, not inert prose.
 				return "", false
 			}
@@ -179,7 +179,7 @@ func isShellInterpreterCommand(cmd string) bool {
 }
 
 func isCollieReportSegment(seg []string) bool {
-	i := commandAt(seg, func(string) {})
+	i := commandAt(seg)
 	if i < 0 {
 		return false
 	}
@@ -363,9 +363,7 @@ func inspectScreenPostReportTools(screen string) (sawReport, hasToolAfter bool, 
 }
 
 func (sp *Super) trackWorkerReportLocked(w *Worker, at time.Time) {
-	if sp.workerReportState == nil {
-		sp.workerReportState = map[string]workerReportTrack{}
-	}
+	ensureMap(&sp.workerReportState)
 	sp.workerReportState[w.Name] = workerReportTrack{
 		owner: w, reportAt: at, lifecycleWorked: w.Background != nil,
 	}

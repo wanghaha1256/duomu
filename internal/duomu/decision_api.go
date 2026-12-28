@@ -59,10 +59,17 @@ func (s *Server) superDecide(w http.ResponseWriter, r *http.Request) {
 		// both answer at once.
 		sp.mu.Lock()
 		if e, _ := sp.entryLocked(body.ID); e != nil && e.Tone == "leader-decision" {
-			if s.humanLeaderAction(w, r) {
-				s.writeLeaderDecision(w, e, choice, "")
+			if !s.humanLeaderAction(w, r) {
+				sp.mu.Unlock()
+				return
 			}
+			entryID, err := sp.answerLeaderDecisionLocked(e, choice, "")
+			syncTaskIndex := sp.takeTaskIndexSyncNeededLocked()
 			sp.mu.Unlock()
+			if err == nil && syncTaskIndex {
+				sp.triggerRouterSync()
+			}
+			s.writeLeaderDecisionResult(w, entryID, choice, err)
 			return
 		}
 		d, readErr := sp.decisionResultLocked(body.ID)
@@ -115,7 +122,11 @@ func (s *Server) superDecide(w http.ResponseWriter, r *http.Request) {
 		default:
 			pane, sig = d.Pane, d.Sig
 		}
+		syncTaskIndex := sp.takeTaskIndexSyncNeededLocked()
 		sp.mu.Unlock()
+		if syncTaskIndex {
+			sp.triggerRouterSync()
+		}
 		if code != 0 {
 			writeJSON(w, code, out)
 			return
@@ -173,9 +184,7 @@ func (s *Server) superDecided(w http.ResponseWriter, r *http.Request) {
 	if e := sp.lastAskLocked(body.Pane); e != nil && e.Ask.Done != nil {
 		sp.settleAskLocked(body.Pane, choice, byYou)
 	} else if e != nil {
-		if sp.picked == nil {
-			sp.picked = map[string]Answer{}
-		}
+		ensureMap(&sp.picked)
 		sp.picked[body.Pane] = Answer{Choice: choice, By: byYou, At: time.Now()}
 	}
 	sp.mu.Unlock()

@@ -215,8 +215,16 @@ duomuApp.register(function* (shared) {
       return;
     }
     if (b.hasAttribute("data-conv-draft-cancel")) {
+      const discarded = shared.inboxDraft;
       shared.inboxDraftSeq++;
       shared.inboxDraft = null;
+      if (discarded?.source === "reminder") {
+        shared.inboxAiFooter = true;
+        shared.inboxAiFooterManual = false;
+        if (shared.activeInboxLink?.prefilled && (!discarded.reminderId || shared.activeInboxLink.draft === discarded.reminderId)) {
+          shared.activeInboxLink.prefilled = false;
+        }
+      }
       if (shared.inboxCur) globalThis.duomuInboxMention?.clear?.(shared.inboxCur, "aiDraft");
       (0, shared.drawAuto)(shared.autoData.inbox); return;
     }
@@ -309,18 +317,6 @@ duomuApp.register(function* (shared) {
         shared.marketUpdateAll = false;
       }
       await refreshExtAndMarkets();
-      drawHooks(); return;
-    }
-    if (b.hasAttribute("data-market-refresh")) {
-      (0, shared.busy)(b);
-      try {
-        const r = await (0, shared.api)("/api/ext-markets?fresh");
-        shared.autoData.markets = r;
-        delete shared.autoErr.markets;
-      } catch (err) {
-        shared.autoErr.markets = err?.message || (globalThis.DuomuI18n?.t("common.refreshFailed") ?? "刷新失败");
-        (0, shared.toast)(err.message, "attn");
-      } finally { (0, shared.busy)(b, false); }
       drawHooks(); return;
     }
     if (market && b.hasAttribute("data-market-disable")) {

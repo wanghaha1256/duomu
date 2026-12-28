@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -353,7 +352,7 @@ func (sp *Super) Spawn(spec SpawnSpec) (*Worker, <-chan error, error) {
 		return nil, nil, launchError("retry", fmt.Errorf("create worker instance: %w", err))
 	}
 	now := time.Now()
-	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Project: project, Task: task, Thread: thread, CreatedBy: by, CreatedAt: now, InstanceID: instanceID.String(), BusySince: now, Status: "starting", Session: resume, StopSession: resume, Topic: cleanTopic(spec.Topic), launching: true}
+	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Project: project, Task: task, Thread: thread, CreatedBy: by, CreatedAt: now, InstanceID: instanceID.String(), OutboxLockProtocol: true, BusySince: now, Status: "starting", Session: resume, StopSession: resume, Topic: cleanTopic(spec.Topic), launching: true}
 	if createdWT != nil {
 		w.WorktreeRepo = createdWT.Repo
 		w.WorktreePath = createdWT.Path
@@ -569,22 +568,9 @@ func (sp *Super) Spawn(spec SpawnSpec) (*Worker, <-chan error, error) {
 				err = launchError("configuration", err)
 			}
 		}
+		var env map[string]string
 		if err == nil {
-			env := map[string]string{
-				workerInstanceEnv:           w.InstanceID,
-				"COLLIE_WORKER_INSTANCE_ID": w.InstanceID,
-			}
-			if m.Local {
-				// A custom DUOMU_HOME/COLLIE_HOME must reach the worker's report CLI as an
-				// absolute path; the worker shell starts in the project directory.
-				home, absErr := filepath.Abs(sp.dir)
-				if absErr != nil {
-					err = fmt.Errorf("resolve Duomu home: %w", absErr)
-				} else {
-					env["DUOMU_HOME"] = home
-					env["COLLIE_HOME"] = home
-				}
-			}
+			env, err = sp.workerProcessEnv(w, m.Local)
 			if err == nil {
 				attemptedCreate = true
 				pane, ws, err = sp.s.startPreparedAgent(ctx, m.ID, kinds[kind], name, dir, name, alias, args, env)
@@ -612,7 +598,7 @@ func (sp *Super) Spawn(spec SpawnSpec) (*Worker, <-chan error, error) {
 				// First try to rebind a still-alive original pane or clear dead
 				// stale bindings; only when the name truly belongs to another
 				// live agent do we ask for a spare name.
-				if rp, rw, resolved, rerr := sp.reconcileNameTakenLaunch(ctx, m.ID, kind, name, dir, alias, args, resume, pane, ws, he); resolved {
+				if rp, rw, resolved, rerr := sp.reconcileNameTakenLaunchWithEnv(ctx, m.ID, kind, name, dir, alias, args, env, resume, pane, ws, he); resolved {
 					pane, ws, err = rp, rw, rerr
 					blocked = false
 					if rerr != nil {

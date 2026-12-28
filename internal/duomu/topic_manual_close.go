@@ -254,9 +254,7 @@ func (sp *Super) closeTopicLocked(name string) (bool, error) {
 	now := sp.now()
 	pendingIDs := sp.topicPendingIDsLocked(name, now)
 	if sp.db == nil {
-		if sp.st.Dismissed == nil {
-			sp.st.Dismissed = map[string]bool{}
-		}
+		ensureMap(&sp.st.Dismissed)
 		for _, id := range pendingIDs {
 			sp.st.Dismissed[id] = true
 		}
@@ -275,9 +273,7 @@ func (sp *Super) closeTopicLocked(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if extraKV == nil {
-		extraKV = map[string]string{}
-	}
+	ensureMap(&extraKV)
 	extraKV[topicManualCloseKVKey] = string(manualJSON)
 
 	nextDismissed := make(map[string]bool, len(sp.st.Dismissed)+len(pendingIDs))
@@ -371,9 +367,7 @@ func (sp *Super) undoCloseTopicLocked(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if extraKV == nil {
-		extraKV = map[string]string{}
-	}
+	ensureMap(&extraKV)
 	extraKV[topicManualCloseKVKey] = string(manualJSON)
 
 	nextDismissed := make(map[string]bool, len(sp.st.Dismissed))
@@ -430,9 +424,7 @@ func (sp *Super) undoCloseTopicLocked(name string) (bool, error) {
 		if !dropSet[id] {
 			if e, idx := sp.entryLocked(id); idx < 0 && e != nil {
 				// Cold-start state may never have allocated heldCache.
-				if sp.heldCache == nil {
-					sp.heldCache = map[string]*Entry{}
-				}
+				ensureMap(&sp.heldCache)
 				sp.heldCache[id] = e
 			}
 		}
@@ -448,9 +440,7 @@ func (sp *Super) undoCloseTopicLocked(name string) (bool, error) {
 }
 
 func (sp *Super) setManualCloseLocked(name string, rec manualCloseRecord) {
-	if sp.topicManualClosed == nil {
-		sp.topicManualClosed = map[string]manualCloseRecord{}
-	}
+	ensureMap(&sp.topicManualClosed)
 	sp.topicManualClosed[name] = rec
 	sp.topicManualDirty = true
 }
@@ -477,9 +467,7 @@ func (sp *Super) commitManualCloseMapLocked(mutate func(next map[string]manualCl
 	if err != nil {
 		return false, err
 	}
-	if extraKV == nil {
-		extraKV = map[string]string{}
-	}
+	ensureMap(&extraKV)
 	extraKV[topicManualCloseKVKey] = string(manualJSON)
 	nextState := *sp.st
 	if err := sp.saveStateDeltaLocked(&nextState, extraKV); err != nil {

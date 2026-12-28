@@ -1,5 +1,7 @@
 package io.github.taosama.duomu.ui
 
+import androidx.annotation.StringRes
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -342,17 +344,7 @@ internal fun TaskDashboardRow(item: TaskItem, pendingDecision: String?, onRoute:
         ) {
             Text(if (pendingDecision != null) "待确认 · " + item.title else item.title,
                 style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val status = stringResource(
-                when (item.status) {
-                    "wait" -> R.string.companion_task_wait
-                    "work" -> R.string.companion_task_work
-                    "ship" -> R.string.companion_task_ship
-                    "review" -> R.string.companion_task_review
-                    "offline" -> R.string.companion_task_offline
-                    "stalled" -> R.string.companion_task_stalled
-                    else -> R.string.companion_task_idle
-                },
-            )
+            val status = stringResource(item.status.taskStatusLabel())
             val copy = if (item.summary.isBlank()) status
                 else stringResource(R.string.home_working_summary, status, item.summary)
             Text(
@@ -455,3 +447,14 @@ private fun RowTitle(title: String, modifier: Modifier = Modifier) {
 
 private fun Modifier.clickableRoute(route: String?, onRoute: (String) -> Unit): Modifier =
     if (route == null) this else clickable(role = Role.Button) { onRoute(route) }
+
+@StringRes
+internal fun String.taskStatusLabel(widget: Boolean = false): Int = when (this) {
+    "wait" -> if (widget) R.string.mailbox_pending else R.string.companion_task_wait
+    "work" -> if (widget) R.string.mailbox_status_work else R.string.companion_task_work
+    "ship" -> if (widget) R.string.mailbox_status_ship else R.string.companion_task_ship
+    "review" -> if (widget) R.string.mailbox_status_review else R.string.companion_task_review
+    "offline" -> if (widget) R.string.mailbox_computer_offline else R.string.companion_task_offline
+    "stalled" -> if (widget) R.string.mailbox_status_stalled else R.string.companion_task_stalled
+    else -> if (widget) R.string.mailbox_status_idle else R.string.companion_task_idle
+}

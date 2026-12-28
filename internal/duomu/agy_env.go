@@ -197,9 +197,7 @@ func extractProxyEnv(get func(string) string) map[string]string {
 	var out map[string]string
 	for _, k := range agyProxyEnvKeys {
 		if v := strings.TrimSpace(get(k)); v != "" && validAgyProxyEnvValue(k, v) {
-			if out == nil {
-				out = map[string]string{}
-			}
+			ensureMap(&out)
 			out[k] = v
 		}
 	}
@@ -229,9 +227,7 @@ func mergeProxyMapNoProxy(primary, fallback map[string]string) map[string]string
 		return primary
 	}
 	out := maps.Clone(primary)
-	if out == nil {
-		out = map[string]string{}
-	}
+	ensureMap(&out)
 	if setU {
 		out["NO_PROXY"] = merged
 	}
@@ -308,7 +304,7 @@ func (s *Server) agyAliasProxyEnv(_ context.Context) map[string]string {
 	if snap, ok := s.aliases.get(""); ok && len(snap.rep.Aliases) > 0 {
 		aliases = snap.rep.Aliases
 	} else {
-		aliases = readStaticAgyAliases(s.home)
+		_, aliases = loadStaticShellConfig(s.home)
 	}
 	if len(aliases) == 0 {
 		return nil

@@ -25,6 +25,7 @@ BROWSER_TESTS = (
     "scripts/test/inbox-message-hotspots-browser.test.mjs",
     "scripts/test/inbox-urgent-mention-browser.test.mjs",
     "scripts/test/inbox-draft-reply-target-browser.test.mjs",
+    "scripts/test/inbox-profile-browser.test.mjs",
     "scripts/test/ext-usage-market-browser.test.mjs",
     "scripts/test/header-status-fresh-timeout-browser.test.mjs",
     "scripts/test/icon-tooltip-browser.test.mjs",
@@ -39,6 +40,7 @@ BROWSER_TESTS = (
     "scripts/test/opt-double-click-browser.test.mjs",
     "scripts/test/model-picker-diag-browser.test.mjs",
     "scripts/test/file-reader-rich-markdown-browser.test.mjs",
+    "scripts/test/preview-inline-git-diff-browser.test.mjs",
     "scripts/test/boot-logo-loader-browser.test.mjs",
 )
 

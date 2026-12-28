@@ -27,12 +27,14 @@ type storedInboxDraft struct {
 	CreatedAt    time.Time          `json:"created_at"`
 	SettledAt    int64              `json:"settled_at,omitempty"`
 	Trigger      string             `json:"trigger"`
+	Machine      string             `json:"machine,omitempty"`
 	Continuation *draftContinuation `json:"continuation,omitempty"`
+	AuthScope    *draftAuthScope    `json:"auth_scope,omitempty"`
 }
 
 func (s *storedInboxDraft) restore() *inboxDraft {
 	d := &s.inboxDraft
-	d.CreatedAt, d.triggerID, d.continuation = s.CreatedAt, s.Trigger, s.Continuation
+	d.CreatedAt, d.triggerID, d.continuation, d.authScope, d.machine = s.CreatedAt, s.Trigger, s.Continuation, s.AuthScope, s.Machine
 	d.persisted, d.done = true, make(chan struct{})
 	if d.Status != "pending" {
 		close(d.done)
@@ -40,13 +42,13 @@ func (s *storedInboxDraft) restore() *inboxDraft {
 	return d
 }
 
-func (h *extHost) queueActionDraft(conv, via, target, prompt string, c *draftContinuation) (*inboxDraft, error) {
+func (h *extHost) queueActionDraft(conv, via, target, prompt string, c *draftContinuation, authScope *draftAuthScope, machine string) (*inboxDraft, error) {
 	id, err := newDraftID()
 	if err != nil {
 		return nil, err
 	}
 	d := &inboxDraft{ID: id, Conv: conv, Via: via, Status: "pending", WaitFor: draftWaitPoll,
-		persisted: true, CreatedAt: h.sp.now(), continuation: c, done: make(chan struct{})}
+		persisted: true, machine: machine, CreatedAt: h.sp.now(), continuation: c, authScope: authScope, done: make(chan struct{})}
 	if c != nil {
 		d.WaitFor = draftWaitEvent
 	}
@@ -56,6 +58,7 @@ func (h *extHost) queueActionDraft(conv, via, target, prompt string, c *draftCon
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	t, th := sp.prepareTriggerLocked(inboxDraftSource, draftThreadPrefix+d.ID, "you", prompt, "", target, d.ID)
+	t.DraftAuthScope = authScope
 	d.triggerID = t.ID
 	if err := sp.commitActionDraftLocked(d, t, th, ""); err != nil {
 		return nil, err
@@ -67,7 +70,7 @@ func (h *extHost) queueActionDraft(conv, via, target, prompt string, c *draftCon
 
 func (sp *Super) commitActionDraftLocked(d *inboxDraft, t *Trigger, th *Thread, receipt string) error {
 	var canceled *Trigger
-	if d.Status == "error" && (d.Error == draftExpired || d.Error == draftThreadCanceled) {
+	if d.Status == "error" && (d.Error == draftExpired || d.Error == draftThreadCanceled || d.Error == draftAuthCanceled) {
 		generation, err := sp.deliveryTriggerLocked(d.triggerID)
 		if err != nil {
 			return err
@@ -82,7 +85,7 @@ func (sp *Super) commitActionDraftLocked(d *inboxDraft, t *Trigger, th *Thread, 
 	}
 	defer tx.Rollback()
 	stored := storedInboxDraft{inboxDraft: *d, CreatedAt: d.CreatedAt,
-		Trigger: d.triggerID, Continuation: d.continuation}
+		Trigger: d.triggerID, Machine: d.machine, Continuation: d.continuation, AuthScope: d.authScope}
 	if d.Status != "pending" {
 		stored.SettledAt = sp.now().Unix()
 	}
@@ -160,9 +163,17 @@ func (h *extHost) draftPersistedPending(id string) (bool, error) {
 	return status == "pending", nil
 }
 
-// dropCachedDraft removes a stale in-memory draft after the database settled it.
-func (h *extHost) dropCachedDraft(id string) {
-	delete(h.drafts, id)
+func (h *extHost) draftTriggerRevoked(triggerID string) (bool, error) {
+	if triggerID == "" || h.sp == nil {
+		return false, nil
+	}
+	h.sp.mu.Lock()
+	defer h.sp.mu.Unlock()
+	t, err := h.sp.deliveryTriggerLocked(triggerID)
+	if err != nil || t == nil {
+		return false, err
+	}
+	return t.scopedDraft() && t.Status == "ignored" && t.CancelReason == larkCancelReasonAccessRevoked && len(t.Deliveries) == 0, nil
 }
 
 // invalidateDrafts drops in-memory drafts that a committed thread deletion
@@ -192,7 +203,7 @@ func (h *extHost) settleDraft(id, text, errMsg string) (bool, error) {
 		if !pending {
 			// Thread deletion already settled this draft in the database; the
 			// in-memory copy is stale and must not stage another outcome.
-			h.dropCachedDraft(id)
+			delete(h.drafts, id)
 			return false, nil
 		}
 	}
@@ -206,7 +217,7 @@ func (h *extHost) settleDraft(id, text, errMsg string) (bool, error) {
 	if !d.persisted {
 		now = time.Now()
 	}
-	if !now.Before(d.CreatedAt.Add(draftTimeout)) {
+	if errMsg != draftAuthCanceled && !now.Before(d.CreatedAt.Add(draftTimeout)) {
 		return false, nil
 	}
 	return true, h.stageDraftLocked(d, text, errMsg)
@@ -237,7 +248,7 @@ func (h *extHost) commitDraftResultLocked(d *inboxDraft) error {
 			return err
 		}
 		if !pending {
-			h.dropCachedDraft(d.ID)
+			delete(h.drafts, d.ID)
 			d.staged = nil
 			return nil
 		}
@@ -295,11 +306,15 @@ func (h *extHost) advanceActionDrafts(now time.Time) {
 		if !pending {
 			// The database settled this draft (e.g. its thread was deleted);
 			// drop the stale in-memory copy without creating a continuation.
-			h.dropCachedDraft(id)
+			delete(h.drafts, id)
 			continue
 		}
 		if d.staged != nil {
 			err = h.commitDraftResultLocked(d)
+		} else if revoked, rerr := h.draftTriggerRevoked(d.triggerID); rerr != nil {
+			err = rerr
+		} else if revoked {
+			err = h.stageDraftLocked(d, "", draftAuthCanceled)
 		} else if !now.Before(d.CreatedAt.Add(draftTimeout)) {
 			err = h.stageDraftLocked(d, "", draftExpired)
 		}

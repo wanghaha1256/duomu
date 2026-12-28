@@ -37,9 +37,7 @@ func addEnv(env map[string]string, kv string) map[string]string {
 	if !ok || k == "" {
 		return env
 	}
-	if env == nil {
-		env = map[string]string{}
-	}
+	ensureMap(&env)
 	if _, seen := env[k]; !seen { // the first one is what getenv returns
 		env[k] = v
 	}
@@ -179,7 +177,7 @@ func typedName(home string, names []string, started time.Time) (near, most strin
 				continue
 			}
 			for _, seg := range segments(words) {
-				i := commandAt(seg, func(string) {})
+				i := commandAt(seg)
 				if i < 0 || !slices.Contains(names, seg[i]) {
 					continue
 				}

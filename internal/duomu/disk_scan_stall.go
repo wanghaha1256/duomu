@@ -44,9 +44,7 @@ type diskPathSet struct {
 func (s *diskPathSet) add(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.counts == nil {
-		s.counts = make(map[string]int)
-	}
+	ensureMap(&s.counts)
 	s.counts[path]++
 }
 
@@ -84,7 +82,6 @@ type diskWhere struct {
 // subdirectory. The walker publishes partial totals, a heartbeat and the
 // directory it is working on; its owner abandons it when the heartbeat stops.
 type diskTask struct {
-	path   string
 	cancel context.CancelFunc
 	slots  chan struct{}
 	beat   atomic.Int64
@@ -110,7 +107,7 @@ type diskTask struct {
 
 func newDiskTask(parent context.Context, slots chan struct{}, path string, private bool) (context.Context, *diskTask) {
 	ctx, cancel := context.WithCancel(parent)
-	task := &diskTask{path: path, cancel: cancel, slots: slots, holding: slots != nil}
+	task := &diskTask{cancel: cancel, slots: slots, holding: slots != nil}
 	task.beat.Store(time.Now().UnixNano())
 	task.where.Store(&diskWhere{path, private})
 	return ctx, task
@@ -188,9 +185,7 @@ func (t *diskTask) finish() {
 func (t *diskTask) track(fork *diskTask) {
 	t.treeMu.Lock()
 	defer t.treeMu.Unlock()
-	if t.tree == nil {
-		t.tree = make(map[*diskTask]struct{})
-	}
+	ensureMap(&t.tree)
 	t.tree[fork] = struct{}{}
 	fork.job = t
 }

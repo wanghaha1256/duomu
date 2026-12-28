@@ -65,6 +65,8 @@ duomuApp.register(function* (shared) {
       inboxDraftSeq++;
       shared.inboxInput = "";
       shared.inboxDraft = null;
+      shared.inboxAiFooter = true;
+      shared.inboxAiFooterManual = false;
       shared.inboxUnread = hadUnread > 0 ? { conv: id, anchorId: "", count: hadUnread, jump: true,
         appUnread: prevConv.app_unread, base: prevConv.read_base, atMe: !!prevConv.at_me } : null;
       shared.inboxLark.reset(id);
@@ -122,7 +124,21 @@ duomuApp.register(function* (shared) {
     if (!control || control.contains(e.relatedTarget)) return;
     const id = shared.inboxCur;
     requestAnimationFrame(() => {
-      if (id && id === shared.inboxCur && (0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox, null, true);
+      if (id && id === shared.inboxCur && (0, shared.inboxOpen)()) {
+        if (shared.inboxDraft && !shared.inboxDraft.loading && !shared.inboxDraft.text) {
+          const cleared = shared.inboxDraft;
+          shared.inboxDraft = null;
+          if (cleared.source === "reminder") {
+            shared.inboxAiFooter = true;
+            shared.inboxAiFooterManual = false;
+            if (activeInboxLink?.prefilled && (!cleared.reminderId || activeInboxLink.draft === cleared.reminderId)) {
+              activeInboxLink.prefilled = false;
+            }
+          }
+          globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
+        }
+        (0, shared.drawAuto)(autoData.inbox, null, true);
+      }
     });
   }
   (0, shared.$)("#auto-body").addEventListener("focusout", refreshInboxAfterBlur);
@@ -137,7 +153,7 @@ duomuApp.register(function* (shared) {
     inboxDraftSeq++;
     shared.inboxPreviewSelection = false;
     shared.inboxJumpBack = null;
-    shared.inboxCur = ""; shared.inboxDetail = shared.inboxPreview = null; shared.inboxCfgOpen = false; shared.inboxSentBanner = ""; shared.inboxDraft = null; shared.inboxInput = "";
+    shared.inboxCur = ""; shared.inboxDetail = shared.inboxPreview = null; shared.inboxCfgOpen = false; shared.inboxSentBanner = ""; shared.inboxDraft = null; shared.inboxInput = ""; shared.inboxAiFooter = true; shared.inboxAiFooterManual = false;
     if (prevId) globalThis.duomuInboxMention?.clear?.(prevId);
     shared.inboxLark.reset();
     (0, shared.resetInboxReads)();
@@ -187,9 +203,7 @@ duomuApp.register(function* (shared) {
     if (!id) return;
     const seq = ++inboxDraftSeq;
     const current = () => inboxDraftSeq === seq && shared.inboxCur === id;
-    const curConv = shared.inboxDetail?.conv;
     const previous = shared.inboxDraft?.conv === id ? shared.inboxDraft : null;
-    const keepFooter = curConv?.no_footer || curConv?.owner ? false : (previous ? !!previous.footer : true);
     const previousText = previous?.text || "";
     const currentDraft = tone && tone !== "regenerate" ? previousText : "";
     const reminderMeta = { source: previous?.source, reminderId: previous?.reminderId };
@@ -203,12 +217,23 @@ duomuApp.register(function* (shared) {
         filePaths = draftFiles.map((f) => f.path).filter(Boolean);
       } catch (err) { if (current()) (0, shared.toast)(err.message, "attn"); return; }
     }
+    const curConv = shared.inboxDetail?.conv;
+    const latestDraft = shared.inboxDraft?.conv === id ? shared.inboxDraft : null;
+    const footerEl = typeof shared.$ === "function" ? (0, shared.$)("#inbox-detail [data-conv-draft-footer]") : null;
+    const keepFooter = curConv?.no_footer || curConv?.owner
+      ? false
+      : footerEl
+        ? !!footerEl.checked
+        : latestDraft
+          ? !!latestDraft.footer
+          : shared.inboxAiFooter !== false;
+    const keepFooterManual = latestDraft ? !!latestDraft.footerManual : !!shared.inboxAiFooterManual;
     const startedAt = performance.now();
-    const draft = { conv: id, text: tone ? previousText : "", loading: true, footer: keepFooter, startedAt, deliveryStatus: "submitting", ...reminderMeta };
+    const draft = { conv: id, text: tone ? previousText : "", loading: true, footer: keepFooter, footerManual: keepFooterManual, startedAt, deliveryStatus: "submitting", ...reminderMeta };
     const active = () => current() && shared.inboxDraft === draft;
     const restoreDraft = (via) => {
       const text = draft.text || previousText;
-      shared.inboxDraft = text ? { conv: id, text, loading: false, footer: draft.footer, via: via || previous?.via, ...reminderMeta } : null;
+      shared.inboxDraft = text ? { conv: id, text, loading: false, footer: draft.footer, footerManual: draft.footerManual, via: via || previous?.via, ...reminderMeta } : null;
       if (!text) globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
       if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
     };
@@ -234,7 +259,7 @@ duomuApp.register(function* (shared) {
         (0, shared.toast)(res.error || (globalThis.DuomuI18n?.t("inbox.draftFail") ?? "起草失败"), "attn");
         return;
       }
-      shared.inboxDraft = { conv: id, id: res.id || "", text: res.draft || "", loading: false, footer: draft.footer, via: res.via || "", ...reminderMeta };
+      shared.inboxDraft = { conv: id, id: res.id || "", text: res.draft || "", loading: false, footer: draft.footer, footerManual: draft.footerManual, via: res.via || "", ...reminderMeta };
       globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
       if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
     } catch (err) {
@@ -450,9 +475,12 @@ duomuApp.register(function* (shared) {
           (!shared.inboxDraft || (shared.inboxDraft.source === "reminder" && shared.inboxDraft.reminderId === link.draft))) {
         const targetConv = shared.inboxDetail?.conv?.id === conv ? shared.inboxDetail.conv : shared.inboxList.present(autoData.inbox)?.convs?.find((c) => c.id === conv);
         const hasAI = targetConv && window.duomuExtConv.sendProfile(targetConv).hasAI;
+        const ruleFooter = !!(res.watch_rule_id && !res.watch_no_ai_footer);
+        shared.inboxAiFooter = true;
+        shared.inboxAiFooterManual = false;
         if (hasAI) {
           shared.inboxMode = "ai";
-          shared.inboxDraft = { conv, text: res.draft, loading: false, footer: !!(res.watch_rule_id && !res.watch_no_ai_footer), via: "Duomu", source: "reminder", reminderId: link.draft };
+          shared.inboxDraft = { conv, text: res.draft, loading: false, footer: ruleFooter, footerManual: false, via: "Duomu", source: "reminder", reminderId: link.draft };
           globalThis.duomuInboxMention?.clear?.(conv, "aiDraft");
         } else {
           shared.inboxMode = "reply";
@@ -460,8 +488,6 @@ duomuApp.register(function* (shared) {
           globalThis.duomuInboxMention?.clear?.(conv, "reply");
         }
         link.prefilled = true;
-        link.watchRuleID = res.watch_rule_id || "";
-        link.watchNoAIFooter = !!res.watch_no_ai_footer;
         (0, shared.drawAuto)(autoData.inbox);
       } else {
         (0, shared.toast)((globalThis.DuomuI18n?.t("inbox.composerChanged") ?? "回复框已变化，草稿未填入。可从聊天再次打开草稿。"), "attn");
@@ -534,11 +560,85 @@ duomuApp.register(function* (shared) {
       text: (globalThis.DuomuI18n?.t("inbox.readAllAskText", { channels: back.join(sep) }) ?? "{channels}里也会标为已读（接入里开着「同步为已读」）。".replace(/\{(\w+)\}/g, (_, k) => ({ channels: back.join(sep) })[k] ?? "")),
       ok: (globalThis.DuomuI18n?.t("inbox.readAll") ?? "全部已读"),
     }))) return;
+    const ids = convs.map((c) => c.id);
+    if (typeof shared.inboxList?.cancelRead === "function") {
+      for (const id of ids) shared.inboxList.cancelRead(id);
+    }
+    const invalidatedBefore = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(ids) : false;
     (0, shared.busy)(button);
-    try { const res = await (0, shared.api)("/api/inbox/read-all", { body: { ids: convs.map((c) => c.id) } }); (0, shared.toast)((globalThis.DuomuI18n?.t("inbox.readAllDone", { n: res.read }) ?? "{n} 个会话已读".replace(/\{(\w+)\}/g, (_, k) => ({ n: res.read })[k] ?? ""))); }
-    catch (err) { (0, shared.toast)(err.message, "attn"); }
-    await fetchAuto("inbox").catch(() => {});
-    if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox);
+    try {
+      const res = await (0, shared.api)("/api/inbox/read-all", { body: { ids } });
+      const msg = res?.local_only > 0
+        ? (globalThis.DuomuI18n?.t("inbox.readAllDoneLocalOnly", { n: res.read, local: res.local_only }) ?? `${res.read} 个会话已读（其中 ${res.local_only} 个仅在 Duomu 已读）`)
+        : (globalThis.DuomuI18n?.t("inbox.readAllDone", { n: res.read }) ?? "{n} 个会话已读".replace(/\{(\w+)\}/g, (_, k) => ({ n: res.read })[k] ?? ""));
+      (0, shared.toast)(msg);
+    } catch (err) {
+      const d = err?.data;
+      if (d?.sync_failed > 0 && d?.read > 0) {
+        const msg = d.local_only > 0
+          ? (globalThis.DuomuI18n?.t("inbox.readAllPartialLocalOnly", { n: d.read, failed: d.sync_failed, local: d.local_only }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个同步失败，${d.local_only} 个仅在 Duomu 已读`)
+          : (globalThis.DuomuI18n?.t("inbox.readAllPartial", { n: d.read, failed: d.sync_failed }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个未能同步`);
+        (0, shared.toast)(msg, "attn");
+      } else {
+        (0, shared.toast)(err.message, "attn");
+      }
+    }
+    const invalidatedAfter = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(ids) : false;
+    await fetchAuto("inbox", { force: true }).catch(() => {});
+    if (typeof shared.inboxDetails === "object" && shared.inboxDetails?.delete) {
+      for (const id of ids) shared.inboxDetails.delete(id);
+    }
+    if (typeof shared.inboxCur === "string" && shared.inboxCur && ids.includes(shared.inboxCur)) {
+      const latest = autoData.inbox?.convs?.find((c) => c.id === shared.inboxCur);
+      if (latest) {
+        const latestUnread = latest.unread || 0;
+        const latestAppUnread = latest.app_unread || 0;
+        const latestReadBase = latest.read_base || 0;
+        const mergeReadConv = (conv) => ({
+          ...conv,
+          unread: latestUnread,
+          at_me: !!latest.at_me,
+          app_unread: latestAppUnread,
+          read_base: latestReadBase,
+          ...(latest.read_source !== undefined && { read_source: latest.read_source }),
+          ...(latest.read_through !== undefined && { read_through: latest.read_through }),
+        });
+        if (typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
+          shared.inboxDetail = { ...shared.inboxDetail, conv: mergeReadConv(shared.inboxDetail.conv) };
+        }
+        if (typeof shared.inboxPreview === "object" && shared.inboxPreview?.conv?.id === shared.inboxCur) {
+          shared.inboxPreview = { ...shared.inboxPreview, conv: mergeReadConv(shared.inboxPreview.conv) };
+        }
+        if (typeof shared.inboxUnread !== "undefined" && shared.inboxUnread?.conv === shared.inboxCur) {
+          if (!latestUnread) {
+            shared.inboxUnread = null;
+          } else {
+            shared.inboxUnread = {
+              conv: shared.inboxCur,
+              anchorId: "",
+              count: latestUnread,
+              jump: false,
+              appUnread: latestAppUnread,
+              base: latestReadBase,
+              atMe: !!latest.at_me,
+            };
+            if (typeof shared.resolveInboxUnread === "function" && typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
+              (0, shared.resolveInboxUnread)(shared.inboxDetail);
+            }
+          }
+        }
+        if (typeof shared.resetInboxReads === "function") (0, shared.resetInboxReads)();
+      }
+      if ((invalidatedBefore || invalidatedAfter) && !(typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) && typeof shared.loadConv === "function") {
+        void (0, shared.loadConv)().then(() => {
+          if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox, null, true);
+        }).catch(() => {});
+      }
+    }
+    if ((0, shared.inboxOpen)()) {
+      (0, shared.drawAuto)(autoData.inbox);
+      if (typeof shared.syncConvJumps === "function") (0, shared.syncConvJumps)();
+    }
     (0, shared.busy)(button, false);
   }
   function handleInboxToolbar(button) {

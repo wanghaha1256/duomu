@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	workerIdleGCMinutesEnv           = "DUOMU_WORKER_IDLE_GC_MINUTES"
 	defaultWorkerGCInterval          = 2 * time.Minute
 	defaultWorkerGCGracePeriod       = 2 * time.Minute
 	defaultWorkerGCIdle              = 120 * time.Minute
@@ -83,9 +82,7 @@ func (sp *Super) touchWorkerActivityLocked(name string, now time.Time) {
 	if sp == nil || name == "" {
 		return
 	}
-	if sp.gc.activity == nil {
-		sp.gc.activity = map[string]time.Time{}
-	}
+	ensureMap(&sp.gc.activity)
 	if now.After(sp.gc.activity[name]) {
 		sp.gc.activity[name] = now
 	}
@@ -310,9 +307,7 @@ func (sp *Super) hibernateWorker(ctx context.Context, c workerGCCandidate, now t
 		if cur, ok := sp.workerMatchesGenerationLocked(c.name, c.worker, c.createdAt); ok {
 			cur.stopping = false
 		}
-		if sp.gc.backoff == nil {
-			sp.gc.backoff = map[string]time.Time{}
-		}
+		ensureMap(&sp.gc.backoff)
 		sp.gc.backoff[c.name] = now.Add(guardDur(sp.gc.failBackoff, defaultWorkerGCFailBackoff))
 		sp.mu.Unlock()
 	}

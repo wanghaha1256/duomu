@@ -907,11 +907,19 @@ test("R2 P1-4 + R3 P1-3/P1-4: Pro Feishu brief/GIF enforce zero pre-selection, m
     assert.ok(initState.labFontSize >= 11.5 && initState.labFontSize <= 12.5, `expected .pb-lark-lab 12-12.5px, got ${initState.labFontSize}`);
     assert.ok(initState.options.length >= 3, `expected placeholder + >=2 Feishu options, got ${JSON.stringify(initState.options)}`);
 
-    // Explicitly pick the 2nd real recipient via the custom .pick dropdown.
+    // Bot recipient hides AI footer checkbox; self-send 2nd recipient MUST show it checked by default and toggleable.
     const secondOpt = initState.options[2];
+    const botOpt = initState.options.find((o) => o.value.startsWith("lark-bot:"));
+    assert.ok(botOpt, `expected at least one lark-bot option, got ${JSON.stringify(initState.options)}`);
+    await dlg.locator(".pb-lark-row .pick").click();
+    await page.locator('.pick-pop [role="option"]', { hasText: botOpt.text }).click();
+    assert.equal(await dlg.locator("[data-pb-lark-footer-wrap]").isVisible(), false, `bot recipient ${botOpt.text} must hide AI footer checkbox`);
+
     await dlg.locator(".pb-lark-row .pick").click();
     await page.locator('.pick-pop [role="option"]', { hasText: secondOpt.text }).click();
     assert.equal(await dlg.locator('[data-preview-action="lark-confirm"]').isDisabled(), false);
+    assert.equal(await dlg.locator("[data-pb-lark-footer-wrap]").isVisible(), true, `self-send recipient ${secondOpt.text} must show AI footer checkbox`);
+    assert.equal(await dlg.locator("[data-pb-lark-footer]").isChecked(), true);
 
     // Cancel confirmation -> verify confirmation shows recipient + sender identity, ZERO /api/inbox/reply requests!
     await dlg.locator('[data-preview-action="lark-confirm"]').click();
@@ -925,13 +933,16 @@ test("R2 P1-4 + R3 P1-3/P1-4: Pro Feishu brief/GIF enforce zero pre-selection, m
       window.promptTestRequests.filter((r) => r.path === "/api/inbox/reply").length);
     assert.equal(repliesAfterCancel, 0);
 
-    // Confirm send -> POST /api/inbox/reply targets the EXPLICITLY SELECTED 2nd recipient!
+    // Uncheck AI footer and confirm send -> POST /api/inbox/reply targets the EXPLICITLY SELECTED 2nd recipient with ai_footer: false!
+    await dlg.locator("[data-pb-lark-footer]").uncheck();
+    assert.equal(await dlg.locator("[data-pb-lark-footer]").isChecked(), false);
     await dlg.locator('[data-preview-action="lark-confirm"]').click();
     await page.locator("#ask-ok").click();
     await dlg.waitFor({ state: "hidden" });
     const briefSent = await page.evaluate(() =>
       window.promptTestRequests.find((r) => r.path === "/api/inbox/reply")?.body);
     assert.equal(briefSent?.id, secondOpt.value, JSON.stringify(briefSent));
+    assert.equal(briefSent?.ai_footer, false, JSON.stringify(briefSent));
 
     // R3 P1-3 GIF media filtering + zero pre-selection + confirmed attachment send!
     await msg.hover();
@@ -1932,4 +1943,128 @@ test("R2 regression: English Add disabled starter -> open Edit -> Save unchanged
     assert.deepEqual(goMultiSave.fields.map((f) => f.name), ["目标语言", "风格"]);
     assert.deepEqual(goMultiSave.fields[0].options, ["英文", "简体中文", "日文", "韩文", "法文", "德文"]);
     assert.deepEqual(goMultiSave.fields[1].options, ["自然专业", "简明口语", "正式书面"]);
+  }));
+
+test("English edits to built-in and starter fill parameters persist across reopen, fill modal, and zh/en switches", { skip: !playwright }, () =>
+  withPage({ width: 1440, height: 900, hash: "#/auto/hooks/ext/prompt-buttons" }, async (page) => {
+    const hanzi = /[\u4e00-\u9fff]+/g;
+    await page.evaluate(() => { window.DuomuI18n.setLang("en"); });
+    const mount = page.locator("#pb-panel-mount");
+    await mount.locator("[data-pb-defaults-card]").waitFor();
+    const dlg = page.locator("dialog.pb-editor-sheet[open]");
+
+    // 1. Built-in "plan": edit Goal default & uncheck Optional on Scope or constraints in EN.
+    await mount.locator('[data-pb-edit="plan"]').click();
+    await dlg.waitFor({ state: "visible" });
+    await dlg.locator('[data-pb-param-def="0"]').fill("Audit auth flow");
+    const opt1 = dlg.locator('[data-pb-param-opt="1"]');
+    assert.equal(await opt1.isChecked(), true);
+    await opt1.uncheck();
+    await dlg.locator("[data-pb-ed-save]").click();
+    await dlg.waitFor({ state: "hidden" });
+
+    // Reopen in EN: edited default & unchecked optional must NOT be overwritten by static fields_en.
+    await mount.locator('[data-pb-edit="plan"]').click();
+    await dlg.waitFor({ state: "visible" });
+    assert.equal(await dlg.locator('[data-pb-param-def="0"]').inputValue(), "Audit auth flow");
+    assert.equal(await dlg.locator('[data-pb-param-opt="1"]').isChecked(), false);
+    assert.deepEqual((await dlg.innerText()).match(hanzi) || [], [], "reopened EN plan editor must not leak Hanzi");
+    await page.keyboard.press("Escape");
+    await dlg.waitFor({ state: "hidden" });
+
+    // Trigger "Break down a plan" fill modal from main chat composer in EN.
+    await page.evaluate(() => { location.hash = "#/collie"; });
+    const planBtn = action(page, "#super-composer", "Break down a plan");
+    await planBtn.click();
+    const fillDlg = page.locator("#prompt-library[open]");
+    await fillDlg.waitFor({ state: "visible" });
+    assert.equal(await fillDlg.locator("#prompt-field-0").inputValue(), "Audit auth flow");
+    const scopeLabel = await fillDlg.locator('label[for="prompt-field-1"]').innerText();
+    assert.doesNotMatch(scopeLabel, /optional/i, "Scope or constraints must no longer be marked optional");
+    assert.equal(await fillDlg.locator('[data-action="insert"]').isDisabled(), true, "confirm stays disabled while required field 2 is empty");
+    await fillDlg.locator("#prompt-field-1").fill("No schema changes");
+    assert.equal(await fillDlg.locator('[data-action="insert"]').isDisabled(), false);
+    await page.keyboard.press("Escape");
+    await fillDlg.waitFor({ state: "hidden" });
+
+    // Switch to ZH and verify saved parameters carry over cleanly with Chinese field names.
+    await page.evaluate(() => {
+      window.DuomuI18n.setLang("zh");
+      location.hash = "#/auto/hooks/ext/prompt-buttons";
+    });
+    await mount.locator('[data-pb-edit="plan"]').waitFor({ state: "visible" });
+    await mount.locator('[data-pb-edit="plan"]').click();
+    await dlg.waitFor({ state: "visible" });
+    assert.equal(await dlg.locator('[data-pb-param-def="0"]').inputValue(), "Audit auth flow");
+    assert.equal(await dlg.locator('[data-pb-param-opt="1"]').isChecked(), false);
+    await page.keyboard.press("Escape");
+    await dlg.waitFor({ state: "hidden" });
+
+    // 2. Starter "pro-multi-translate" (Go-exact 2-field shape): edit default option & custom options in EN.
+    await page.evaluate(async () => {
+      window.DuomuI18n.setLang("en");
+      const res = await fetch("/api/prompt-buttons", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save",
+          item: {
+            id: "pb_en_multi_edit",
+            starter_id: "pro-multi-translate",
+            enabled: true,
+            label: "多语种精翻",
+            label_en: "Multi-language translate",
+            icon: "globe",
+            tone: "language",
+            mode: "preview",
+            mounts: { dock: "none", selection: true, selection_in: ["chat", "doc", "file", "inbox"] },
+            fields: [
+              { name: "目标语言", type: "select", options: ["英文", "简体中文", "日文", "韩文", "法文", "德文"], default: "英文" },
+              { name: "风格", type: "select", options: ["自然专业", "简明口语", "正式书面"], default: "自然专业" },
+            ],
+            prompt: "请将选中内容翻译为「{{?目标语言}}」（风格：{{?风格}}）：\n1. 保留代码块、命令、路径、URL、API 字段与产品专有名词原文；\n2. 只输出可直接使用的译文正文。",
+          },
+        }),
+      });
+      window.duomuPromptButtons.applyConfig(await res.json());
+      location.hash = "#/collie";
+      location.hash = "#/auto/hooks/ext/prompt-buttons";
+    });
+    await mount.locator('[data-pb-edit="pb_en_multi_edit"]').waitFor({ state: "visible" });
+    await mount.locator('[data-pb-edit="pb_en_multi_edit"]').click();
+    await dlg.waitFor({ state: "visible" });
+    await dlg.locator('[data-pb-param="Target language"] .pick').last().click();
+    await page.locator('.pick-pop [role="option"]', { hasText: "Japanese" }).click();
+    await dlg.locator('[data-pb-param-opt="1"]').check();
+    await dlg.locator("[data-pb-ed-save]").click();
+    await dlg.waitFor({ state: "hidden" });
+
+    // Reopen in EN: default option stays Japanese and Style stays optional, with zero Hanzi.
+    await mount.locator('[data-pb-edit="pb_en_multi_edit"]').click();
+    await dlg.waitFor({ state: "visible" });
+    assert.equal(await dlg.locator('[data-pb-param-def="0"]').inputValue(), "Japanese");
+    assert.equal(await dlg.locator('[data-pb-param-opt="1"]').isChecked(), true);
+    assert.deepEqual((await dlg.innerText()).match(hanzi) || [], [], "EN starter editor keeps localized options with zero Hanzi");
+
+    // Customize select options in EN -> persists across both EN and ZH reopen.
+    await dlg.locator('[data-pb-param-opts="0"]').fill("English, Spanish");
+    await dlg.locator('[data-pb-param="Target language"] .pick').last().click();
+    await page.locator('.pick-pop [role="option"]', { hasText: "Spanish" }).click();
+    await dlg.locator("[data-pb-ed-save]").click();
+    await dlg.waitFor({ state: "hidden" });
+
+    await mount.locator('[data-pb-edit="pb_en_multi_edit"]').click();
+    await dlg.waitFor({ state: "visible" });
+    assert.equal(await dlg.locator('[data-pb-param-opts="0"]').inputValue(), "English, Spanish");
+    assert.equal(await dlg.locator('[data-pb-param-def="0"]').inputValue(), "Spanish");
+    await page.keyboard.press("Escape");
+    await dlg.waitFor({ state: "hidden" });
+
+    await page.evaluate(() => { window.DuomuI18n.setLang("zh"); });
+    await mount.locator('[data-pb-edit="pb_en_multi_edit"]').click();
+    await dlg.waitFor({ state: "visible" });
+    assert.equal(await dlg.locator('[data-pb-param-opts="0"]').inputValue(), "English, Spanish");
+    assert.equal(await dlg.locator('[data-pb-param-def="0"]').inputValue(), "Spanish");
+    assert.equal(await dlg.locator('[data-pb-param-opt="1"]').isChecked(), true);
+    await page.keyboard.press("Escape");
   }));

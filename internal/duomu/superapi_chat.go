@@ -113,6 +113,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		note = "[The human picked where this runs: spawn with " + strings.Join(hint, " ") + "]"
 	}
 	e, t, err := sp.sayWithOptionsLocked(body.Text, body.Re, body.Topic, note, clientID, body.Answer, body.Pick, body.TabID, body.Uploading)
+	syncTaskIndex := sp.takeTaskIndexSyncNeededLocked()
 	sp.mu.Unlock()
 	if err != nil {
 		var settled *optionSettledError
@@ -124,6 +125,9 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			queuedWriteError(w, err)
 		}
 		return
+	}
+	if syncTaskIndex {
+		sp.triggerRouterSync()
 	}
 	resp := sayAckJSON(e.ID, t.ID, e.Topic, e.Text)
 	writeJSON(w, 200, resp)
@@ -277,6 +281,18 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	}
 	if !decode(w, r, &body) {
 		return
+	}
+	bc, isBound, valid := s.boundCaller(r)
+	draftRouter := valid && bc.Kind == "router"
+	if !isBound {
+		_, device := s.identity(r)
+		draftRouter = device != nil && device.Kind == "machine" && s.sup.isLegacyMachineRouter(r.Context(), device.ID, requestPane(r))
+	}
+	if draftRouter {
+		if thread := s.draftRouterThread(); thread != "" && (body.Thread != thread || body.To != "" || body.Re != "") {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "代拟回合只能回填当前草稿"})
+			return
+		}
 	}
 	if strings.TrimSpace(body.Text) == "" && !larkImageReply(body.Thread, body.To, len(body.Files)) {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
@@ -558,10 +574,14 @@ func (s *Server) superDismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.sup.dismissLocked(id)
+	syncTaskIndex := s.sup.takeTaskIndexSyncNeededLocked()
 	s.sup.mu.Unlock()
 	if err != nil {
 		queuedWriteError(w, err)
 		return
+	}
+	if syncTaskIndex {
+		s.sup.triggerRouterSync()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

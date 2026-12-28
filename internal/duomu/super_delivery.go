@@ -26,7 +26,7 @@ func (sp *Super) targetMachine(target string) string {
 func fromHumanDelivery(list []*Trigger, includeStash bool) []*Trigger {
 	var out []*Trigger
 	for _, t := range list {
-		if t.Source == "chat" || t.Source == inboxDraftSource || includeStash && t.HoldForHuman {
+		if !t.scopedDraft() && (t.Source == "chat" || t.Source == inboxDraftSource || includeStash && t.HoldForHuman) {
 			out = append(out, t)
 		}
 	}
@@ -202,12 +202,14 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 			}
 		}
 		text := t.Text
-		if lark.mode != "" {
+		if lark.mode != "" && !t.scopedDraft() {
 			if !coalescedWatch {
 				lark.writePrompt(&b, t, target, bin)
 			} else if i == 0 {
 				lark.writePromptForAnchor(&b, list[len(list)-1], anchorID, memberIDs, target, bin)
 			}
+		}
+		if lark.mode != "" {
 			text = larkPromptData(text)
 		}
 		if t.Source == "webhook:"+managedGitHubID {
@@ -233,6 +235,11 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 			}
 		}
 		writeDeliveryText(&b, t, target, bin, text, lark.mode != "")
+		if t.ContextHasMore {
+			fmt.Fprintf(&b, "  （以上为近期上文；需查更早记录运行：`%s context --re %s`）\n", bin, t.ID)
+		} else if t.ContextUnavailable {
+			fmt.Fprintf(&b, "  （未能自动拉取近期上文；可稍后运行：`%s context --re %s`）\n", bin, t.ID)
+		}
 		if !coalescedWatch || i == len(list)-1 {
 			lark.writeRequestImages(&b)
 		}
@@ -306,6 +313,15 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 			docAccount = sp.s.ext.docAIAccount()
 		}
 	}
+	var canceledDraftIDs []string
+	defer func() {
+		if len(canceledDraftIDs) == 0 || sp.s == nil || sp.s.ext == nil {
+			return
+		}
+		for _, draftID := range canceledDraftIDs {
+			sp.s.ext.completeDraft(draftID, "", draftAuthCanceled)
+		}
+	}()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for _, t := range list {
@@ -323,7 +339,9 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 		return larkDelivery{}, false, 0, false
 	}
 	if policy == nil {
-		sp.cancelLarkDeliveryLocked(first)
+		if id := sp.cancelLarkDeliveryLocked(first); id != "" {
+			canceledDraftIDs = append(canceledDraftIDs, id)
+		}
 		return larkDelivery{}, false, 0, false
 	}
 	if req := policy.LarkRequest; req != nil && req.Doc != nil && docAccount != req.Doc.Source.Account {
@@ -332,7 +350,9 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 	lark, ok := sp.larkDeliveryLockedWithSnapshot(policy, nil)
 	if !ok {
 		for _, t := range list {
-			sp.cancelLarkDeliveryLocked(t)
+			if id := sp.cancelLarkDeliveryLocked(t); id != "" {
+				canceledDraftIDs = append(canceledDraftIDs, id)
+			}
 		}
 		return larkDelivery{}, false, 0, false
 	}
@@ -375,7 +395,7 @@ func (sp *Super) prepareDeliveryWithTail(target, pane string, list []*Trigger, t
 			}
 		}
 	}
-	fresh := target == routerName && sp.routerFresh && lark.mode != larkRestricted
+	fresh := target == routerName && sp.routerFresh && lark.mode != larkRestricted && !first.scopedDraft()
 	var selected coldDeliveryTail
 	if tail != nil && fresh {
 		intent, pending := sp.routerFallback.Intent, sp.routerFallback.PendingTail
@@ -668,6 +688,10 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 					return
 				}
 				sp.finishDeliveryLocked(target, list, false, err.Error())
+				return
+			}
+			if target == routerName && list[0].scopedDraft() {
+				sp.deferDeliveryReadBackLocked(target, list, "无法确认终端是否收到草稿请求", evidence.Submitted)
 				return
 			}
 			sp.finishDeliveryLocked(target, list, true, "")

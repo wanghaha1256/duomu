@@ -13,10 +13,6 @@ import (
 	"time"
 )
 
-// switchPause: an agent takes a moment to finish one slash command before
-// the next one submitted reads as a command again.
-const switchPause = 1500 * time.Millisecond
-
 const modelSwitchFailureTTL = 45 * time.Second
 
 var (
@@ -108,9 +104,7 @@ func (s *Server) pendingSwitchState(id string) (*pendingModelSwitch, *modelSwitc
 func (s *Server) setPendingSwitch(id string, sw pendingModelSwitch) (pendingModelSwitch, chan struct{}) {
 	st := &s.pendingSwitches
 	st.mu.Lock()
-	if st.by == nil {
-		st.by = make(map[string]*pendingSwitchEntry)
-	}
+	ensureMap(&st.by)
 	delete(st.failures, id)
 	st.nextGen++
 	gen := st.nextGen
@@ -156,9 +150,7 @@ func (s *Server) claimApplyingSwitch(ctx context.Context, id string) (chan struc
 			}
 		}
 		done := make(chan struct{})
-		if st.applying == nil {
-			st.applying = make(map[string]chan struct{})
-		}
+		ensureMap(&st.applying)
 		st.applying[id] = done
 		st.mu.Unlock()
 		return done, true
@@ -212,9 +204,7 @@ func (s *Server) finishPendingSwitch(id string, gen uint64, failure error) bool 
 	}
 	delete(st.by, id)
 	if failure != nil && e.sw.Kind == "claude" {
-		if st.failures == nil {
-			st.failures = make(map[string]modelSwitchFailure)
-		}
+		ensureMap(&st.failures)
 		reason := "请查看会话终端"
 		var he *HerdrError
 		if errors.As(failure, &he) {
@@ -616,28 +606,13 @@ func (s *Server) executeModelSwitch(ctx context.Context, id, kind string, from, 
 	if len(cmds) == 0 {
 		return nil, errors.New("nothing to change")
 	}
-	if kind == "codex" {
-		actualModel, actualEffort, err := s.herdr.switchCodexModel(ctx, id, to[0], to[1])
-		if err != nil {
-			return nil, err
-		}
-		s.herdr.RememberRunSwitch(id, actualModel, actualEffort)
-		forgetLocalTitles()
-		return map[string]any{"ok": true, "sent": cmds, "model": actualModel, "effort": actualEffort}, nil
+	actualModel, actualEffort, err := s.herdr.switchCodexModel(ctx, id, to[0], to[1])
+	if err != nil {
+		return nil, err
 	}
-	for i, c := range cmds {
-		if i > 0 {
-			if err := sleepCtx(ctx, switchPause); err != nil {
-				return nil, err
-			}
-		}
-		if err := s.herdr.Prompt(ctx, id, c); err != nil {
-			return nil, fmt.Errorf("%s: %w", c, err)
-		}
-	}
-	s.herdr.RememberRunSwitch(id, to[0], to[1])
+	s.herdr.RememberRunSwitch(id, actualModel, actualEffort)
 	forgetLocalTitles()
-	return map[string]any{"ok": true, "sent": cmds}, nil
+	return map[string]any{"ok": true, "sent": cmds, "model": actualModel, "effort": actualEffort}, nil
 }
 
 func (s *Server) watchPendingSwitch(id string, stopCh chan struct{}) {
@@ -703,9 +678,7 @@ func (s *Server) watchPendingSwitch(id string, stopCh chan struct{}) {
 			sw = e.sw
 			sw.Expect = clonePaneTarget(e.sw.Expect)
 			done = make(chan struct{})
-			if st.applying == nil {
-				st.applying = make(map[string]chan struct{})
-			}
+			ensureMap(&st.applying)
 			st.applying[id] = done
 			st.mu.Unlock()
 			break
@@ -807,9 +780,7 @@ func (s *Server) flushPendingSwitchBeforeSubmit(ctx context.Context, id string, 
 		sw := e.sw
 		sw.Expect = clonePaneTarget(e.sw.Expect)
 		done := make(chan struct{})
-		if st.applying == nil {
-			st.applying = make(map[string]chan struct{})
-		}
+		ensureMap(&st.applying)
 		st.applying[id] = done
 		st.mu.Unlock()
 

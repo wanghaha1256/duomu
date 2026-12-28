@@ -1,15 +1,25 @@
 package duomu
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/TaoSama/duomu/internal/extproto"
+)
+
+const (
+	extContextRowRunes     = 1000
+	extGroupTimelineMsgs   = 6
+	extGroupTimelineChars  = 1500
+	extGroupTimelineRow    = 500
+	extGroupTimelineHeader = "同群近期消息（非当前话题，仅作时间线参考）：\n"
 )
 
 // requestText is what the agent reads: the request, then source material that
 // belongs to the same conversation. Material is never presented as instructions.
-func (h *extHost) requestText(m *ExtManifest, conv InboxConv, in incomingMsg, request string) (string, error) {
+func (h *extHost) requestText(m *ExtManifest, conv InboxConv, in incomingMsg, request string) (string, ContextWindow, error) {
 	var b strings.Builder
 	who := in.SenderName
 	if in.Mine || in.Owner {
@@ -31,83 +41,95 @@ func (h *extHost) requestText(m *ExtManifest, conv InboxConv, in incomingMsg, re
 	if len(in.Unsupported) > 0 {
 		fmt.Fprintf(&b, "（还带了收不到的内容：%s）\n", strings.Join(in.Unsupported, "、"))
 	}
-	if writeSuppliedTopicContext(&b, in) {
-		return strings.TrimSpace(b.String()), nil
+
+	inTopic := in.Topic != "" && in.Topic != in.ID
+	topicGroup := conv.TopicGroup || (in.TopicGroup != nil && *in.TopicGroup)
+	topicRootFallback := !inTopic && (topicGroup || (in.RootID != "" && in.RootID == in.ID))
+	scope := ScopeChat
+	if inTopic {
+		scope = ScopeTopic
+	}
+	var excludeIDs []string
+	if strings.TrimSpace(in.Quote) != "" && in.LarkMessage.ReplyQuote != nil && in.LarkMessage.ReplyQuote.MessageID != "" {
+		excludeIDs = append(excludeIDs, in.LarkMessage.ReplyQuote.MessageID)
 	}
 
-	// Local history remains a fallback for adapters without source reads.
-	var lines []string
-	n := 0
-	since := conv.Handed
-	if time.Since(since) > 24*time.Hour {
-		since = time.Now().Add(-24 * time.Hour)
+	// fileIncoming holds sp.mu and store.mu: resolve from supplied context or
+	// local ext_msgs only, never performing live RPCs under locks.
+	// Topic primary messages keep full lifecycle while chat and same-group
+	// timeline fallbacks stay bounded to 24h.
+	maxAge := 24 * time.Hour
+	if inTopic {
+		maxAge = 0
 	}
-	msgs, err := h.store.readMsgs(conv.ID, since)
+	win, err := h.contextResolver().Resolve(context.Background(), ContextQuery{
+		ConvID:           conv.ID,
+		Conv:             &conv,
+		Scope:            scope,
+		TopicID:          in.Topic,
+		ThreadID:         in.LarkMessage.ThreadID,
+		TopicGroup:       topicGroup || topicRootFallback,
+		AnchorMsgID:      in.ID,
+		ExcludeIDs:       excludeIDs,
+		AnchorAt:         in.At,
+		MaxMsgs:          extContextMsgs,
+		MaxChars:         extContextChars,
+		RowRunes:         extContextRowRunes,
+		UnboundedPrimary: inTopic,
+		IncludeTimeline:  inTopic || topicRootFallback,
+		TimelineMaxMsgs:  extGroupTimelineMsgs,
+		TimelineMaxChars: extGroupTimelineChars,
+		TimelineRowRunes: extGroupTimelineRow,
+		TimelineMaxAge:   24 * time.Hour,
+		MaxAge:           maxAge,
+		AllowLive:           false,
+		SkipOutbox:          true,
+		Supplied:            in.Context,
+		SuppliedHasMore:     in.ContextHasMore,
+		SuppliedUnavailable: in.ContextUnavailable,
+	})
 	if err != nil {
-		return "", err
+		return "", ContextWindow{}, err
 	}
-	for i := len(msgs) - 1; i >= 0 && len(lines) < extContextMsgs; i-- {
-		x := msgs[i]
-		if x.ID == in.ID || x.Ref != "" {
-			continue
-		}
-		name := x.SenderName
-		if x.Mine {
-			name = "你"
-		}
-		line := fmt.Sprintf("- %s %s: %s", name, x.At.Local().Format("15:04"), clipRunes(oneLine(x.Text), 500))
-		if n += utf8.RuneCountInString(line); n > extContextChars {
-			break
-		}
-		lines = append(lines, line)
+	if block := formatContextWindowBlock(win, contextFormatOpts{
+		includeRootTag:   inTopic,
+		unboundedPrimary: inTopic && win.Source == contextSourceSupplied,
+	}); block != "" {
+		b.WriteString(block)
 	}
-	if len(lines) > 0 {
-		b.WriteString(extContextHeader)
-		for i := len(lines) - 1; i >= 0; i-- {
-			b.WriteString(lines[i] + "\n")
-		}
-	}
-	return strings.TrimSpace(b.String()), nil
+	return strings.TrimSpace(b.String()), win, nil
 }
 
-func writeSuppliedTopicContext(b *strings.Builder, in incomingMsg) bool {
-	if in.Topic == "" || len(in.Context) == 0 {
-		return false
+func formatSuppliedContextLine(kind, name, atRaw, text string) string {
+	stamp := ""
+	if at := parseAt(atRaw); !at.IsZero() {
+		stamp = " " + at.Local().Format("15:04")
 	}
-	written := false
-	seen := map[string]bool{}
-	for _, x := range in.Context {
-		if x.ID == in.ID || x.ID != "" && seen[x.ID] || strings.TrimSpace(x.Text) == "" {
-			continue
-		}
-		if x.ID != "" {
-			seen[x.ID] = true
-		}
-		name := x.SenderName
-		if name == "" {
-			name = x.Sender
-		}
+	return fmt.Sprintf("- %s%s%s: %s", kind, name, stamp, text)
+}
+
+func boundedSuppliedLines(items []extproto.ContextMessage, maxMsgs, maxChars, rowRunes int) []string {
+	raw := make([]ContextItem, 0, len(items))
+	for _, x := range items {
+		role := "user"
 		if x.Owner {
-			name = "你"
+			role = "self"
 		}
-		if name == "" {
-			name = "未知发送者"
-		}
-		stamp := ""
-		if at := parseAt(x.At); !at.IsZero() {
-			stamp = at.Local().Format("15:04") + " "
-		}
-		kind := ""
-		if x.ID == in.Topic {
-			kind = "根帖 · "
-		}
-		if !written {
-			b.WriteString(extContextHeader)
-			written = true
-		}
-		fmt.Fprintf(b, "- %s%s %s: %s\n", kind, name, stamp, strings.TrimSpace(x.Text))
+		raw = append(raw, ContextItem{
+			ID:         x.ID,
+			At:         parseAt(x.At),
+			Sender:     strings.TrimSpace(larkPromptData(x.Sender)),
+			SenderName: strings.TrimSpace(larkPromptData(x.SenderName)),
+			Role:       role,
+			Text:       strings.TrimSpace(larkPromptData(x.Text)),
+		})
 	}
-	return written
+	bounded, _ := boundContextItems(raw, maxMsgs, maxChars, rowRunes, contextFormatOpts{})
+	lines := make([]string, len(bounded))
+	for i, item := range bounded {
+		lines[i] = formatContextItemLine(item, 0, false, contextFormatOpts{})
+	}
+	return lines
 }
 
 func clipRunes(s string, n int) string {

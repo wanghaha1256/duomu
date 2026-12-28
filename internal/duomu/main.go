@@ -66,9 +66,10 @@ const serveUsageHeader = "usage: duomu [serve] [flags]          run the hub\n" +
 	"       duomu version|license                print version or MIT license\n" +
 	"       duomu search [--scope all|chat|worker|topic|memory|file] [--limit 10] [--thread ID] [--json] <query>  search history & memory\n" +
 	"       duomu ext list | duomu ext do <extension> <action> [--arg k=v]…  list/run enabled extension actions\n" +
-	"       duomu reply|say|spawn|send|report|subscribe|stop|answer|show|list|search|task|timer|watch|thread|hook|ext|wb|kb|worktree|command-family|ledger|help …\n" +
+	"       duomu reply|say|spawn|send|report|subscribe|stop|answer|show|context|list|search|task|timer|watch|thread|hook|ext|wb|kb|worktree|command-family|ledger|help …\n" +
 	"       duomu topic ls|mv|set …                 list, merge, or reclassify topics (use duomu topic --help)\n" +
-	"       duomu command-family ls|rm <lark-cli:<family>>  list/revoke granted lark-cli command families\n\n"
+	"       duomu command-family ls|rm <lark-cli:<family>>  list/revoke granted lark-cli command families\n" +
+	"       duomu outbox-gc --instance ID --legacy-writers-stopped  reclaim an ended worker's empty outbox offline\n\n"
 
 func serve() {
 	home, _ := os.UserHomeDir()
@@ -148,7 +149,7 @@ func serve() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go maintainCodexCache(ctx)
-	go runReportOutbox(ctx)
+	go runReportOutboxWith(ctx, sup.isolatedWorkerLiveness)
 	go sup.Run(ctx)
 	go srv.kbPlacement.run(ctx)
 	go srv.ext.Run(ctx)
@@ -191,6 +192,11 @@ func serve() {
 		log.Printf("ephemeral hub: closed %d workspace(s) it started", sup.closeOwnAgents(cctx))
 		cancel()
 	}
+	recallCtx, cancelRecalls := context.WithTimeout(context.Background(), observedRecallPersistTimeout)
+	if err := srv.ext.store.closeRecallWriter(recallCtx); err != nil {
+		log.Printf("ext: flush observed recalls on shutdown: %v", err)
+	}
+	cancelRecalls()
 	sup.FlushForShutdown()
 	os.Remove(filepath.Join(dir, "addr"))
 }

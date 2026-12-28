@@ -25,8 +25,9 @@ type routerView struct {
 	RotateAt int    `json:"rotate_at"`
 	Handover bool   `json:"handover,omitempty"`
 	Problem  string `json:"problem,omitempty"`
-	SwitchTo string `json:"switch_to,omitempty"`
-	Dreaming bool   `json:"dreaming,omitempty"`
+	SwitchTo         string `json:"switch_to,omitempty"`
+	Dreaming         bool   `json:"dreaming,omitempty"`
+	StartupCancelled bool   `json:"startup_cancelled,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
 	Replied   bool `json:"replied,omitempty"`
 	HumanTurn bool `json:"human_turn,omitempty"`
@@ -361,7 +362,7 @@ func (s *Server) superState(ctx context.Context) superView {
 	sp.mu.Unlock()
 	liveCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res := sp.probeRouterView(liveCtx, id)
+	res := sp.probeRouterView(withCachedLists(liveCtx), id)
 	return s.superStateSnapshot(false, false, &res)
 }
 
@@ -423,6 +424,7 @@ func (s *Server) superStateSnapshotCtx(ctx context.Context, startup, allWorkers 
 	v.Router.Context, v.Router.Used, v.Router.Window = u.Pct(), u.Used, u.Window
 	v.Router.RotateAt, v.Router.Handover = sp.rotateAtLocked(), sp.handover != nil
 	v.Router.Dreaming = sp.dream != nil
+	v.Router.StartupCancelled = (sp.routerStartupCancelled || sp.routerFallback.recoveryInterrupted()) && !routerAlive && !sp.routerLaunching
 	v.Router.Problem = sp.routerProblem
 	if sp.routerSwitch != nil {
 		v.Router.SwitchTo = sp.routerSwitch.Kind

@@ -255,3 +255,223 @@ test("P1-8: prompt-buttons config requests stay on local hub even when prompt te
   assert.equal(pinned.url, "/api/prompt-buttons");
   assert.match(pinned.body, /pane-9!remote1/);
 });
+
+test("prompt-buttons Feishu preview renders AI footer toggle for self-send chats and hides for bot/no_footer", () => {
+  const src = read("web/app-prompt-buttons.js");
+  const start = src.indexOf("  function larkConvNoFooter(");
+  const end = src.indexOf("  async function loadLarkPreviewTargets(");
+  assert.ok(start >= 0 && end > start, "missing lark footer helpers");
+  const footerCb = { checked: false, disabled: false };
+  const footerWrap = { hidden: true, querySelector: (s) => s === "[data-pb-lark-footer]" ? footerCb : null };
+  const sendBtn = { disabled: true };
+  const ctx = {
+    tx: (zh) => zh,
+    larkPanel: { querySelector: (s) => s === "[data-pb-lark-footer-wrap]" ? footerWrap : null },
+    footer: { querySelector: (s) => s === '[data-preview-action="lark-confirm"]' ? sendBtn : null },
+    larkConvSupportsGif: () => true,
+  };
+  runInNewContext(src.slice(start, end) + "\nObject.assign(this, { larkConvNoFooter, syncLarkFooterRow, syncLarkSendButton });", ctx);
+
+  const selfConv = { id: "larkx:dm1", ext: "larkx", send_as: "self", no_footer: false };
+  const botConv = { id: "lark-bot:dm2", ext: "lark-bot", send_as: "bot", no_footer: false };
+  const noFooterConv = { id: "larkx:dm3", ext: "larkx", send_as: "self", no_footer: true };
+  assert.equal(ctx.larkConvNoFooter(selfConv), false);
+  assert.equal(ctx.larkConvNoFooter(botConv), true);
+  assert.equal(ctx.larkConvNoFooter(noFooterConv), true);
+
+  const run = { larkConvs: [selfConv, botConv, noFooterConv], larkConvId: "", larkAiFooter: true, larkSending: false, larkUncertain: "" };
+  ctx.syncLarkSendButton(run, "lark");
+  assert.equal(footerWrap.hidden, false, "visible when at least one self-send chat exists");
+  assert.equal(footerCb.checked, true);
+
+  run.larkConvId = botConv.id;
+  ctx.syncLarkSendButton(run, "lark");
+  assert.equal(footerWrap.hidden, true, "hidden when bot recipient is selected");
+
+  run.larkConvId = noFooterConv.id;
+  ctx.syncLarkSendButton(run, "lark");
+  assert.equal(footerWrap.hidden, true, "hidden when no_footer recipient is selected");
+
+  run.larkConvId = selfConv.id;
+  run.larkAiFooter = false;
+  ctx.syncLarkSendButton(run, "lark");
+  assert.equal(footerWrap.hidden, false);
+  assert.equal(footerCb.checked, false);
+
+  assert.match(src, /const includeFooter = !larkConvNoFooter\(conv\) && run\.larkAiFooter !== false;/);
+  assert.match(src, /const payload = \{ id: conv\.id, text: run\.reply, ai_footer: includeFooter \};/);
+});
+
+test("displayFields preserves saved user parameter edits in English and across zh/en switches", () => {
+  const win = { DuomuI18n: { isEn: () => true } };
+  runInNewContext(read("web/prompt-buttons-presets.js"), { window: win });
+  runInNewContext(read("web/prompt-buttons.js"), { window: win });
+  const m = win.duomuPromptButtons;
+
+  // 1. Built-in "plan": user sets custom default, converts field 0 to select, and unchecks optional on field 1
+  //    (Go omitempty drops optional:false on wire).
+  const planDef = m.DEFAULT_PRESETS.find((p) => p.id === "plan");
+  m.applyConfig({
+    revision: 11,
+    items: [
+      {
+        ...planDef,
+        fields: [
+          { name: "目标", type: "select", options: ["Auth", "Billing"], default: "Billing", optional: true },
+          { name: "范围或约束", type: "textarea", default: "No breaking changes" },
+        ],
+      },
+      {
+        id: "pb_multi_1",
+        starter_id: "pro-multi-translate",
+        builtin: false,
+        enabled: true,
+        rank: 1010,
+        label: "多语种精翻",
+        label_en: "Multi-language translate",
+        icon: "globe",
+        tone: "language",
+        mode: "preview",
+        mounts: { dock: "none", selection: true, selection_in: ["chat", "doc", "file", "inbox"] },
+        prompt: m.STARTER_EN["pro-multi-translate"].prompt_zh,
+        fields: [
+          { name: "目标语言", type: "select", options: ["英文", "简体中文", "日文", "韩文", "法文", "德文"], default: "日文" },
+          { name: "风格", type: "select", options: ["自然专业", "简明口语", "正式书面"], default: "正式书面", optional: true },
+        ],
+      },
+      {
+        id: "pb_multi_custom",
+        starter_id: "pro-multi-translate",
+        builtin: false,
+        enabled: true,
+        rank: 1020,
+        label: "多语种精翻",
+        label_en: "Multi-language translate",
+        icon: "globe",
+        tone: "language",
+        mode: "preview",
+        mounts: { dock: "none", selection: true, selection_in: ["chat", "doc", "file", "inbox"] },
+        prompt: m.STARTER_EN["pro-multi-translate"].prompt_zh,
+        fields: [
+          { name: "目标语言", type: "select", options: ["English", "Spanish", "German"], default: "Spanish" },
+          { name: "风格", type: "text", default: "Academic" },
+        ],
+      },
+    ],
+  });
+
+  // In EN: localized field names + preserved user type/options/default/optional.
+  const enPlanFields = JSON.parse(JSON.stringify(m.fieldsOf("plan")));
+  assert.deepEqual(enPlanFields, [
+    { name: "Goal", type: "select", options: ["Auth", "Billing"], default: "Billing", optional: true },
+    { name: "Scope or constraints", type: "textarea", default: "No breaking changes", optional: false },
+  ]);
+
+  // Starter with default Chinese options + user-changed defaults/optional localizes options and maps selected defaults.
+  const enMultiFields = JSON.parse(JSON.stringify(m.fieldsOf("pb_multi_1")));
+  assert.deepEqual(enMultiFields, [
+    { name: "Target language", type: "select", options: ["English", "Simplified Chinese", "Japanese", "Korean", "French", "German"], default: "Japanese", optional: false },
+    { name: "Style", type: "select", options: ["Natural & professional", "Concise & conversational", "Formal written"], default: "Formal written", optional: true },
+  ]);
+
+  // Starter with customized options and changed field type keeps exact custom options/type/default while localizing names.
+  const enMultiCustomFields = JSON.parse(JSON.stringify(m.fieldsOf("pb_multi_custom")));
+  assert.deepEqual(enMultiCustomFields, [
+    { name: "Target language", type: "select", options: ["English", "Spanish", "German"], default: "Spanish", optional: false },
+    { name: "Style", type: "text", default: "Academic", optional: false },
+  ]);
+
+  // Switch to ZH: raw persisted fields remain intact with Chinese names.
+  win.DuomuI18n.isEn = () => false;
+  assert.deepEqual(Array.from(m.fieldsOf("plan"), (f) => [f.name, f.type, f.default, Boolean(f.optional)]), [
+    ["目标", "select", "Billing", true],
+    ["范围或约束", "textarea", "No breaking changes", false],
+  ]);
+  assert.equal(m.fieldsOf("pb_multi_1")[0].default, "日文");
+  assert.equal(m.fieldsOf("pb_multi_1")[1].default, "正式书面");
+  assert.equal(m.fieldsOf("pb_multi_1")[1].optional, true);
+  assert.deepEqual(Array.from(m.fieldsOf("pb_multi_custom")[0].options), ["English", "Spanish", "German"]);
+  assert.equal(m.fieldsOf("pb_multi_custom")[1].type, "text");
+  assert.equal(m.fieldsOf("pb_multi_custom")[1].default, "Academic");
+
+  // Switch back to EN: still preserved.
+  win.DuomuI18n.isEn = () => true;
+  assert.equal(m.fieldsOf("plan")[1].optional, false);
+  assert.equal(m.fieldsOf("plan")[1].default, "No breaking changes");
+  assert.equal(m.fieldsOf("pb_multi_1")[0].default, "Japanese");
+});
+
+test("prompt-buttons undo success toast evaluates copy in the active language after locale switch", async () => {
+  const src = read("web/app-prompt-buttons.js");
+  const startDock = src.indexOf("  const DOCK_ORDER =");
+  const endDock = src.indexOf("  // Direct drag-and-drop re-docking");
+  const startCtx = src.indexOf('  ctxMenu.addEventListener("click", async (event) => {');
+  const endCtx = src.indexOf("  // ───────────────────────────── Monotonic revision config store");
+  assert.ok(startDock >= 0 && endDock > startDock, "missing dock/undo helpers");
+  assert.ok(startCtx >= 0 && endCtx > startCtx, "missing ctxMenu click handler");
+
+  let isEn = false;
+  const win = { DuomuI18n: { isEn: () => isEn } };
+  runInNewContext(read("web/prompt-buttons-presets.js"), { window: win });
+  runInNewContext(read("web/prompt-buttons.js"), { window: win });
+  const m = win.duomuPromptButtons;
+  m.applyConfig({
+    revision: 1,
+    items: m.DEFAULT_PRESETS.map((p) => (p.id === "plan" ? { ...p, mounts: { ...(p.mounts || {}), dock: "left" } } : p)),
+  });
+
+  const toasts = [];
+  let ctxClick = null;
+  let onPostHook = null;
+  const ctx = {
+    window: win,
+    model: m,
+    ctxTargetId: "plan",
+    tx: (zh, en) => (isEn ? en : zh),
+    esc: (s) => String(s ?? ""),
+    location: { hash: "" },
+    setTimeout,
+    ctxMenu: {
+      hidden: false,
+      addEventListener(type, fn) {
+        if (type === "click") ctxClick = fn;
+      },
+    },
+    shared: {
+      ico: () => "",
+      toast(msg, tone = "", opts) {
+        toasts.push({ msg, tone, opts });
+      },
+    },
+    async postPromptButtons(payload) {
+      if (onPostHook) await onPostHook(payload);
+    },
+  };
+  runInNewContext(
+    `${src.slice(startDock, endDock)}\n${src.slice(startCtx, endCtx)}\nObject.assign(this, { moveButtonDock, toastWithUndo });`,
+    ctx,
+  );
+
+  // 1. Move dock in ZH, switch locale to EN before clicking Undo -> undo toast must be full EN.
+  await ctx.moveButtonDock("plan", "right");
+  assert.equal(toasts.at(-1).msg, "已将「拆方案」移到输入右侧");
+  isEn = true;
+  await toasts.at(-1).opts.action.onClick();
+  assert.equal(toasts.at(-1).msg, 'Restored "Break down a plan" to Left of input');
+
+  // 2. Pause button in EN, switch locale to ZH while undo request is in flight -> undo toast must be full ZH.
+  ctx.ctxTargetId = "plan";
+  await ctxClick({
+    target: {
+      closest(sel) {
+        return sel === "[data-pb-ctx]" ? { dataset: { pbCtx: "pause" } } : null;
+      },
+    },
+  });
+  assert.equal(toasts.at(-1).msg, 'Paused "Break down a plan"');
+  onPostHook = async (payload) => {
+    if (payload.action === "toggle" && payload.enabled === true) isEn = false;
+  };
+  await toasts.at(-1).opts.action.onClick();
+  assert.equal(toasts.at(-1).msg, "已恢复「拆方案」");
+});

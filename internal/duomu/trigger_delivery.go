@@ -17,7 +17,8 @@ func (sp *Super) beginDeliveryLocked(target, pane string, list []*Trigger, sessi
 }
 
 func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigger, sessionStart bool, tailGen uint64, baseline ...*deliveryBaseline) bool {
-	if target == routerName && !sp.routerDeliveryReadyLocked(pane, list[0]) {
+	if target == routerName && (!sp.routerDeliveryReadyLocked(pane, list[0]) ||
+		(len(list) > 1 && slices.ContainsFunc(list, (*Trigger).scopedDraft))) {
 		return false
 	}
 	if sp.deliveryAwaitingReadBackLocked(target, pane) {
@@ -155,9 +156,7 @@ func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigge
 		if newCoalesceGroup {
 			t.WatchDeliveryGroup = coalesceGroup
 		}
-		if t.Deliveries == nil {
-			t.Deliveries = map[string]deliveryAttempt{}
-		}
+		ensureMap(&t.Deliveries)
 		t.Deliveries[target] = attempt
 		if !isRouterWorkerDelivery(t, target) || t.RetryCount == 0 {
 			t.RetryAt, t.RetryHoldUntil = time.Time{}, time.Time{}
@@ -250,7 +249,7 @@ func (sp *Super) finishDeliveryWithResetLocked(target string, list []*Trigger, r
 	if target == routerName && !retry && sp.routerAttemptProgressCurrentLocked(list[0].Deliveries[target]) {
 		t := list[0]
 		attempt := t.Deliveries[target]
-		if failure == "" {
+		if failure == "" || t.scopedDraft() {
 			progress = sp.deliveredRouterProgressLocked(list)
 			if len(evidence) > 0 {
 				progress = sp.consumeColdTailLocked(progress, attempt, evidence[0])
@@ -451,6 +450,7 @@ func (sp *Super) updateDeliveryStateWithRowsLocked(list []*Trigger, notice *Entr
 	}
 	for i, t := range list {
 		t.Deliveries, t.Targets, t.Status, t.Receipt = updated[i].Deliveries, updated[i].Targets, updated[i].Status, updated[i].Receipt
+		t.CancelReason = updated[i].CancelReason
 		t.FirstDeliveryAttemptAt = updated[i].FirstDeliveryAttemptAt
 		t.RetryCount, t.RetryAt, t.RetryHoldUntil = updated[i].RetryCount, updated[i].RetryAt, updated[i].RetryHoldUntil
 		t.HoldForHuman = updated[i].HoldForHuman
@@ -469,9 +469,7 @@ func (sp *Super) updateDeliveryStateWithRowsLocked(list []*Trigger, notice *Entr
 		*sp.st.Workers[worker.Name] = *worker
 		if worker.SearchExcluded {
 			if keys := workerSearchSessionKeys(worker); len(keys) > 0 {
-				if sp.st.ExcludedSessions == nil {
-					sp.st.ExcludedSessions = map[string]bool{}
-				}
+				ensureMap(&sp.st.ExcludedSessions)
 				for _, k := range keys {
 					sp.st.ExcludedSessions[k] = true
 				}
@@ -548,9 +546,7 @@ func (sp *Super) inLog(ctx context.Context, pane, probe string) bool {
 // count nests because several dispatches to the same target can overlap
 // (tick senders and a detached auto-compact handoff). Callers hold sp.mu.
 func (sp *Super) beginDeliveryInFlightLocked(target string) {
-	if sp.delivering == nil {
-		sp.delivering = map[string]int{}
-	}
+	ensureMap(&sp.delivering)
 	sp.delivering[target]++
 }
 

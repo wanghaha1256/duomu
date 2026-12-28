@@ -1,10 +1,5 @@
 /* Duomu i18n dictionary — small-model integration & minimal message trigger rules. */
-(() => {
-  "use strict";
-  const I = globalThis.DuomuI18n;
-  if (!I) return;
-
-  I.add({
+globalThis.DuomuI18n?.add({
     // Small-model integration (built-in feature extension)
     "sm.providersTitle": ["模型提供方", "Model Providers"],
     "sm.newProvider": ["+ 新增提供方", "+ Add provider"],
@@ -259,8 +254,8 @@
     "mt.safetyWritesOff": ["飞书安全边界：「允许写入」已关闭 — 自动回复规则将自动降级为人工审批草稿，不会未经确认对外发送。", "Feishu safety boundary: writes are disabled — auto-reply rules safely fall back to manual approval drafts."],
     "mt.safetySwitchAria": ["允许飞书写入操作", "Allow Feishu writes"],
     "mt.footerToggleTitle": ["附带 AI 尾标", "Include AI footer"],
-    "mt.footerToggleOn": ["开启：经本规则发出的自动回复与人工审批回复，均附带默认 AI 代答尾标。", "On: replies sent via this rule (auto or human-approved) include the default AI footer."],
-    "mt.footerToggleOff": ["关闭：经本规则发出的自动回复与人工审批回复，均不附加 AI / Duomu 尾标。", "Off: replies sent via this rule (both auto and human-approved) omit the AI/Duomu footer."],
+    "mt.footerToggleOn": ["开启：自动回复附带默认 AI 代答尾标；人工审批草稿默认勾选，发送前可手动取消。", "On: auto-replies include the default AI footer; approval drafts check it by default and can be unchecked before sending."],
+    "mt.footerToggleOff": ["关闭：自动回复不附加 AI / Duomu 尾标；人工审批草稿默认不勾选，发送前仍可手动勾选。", "Off: auto-replies omit the AI/Duomu footer; approval drafts leave it unchecked by default and can still be checked before sending."],
     "mt.footerSwitchAria": ["是否带 AI 尾标", "Include AI footer"],
     "mt.noFooterTag": ["无 AI 尾标", "No AI footer"],
     "mt.ruleSwitchAria": ["启用或暂停当前规则", "Enable or pause rule"],
@@ -297,5 +292,4 @@
     "mt.replyQuotaExceeded": ["已达回复额度，未执行", "Reply quota reached; not run"],
     "mt.replyPending": ["等待回复", "Awaiting reply"],
     "mt.replySkipped": ["未唤醒大模型", "LLM skipped"],
-  });
-})();
+});

@@ -115,7 +115,7 @@ func runNode(args []string) {
 	}
 
 	bin := agentCLIPath(dir)
-	srv := &Server{herdr: newHerdr(*sock, host, home), home: home, node: true}
+	srv := &Server{herdr: newHerdr(*sock, host, home), home: home, dataDir: dir, node: true}
 	defer srv.previews.close()
 	srv.herdr.logged = srv.promptLogged
 	srv.kbRuntimeNode = &kbOwnerRuntime{root: kbPairedRuntimeRoot(collieDir(), cfg), sources: &kbRemoteSources{node: cfg}}
@@ -313,6 +313,12 @@ func nodeSessionForServer(ctx context.Context, cfg nodeConfig, name, home, bin, 
 	req.Header.Set("Connection", "Upgrade")
 	setDualHeader(req.Header, "X-Duomu-Name", name)
 	setDualHeader(req.Header, "X-Duomu-Home", home)
+	if hub := strings.TrimRight(strings.TrimSpace(cfg.Hub), "/"); hub != "" {
+		setDualHeader(req.Header, "X-Duomu-Hub-URL", hub)
+	}
+	if srv != nil && strings.TrimSpace(srv.dataDir) != "" {
+		setDualHeader(req.Header, "X-Duomu-Data-Dir", strings.TrimSpace(srv.dataDir))
+	}
 	if realHome := resolveRealHome(home); realHome != "" {
 		setDualHeader(req.Header, nodeRealHomeHeader, realHome)
 	}
@@ -331,6 +337,8 @@ func nodeSessionForServer(ctx context.Context, cfg nodeConfig, name, home, bin, 
 	setDualHeader(req.Header, nodeWBPrivateHeader, "1")
 	setDualHeader(req.Header, nodeNativeArchivesHeader, "1")
 	setDualHeader(req.Header, autoArchiveCheckHeader, "1")
+	setDualHeader(req.Header, nodeSmallModelLocalImagesHeader, "1")
+	setDualHeader(req.Header, nodeSmallModelMixedImagesHeader, "1")
 	if srv != nil && srv.sessionSearchDB != nil {
 		setDualHeader(req.Header, nodeSessionSearchHeader, "1")
 	} else if srv != nil && srv.sessionSearchInitErr != "" {
@@ -484,12 +492,12 @@ func openNodeTunnel(req *http.Request, upgrade string) (*bufConn, error) {
 	return &bufConn{Conn: conn, r: br}, nil
 }
 
-// readLine reads one "\n"-terminated header without buffering past it.
-func readLine(c net.Conn) (string, error) {
+// readUnbufferedLine reads one "\n"-terminated line without buffering past it.
+func readUnbufferedLine(r io.Reader, limit int, tooLongMsg string) (string, error) {
 	var b []byte
 	one := make([]byte, 1)
-	for len(b) < 32 {
-		if _, err := c.Read(one); err != nil {
+	for len(b) < limit {
+		if _, err := r.Read(one); err != nil {
 			return "", err
 		}
 		if one[0] == '\n' {
@@ -497,7 +505,12 @@ func readLine(c net.Conn) (string, error) {
 		}
 		b = append(b, one[0])
 	}
-	return "", errors.New("header too long")
+	return "", errors.New(tooLongMsg)
+}
+
+// readLine reads one "\n"-terminated header without buffering past it.
+func readLine(c net.Conn) (string, error) {
+	return readUnbufferedLine(c, 32, "header too long")
 }
 
 // chanListener hands tunnel streams to an http.Server.

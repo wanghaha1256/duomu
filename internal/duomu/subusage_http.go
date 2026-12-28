@@ -95,9 +95,7 @@ func (c *subUsageCollector) httpClientFor(ctx context.Context) *http.Client {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.proxyClients == nil {
-		c.proxyClients = map[string]*http.Client{}
-	}
+	ensureMap(&c.proxyClients)
 	if cli, ok := c.proxyClients[proxySpec]; ok {
 		return cli
 	}
@@ -131,9 +129,6 @@ func (c *subUsageCollector) doJSONWithHeaders(ctx context.Context, req *http.Req
 }
 
 func parseRetryAfterSeconds(hdr http.Header, now time.Time) int {
-	if hdr == nil {
-		return 0
-	}
 	v := strings.TrimSpace(hdr.Get("Retry-After"))
 	if v == "" {
 		return 0
@@ -205,11 +200,7 @@ func sameFuncPtr(a, b any) bool {
 const darwinErrSecItemNotFound = -25300
 
 func darwinSecurityStderrHasSearchFault(stderr []byte) bool {
-	s := strings.TrimSpace(string(stderr))
-	if s == "" {
-		return false
-	}
-	for _, line := range strings.Split(s, "\n") {
+	for _, line := range strings.Split(string(stderr), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

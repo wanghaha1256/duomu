@@ -176,10 +176,12 @@ func TestRouterSlimWorkflowGuards(t *testing.T) {
 	}
 	manual := strings.Join(strings.Fields(string(raw)), " ")
 	for _, want := range []string{
-		"Required topic reads do not count against the optional 1–2",
-		"`collie help tasks` before `collie task start SLUG`",
+		"do **NOT** run `collie help` for these topics: `replies`, `authorization`, `tasks`, `workers`, `topics`, `cli`, `ledger`, `memory`",
+		"they do not count against the 1–2 fast local lookup budget above",
+		"follow the task rules below before `collie task start SLUG`",
 		"`collie ledger list --re HUMAN_ENTRY --limit 0`",
 		"read-only restriction scoped to extension actions",
+		"Two consecutive checks without activity",
 	} {
 		if !strings.Contains(manual, want) {
 			t.Fatalf("up-front manual lost %q:\n%s", want, manual)
@@ -187,7 +189,6 @@ func TestRouterSlimWorkflowGuards(t *testing.T) {
 	}
 	for _, unwanted := range []string{
 		"No report for about 60 minutes",
-		"Two consecutive checks without activity",
 		"ledger list --limit 0",
 		"Outside conversations are read-only",
 	} {
@@ -239,5 +240,36 @@ func TestSplitRouterHelpRejectsBadMarkers(t *testing.T) {
 		if _, _, err := splitRouterHelp(doc); err == nil {
 			t.Fatalf("splitRouterHelp(%q) succeeded", doc)
 		}
+	}
+}
+
+func TestWriteRouterFilesPreservesCustomHelpMemory(t *testing.T) {
+	sp := &Super{s: &Server{}, dir: t.TempDir(), bin: "collie", st: &State{}}
+	helpDir := filepath.Join(sp.routerDir(), "help")
+	if err := os.MkdirAll(helpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const customMemory = "# Custom memory notes\nkeep user file intact\n"
+	if err := os.WriteFile(filepath.Join(helpDir, "memory.md"), []byte(customMemory), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(helpDir, "custom.md"), []byte("custom-topic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.writeRouterFiles(); err != nil {
+		t.Fatal(err)
+	}
+	gotMem, err := readRouterHelp(sp.routerDir(), "memory")
+	if err != nil || gotMem != customMemory {
+		t.Fatalf("custom help/memory.md lost or overwritten: got=%q err=%v", gotMem, err)
+	}
+	t.Chdir(sp.routerDir())
+	cliOut, err := captureCommandStdout(t, func() error { return cliHelp([]string{"memory"}) })
+	if err != nil || cliOut != customMemory {
+		t.Fatalf("cliHelp(memory) = %q, err=%v; want custom file", cliOut, err)
+	}
+	gotCustom, err := os.ReadFile(filepath.Join(helpDir, "custom.md"))
+	if err != nil || string(gotCustom) != "custom-topic\n" {
+		t.Fatalf("custom help/custom.md lost: got=%q err=%v", gotCustom, err)
 	}
 }

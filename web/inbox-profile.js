@@ -9,11 +9,15 @@
 
   function trigger(conv, message, avatar, esc) {
     if (conv.ext !== "larkx" || conv.owner || conv.tags?.includes("bot")) return avatar;
-    const name = message ? message.sender_name : conv.name;
-    const id = message?.id || "";
-    const groupSender = conv.kind === "group" && id && message.profile_sender && !message.mine &&
-      !message.bot && !message.ref && !["system", "recalled"].includes(message.view?.kind);
-    if (!name || !(message ? groupSender : conv.kind === "dm")) return avatar;
+    const dm = conv.kind === "dm";
+    const name = message ? (message.sender_name || (dm ? conv.name : "")) : conv.name;
+    const id = message ? (dm ? "" : (message.source_id || message.id || "")) : "";
+    const otherMessage = !!message && !message.mine && !message.bot && !message.ref &&
+      !["system", "recalled"].includes(message.view?.kind);
+    const allowed = message
+      ? otherMessage && !!message.profile_sender && (dm || (conv.kind === "group" && !!id))
+      : dm;
+    if (!name || !allowed) return avatar;
     const label = triggerLabel(name);
     return `<button type="button" class="profile-trigger" data-inbox-profile="${esc(id)}" data-profile-name="${esc(name)}"
       aria-haspopup="dialog" aria-expanded="false" aria-label="${esc(label)}" data-tip="${esc(label)}">${avatar}</button>`;
@@ -104,9 +108,24 @@
     ].filter(Boolean).join("") : "";
     const signatureLinkClass = "profile-signature-link";
     const plain = (value) => window.duomuInboxMessage.plainText(value, { email: true, linkClass: signatureLinkClass });
+    const sigIcon = (src) => typeof src === "string" && src.startsWith("/api/inbox/avatar?") && !/[\s\u0000-\u001f\u007f]/.test(src)
+      ? `<img class="profile-signature-icon" src="${esc(src)}" alt="" referrerpolicy="no-referrer">` : "";
+    const sigPart = ({ text = "", url = "", icon: iconSrc = "" }) => {
+      const img = sigIcon(iconSrc);
+      if (url) {
+        const safe = href(url, true);
+        if (safe) {
+          if (text) return `<a class="${signatureLinkClass}" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${img}${esc(text)}</a>`;
+          if (img) return `<a class="${signatureLinkClass} is-icon-only" href="${esc(safe)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(tx("profile.signatureLink", "签名链接"))}">${img}</a>`;
+          return "";
+        }
+        return img + esc(text);
+      }
+      return img + (text ? plain(text) : "");
+    };
     const legacyLink = link(p.signature_url, p.signature_label, signatureLinkClass);
     const signatureText = p.signature_parts?.length
-      ? p.signature_parts.map(({ text, url }) => url ? link(url, text, signatureLinkClass, "", true) || esc(text) : plain(text)).join("")
+      ? p.signature_parts.map(sigPart).join("")
       : plain(p.signature) + (legacyLink ? (p.signature ? " " : "") + legacyLink : "");
     const signature = signatureText ? `<p class="profile-signature">${signatureText}</p>` : "";
     const fields = ready ? [
@@ -167,6 +186,7 @@
         if (state.status !== "loading") card.querySelector(".sheet-body").scrollTop = scroll;
         card.querySelectorAll("img").forEach((img) => img.addEventListener("error", () => {
           img.hidden = true;
+          if (img.parentElement?.classList.contains("is-icon-only")) img.parentElement.hidden = true;
           place();
         }, { once: true }));
         if (active) focus(card.querySelector(`[data-profile-action="${active}"]`) ? active : "close");
@@ -197,7 +217,8 @@
       const conv = button.closest("[data-conv-id]");
       if (!conv) return;
       anchor = button;
-      origin = { conv: conv.dataset.convId, message: button.dataset.inboxProfile };
+      const msg = button.closest("[data-msg-id]")?.dataset.msgId || "";
+      origin = { conv: conv.dataset.convId, message: button.dataset.inboxProfile, msg };
       button.setAttribute("aria-expanded", "true");
       card.removeAttribute("style");
       void model.open({ id: conv.dataset.convId, message_id: button.dataset.inboxProfile, name: button.dataset.profileName,
@@ -208,7 +229,8 @@
       focus("close");
       observer = new MutationObserver(() => {
         if (!anchor || anchor.isConnected) return;
-        const replacement = root.querySelector(`[data-conv-id="${CSS.escape(origin.conv)}"] [data-inbox-profile="${CSS.escape(origin.message)}"]`);
+        const scope = origin.msg ? `[data-msg-id="${CSS.escape(origin.msg)}"]` : ".conv-head";
+        const replacement = root.querySelector(`[data-conv-id="${CSS.escape(origin.conv)}"] ${scope} [data-inbox-profile="${CSS.escape(origin.message)}"]`);
         if (!replacement || replacement.dataset.profileName !== anchor.dataset.profileName) { close(false); return; }
         anchor = replacement;
         anchor.setAttribute("aria-expanded", "true");

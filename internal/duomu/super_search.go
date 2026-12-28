@@ -1092,26 +1092,11 @@ func (sp *Super) suppressedQuoteEntryDocs(plan searchQueryPlan, terms [][]rune, 
 	var suppressed map[string]bool
 	for _, c := range checks {
 		if parentMatched[c.parentID] {
-			if suppressed == nil {
-				suppressed = map[string]bool{}
-			}
+			ensureMap(&suppressed)
 			suppressed[c.docID] = true
 		}
 	}
 	return suppressed, nil
-}
-
-func searchRecencyBonus(nowMS, ts int64) float64 {
-	if ts <= 0 || nowMS <= 0 {
-		return 0
-	}
-	ratio := float64(nowMS-ts) / float64(searchRecencyWindowMS)
-	if ratio < 0 {
-		ratio = 0
-	} else if ratio > 1 {
-		ratio = 1
-	}
-	return searchRecencyWeight * (1.0 - ratio)
 }
 
 func searchCountDB(ctx context.Context, db *sql.DB, query string, args []any) (int, error) {
@@ -1175,20 +1160,8 @@ func (sp *Super) searchCount(query string, args []any) (int, error) {
 	return searchCountDB(context.Background(), sp.db, query, args)
 }
 
-func (sp *Super) searchCountContext(ctx context.Context, query string, args []any) (int, error) {
-	return searchCountDB(ctx, sp.db, query, args)
-}
-
-func (sp *Super) searchExistsContext(ctx context.Context, query string, args []any) (bool, error) {
-	return searchExistsDB(ctx, sp.db, query, args)
-}
-
 func (sp *Super) searchRows(query string, args []any) ([]searchRawRow, error) {
 	return searchRowsDB(context.Background(), sp.db, query, args)
-}
-
-func (sp *Super) searchRowsContext(ctx context.Context, query string, args []any) ([]searchRawRow, error) {
-	return searchRowsDB(ctx, sp.db, query, args)
 }
 
 func (sp *Super) scanSearchRowsContext(ctx context.Context, query string, args []any, fn func(searchRawRow) (bool, error)) error {
@@ -1412,6 +1385,36 @@ func (sp *Super) hydrateSearchRows(rows []searchRawRow, terms [][]rune, mem map[
 // live Router or trusted main-chat worker pane; external, restricted, ended,
 // or unrecognized panes are rejected with 403.
 func (s *Server) authorizeSuperSearch(w http.ResponseWriter, r *http.Request) bool {
+	if bc, isBound, valid := s.boundCaller(r); isBound {
+		if !valid {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return false
+		}
+		sp := s.sup
+		if sp == nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前会话无权检索历史与记忆"})
+			return false
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if bc.Kind == "router" {
+			if sp.routerSearchBlockedLocked() {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前外部会话回合无权检索私人历史与记忆"})
+				return false
+			}
+			return true
+		}
+		if bc.Kind == "worker" {
+			wk := sp.st.Workers[bc.WorkerName]
+			if wk == nil || wk.Ended || wk.InstanceID != bc.InstanceID || workerGeneration(wk) != bc.Generation || sp.workerSearchBlockedLocked(wk) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "受限或外部会话无权检索历史与记忆"})
+				return false
+			}
+			return true
+		}
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前会话无权检索历史与记忆"})
+		return false
+	}
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
 	if pane == "" {
 		pane = strings.TrimSpace(getDualHeader(r.Header, watchPaneHeader))
@@ -1504,9 +1507,7 @@ func (sp *Super) publishExcludedSessionKeysLocked(keys []string) {
 	if sp == nil || sp.st == nil || len(keys) == 0 {
 		return
 	}
-	if sp.st.ExcludedSessions == nil {
-		sp.st.ExcludedSessions = map[string]bool{}
-	}
+	ensureMap(&sp.st.ExcludedSessions)
 	for _, k := range keys {
 		if k != "" {
 			sp.st.ExcludedSessions[k] = true
@@ -1518,18 +1519,14 @@ func (sp *Super) recordExcludedSessionKeysLocked(keys []string) {
 	if sp == nil || sp.st == nil || len(keys) == 0 {
 		return
 	}
-	if sp.st.pendingExcludedSessions == nil {
-		sp.st.pendingExcludedSessions = map[string]bool{}
-	}
+	ensureMap(&sp.st.pendingExcludedSessions)
 	for _, k := range keys {
 		if k == "" {
 			continue
 		}
 		sp.st.pendingExcludedSessions[k] = true
 		if sp.db == nil {
-			if sp.st.ExcludedSessions == nil {
-				sp.st.ExcludedSessions = map[string]bool{}
-			}
+			ensureMap(&sp.st.ExcludedSessions)
 			sp.st.ExcludedSessions[k] = true
 		}
 	}

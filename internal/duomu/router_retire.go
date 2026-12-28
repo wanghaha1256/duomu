@@ -13,9 +13,7 @@ type retiredRouter struct {
 
 // Persist the cleanup before moving off a machine that cannot close its pane.
 func (sp *Super) retireRouterLocked(machine string) error {
-	if sp.st.retiredRouters == nil {
-		sp.st.retiredRouters = map[string]*retiredRouter{}
-	}
+	ensureMap(&sp.st.retiredRouters)
 	prior, hadPrior := sp.st.retiredRouters[machine]
 	sp.st.retiredRouters[machine] = &retiredRouter{sp.routerAgentLocked(), sp.routerCwd(machine)}
 	sp.changed()
@@ -27,6 +25,7 @@ func (sp *Super) retireRouterLocked(machine string) error {
 		}
 		return fmt.Errorf("无法保存原会话的清理记录：%w", err)
 	}
+	sp.revokeRouterCallerTokensOnMachineLocked(machine)
 	return nil
 }
 
@@ -59,9 +58,7 @@ func (sp *Super) claimRetiredRouter(machine string, retired *retiredRouter) bool
 		(sp.routerFallback.Intent != nil && sp.routerFallback.Intent.Target.Machine == machine) {
 		return false
 	}
-	if sp.closingRetiredRouters == nil {
-		sp.closingRetiredRouters = make(map[string]*retiredRouter)
-	}
+	ensureMap(&sp.closingRetiredRouters)
 	sp.closingRetiredRouters[machine] = retired
 	return true
 }

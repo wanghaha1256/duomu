@@ -71,19 +71,13 @@ func (sp *Super) liveAgentsDetailed(ctx context.Context) routerListResult {
 	return routerListResult{identity: id, byName: byName, answered: answered, timedOut: timedOut, sampledAt: sampledAt, ok: true}
 }
 
-func (sp *Super) agentList(ctx context.Context) ([]Agent, bool) {
-	if sp.s == nil || sp.s.herdr == nil {
-		return nil, false
-	}
-	list, err := sp.s.herdr.Agents(ctx)
-	return list, err == nil
-}
-
 // byName is the named agents in list: Duomu's workers, and the Router as routerName.
 func (sp *Super) byName(list []Agent) map[string]liveAgent {
 	m := map[string]liveAgent{}
-	router := sp.routerAgent()
-	machine := sp.routerOn()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	router := sp.routerAgentLocked()
+	machine := sp.routerOnLocked()
 	cwd := sp.routerCwd(machine)
 	for _, a := range list {
 		if a.Name == nil {
@@ -92,7 +86,7 @@ func (sp *Super) byName(list []Agent) map[string]liveAgent {
 		name := *a.Name
 		switch name {
 		case router:
-			if !sp.isRouterAgent(a, router, machine, cwd) {
+			if !sp.isRouterAgent(a, router, machine, cwd) || sp.routerRecoveryPaneExcludedLocked(a.PaneID, a.WorkspaceID) {
 				continue
 			}
 			name = routerName
@@ -162,6 +156,12 @@ func (sp *Super) tick(parent context.Context) {
 	sp.finishLaunchCleanup(ctx, answered)
 	sp.closeRetiredRouters(ctx, retired, list, answered)
 	live := sp.byName(list)
+	if sample, ok := samples[fences.routerMachine]; ok && !sample.sampledAt.IsZero() && time.Since(sample.sampledAt) <= routerLiveCacheTTL {
+		id := routerCacheIdentity{gen: fences.routerGen, machine: fences.routerMachine, name: fences.routerName,
+			epoch: sample.epoch, closeSeq: sample.closeSeq}
+		sp.recordRouterLive(id, live, answered, map[string]time.Time{id.machine: sample.sampledAt})
+	}
+	sp.closeRetiredRecoveryPanes(ctx, answered)
 	unconfirmed := sp.findAbandonedLaunchPanes(ctx, settled, live, answered)
 	sp.markCompacting(ctx, live)
 	now := sp.now()
@@ -236,7 +236,7 @@ func (sp *Super) tick(parent context.Context) {
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	privateDeliveryReady := sp.wbAskDeliveryReady(live[routerName].Pane)
 	docTurns := map[string]bool{}
-	var pendingMediaIDs, expiredMediaIDs []string
+	var pendingMediaIDs, expiredMediaIDs, canceledDraftIDs []string
 	releaseStash := sp.notifyStashReleaseLocked()
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" || (t.Receipt != nil && t.Receipt.State == "launching") {
@@ -263,12 +263,7 @@ func (sp *Super) tick(parent context.Context) {
 		if sp.taskTriggerDeferredLocked(t) {
 			continue
 		}
-		if !sp.taskTriggerCurrentLocked(t) {
-			t.Status = "ignored"
-			sp.changed()
-			continue
-		}
-		if !sp.autoPickTriggerCurrentLocked(t) {
+		if !sp.taskTriggerCurrentLocked(t) || !sp.autoPickTriggerCurrentLocked(t) {
 			t.Status = "ignored"
 			sp.changed()
 			continue
@@ -284,7 +279,9 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		if policy == nil {
-			sp.cancelLarkDeliveryLocked(t)
+			if id := sp.cancelLarkDeliveryLocked(t); id != "" {
+				canceledDraftIDs = append(canceledDraftIDs, id)
+			}
 			continue
 		}
 		if req := policy.LarkRequest; req != nil && req.Doc != nil {
@@ -292,12 +289,16 @@ func (sp *Super) tick(parent context.Context) {
 				continue
 			}
 			if docAccount != req.Doc.Source.Account {
-				sp.cancelLarkDeliveryLocked(t)
+				if id := sp.cancelLarkDeliveryLocked(t); id != "" {
+					canceledDraftIDs = append(canceledDraftIDs, id)
+				}
 				continue
 			}
 		}
 		if _, ok := sp.larkDeliveryLockedWithSnapshot(policy, nil); !ok {
-			sp.cancelLarkDeliveryLocked(t)
+			if id := sp.cancelLarkDeliveryLocked(t); id != "" {
+				canceledDraftIDs = append(canceledDraftIDs, id)
+			}
 			continue
 		}
 		if policy.effectiveExtSource() == larkBotSource && sp.s.ext != nil {
@@ -375,6 +376,11 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	sp.mu.Unlock()
 
+	if sp.s != nil && sp.s.ext != nil {
+		for _, draftID := range canceledDraftIDs {
+			sp.s.ext.completeDraft(draftID, "", draftAuthCanceled)
+		}
+	}
 	for _, trigID := range expiredMediaIDs {
 		sp.clearMediaFetchBackoff(trigID)
 	}
@@ -497,6 +503,12 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 		if target == routerName {
+			if !routerIdle && a.Status != "working" {
+				list = slices.DeleteFunc(slices.Clone(list), (*Trigger).scopedDraft)
+				if len(list) == 0 {
+					continue
+				}
+			}
 			if wait := sp.routerDebounceRemaining(list, now); wait > 0 {
 				sp.mu.Lock()
 				sp.scheduleRouterDebounceWakeLocked(wait, now)
@@ -605,9 +617,7 @@ func (sp *Super) fireTimerLocked(t *Timer, now time.Time) {
 		sp.reopenManualCloseLocked(cleanTopic(t.Topic))
 	}
 	tr, th := sp.prepareTriggerLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
-	if tr != nil {
-		tr.Title = t.displayTitle()
-	}
+	tr.Title = t.displayTitle()
 	sp.publishTriggerLocked(tr, th)
 	sp.recordTimerRunStartLocked(t, tr, now)
 }
