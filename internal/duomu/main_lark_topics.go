@@ -122,6 +122,25 @@ func mainLarkQuestionForTrigger(t *Trigger) (conv, message string) {
 	return id, t.Ref
 }
 
+func fileMainLarkDispatchTx(tx *sql.Tx, worker *Worker) error {
+	if worker.Topic == "" || worker.LarkRequestTrigger == "" {
+		return nil
+	}
+	var trigger *Trigger
+	if err := loadRows(tx, `SELECT data FROM triggers WHERE id=?`, func(found *Trigger) { trigger = found }, worker.LarkRequestTrigger); err != nil {
+		return err
+	}
+	conv, message := mainLarkQuestionForTrigger(trigger)
+	if conv == "" || message == "" {
+		return nil
+	}
+	anchor, err := mainLarkIncomingAnchor(tx, conv, message)
+	if err != nil || anchor == "" {
+		return err
+	}
+	return fileMainLarkQuestionTx(tx, anchor, worker.Topic)
+}
+
 func (sp *Super) mainLarkTriggerTopicLocked(t *Trigger) string {
 	conv, message := mainLarkQuestionForTrigger(t)
 	if conv == "" || message == "" || sp.db == nil {

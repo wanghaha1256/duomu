@@ -189,6 +189,11 @@ func (sp *Super) commitTriggerReportReceiptLocked(t *Trigger, th *Thread, entry 
 		if err := writeWorker(tx, worker); err != nil {
 			return err
 		}
+		if entry != nil && entry.Tone == "spawn" {
+			if err := fileMainLarkDispatchTx(tx, worker); err != nil {
+				return err
+			}
+		}
 	}
 	if err := writeReportReceipt(tx, receipt); err != nil {
 		return err

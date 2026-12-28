@@ -333,13 +333,21 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	if anchorErr != nil {
 		return nil, nil, anchorErr
 	}
-	if mainTopic != nil && anchored && kind == extproto.KindAnswer && conv.isBotOwnerDM() {
+	if mainTopic != nil && anchored && (kind == extproto.KindAnswer || kind == extproto.KindProgress) && conv.isBotOwnerDM() {
 		if id, message := mainLarkQuestionForTrigger(t); id == convID && message != "" && message == ask.AskMsg {
 			o.MainChatAnchor, err = mainLarkIncomingAnchor(h.store.db, id, message)
 			if err != nil {
 				return nil, nil, outboxCommitError{err}
 			}
-			if o.MainChatAnchor != "" {
+			if o.MainChatAnchor != "" && kind == extproto.KindProgress {
+				o.MainChatTopic, err = mainLarkKnownTopic(h.store.db, id, o.MainChatAnchor)
+				if err != nil {
+					return nil, nil, outboxCommitError{err}
+				}
+				if o.MainChatTopic == "" {
+					o.MainChatAnchor = ""
+				}
+			} else if o.MainChatAnchor != "" {
 				o.MainChatTopic = cleanTopic(*mainTopic)
 			}
 		}

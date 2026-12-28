@@ -75,6 +75,9 @@ func (sp *Super) persistWorkerRegistrationLocked(w *Worker) error {
 	if err := writeWorker(tx, w); err != nil {
 		return err
 	}
+	if err := fileMainLarkDispatchTx(tx, w); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}

@@ -67,6 +67,80 @@ func mainChatTopicPage(t *testing.T, sp *Super, name, before string) ([]*Entry, 
 	return page.Entries, page.Before
 }
 
+func TestOwnerBotTopicDispatchAndReferencedReplies(t *testing.T) {
+	for _, mode := range []string{"spawn", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := newBotTestFixture(t)
+			sp := fixture.sp
+			sp.st.Settings.Paused = true
+			question, anchor := ownerBotTopicQuestion(t, fixture, "review-question", "", "Review this change")
+			_, unrelated := ownerBotTopicQuestion(t, fixture, "other-question", "", "Separate question")
+			const name, topic = "review-worker", "Code review"
+			cwd := t.TempDir()
+			if mode == "resume" {
+				sp.st.Workers["stopped-worker"] = &Worker{Name: "stopped-worker", Kind: "claude",
+					Cwd: cwd, Thread: question.Thread, Session: "review-session", Ended: true}
+			}
+			body := spawnBody{Name: name, Kind: "claude", Cwd: cwd, Task: "Review", Re: &question.ID, Topic: topic, Alias: new(string)}
+			if mode == "resume" {
+				body.Resume = "stopped-worker"
+			}
+			request, err := json.Marshal(body)
+			must(t, err)
+			response := httptest.NewRecorder()
+			sp.s.superSpawn(response, httptest.NewRequest(http.MethodPost, "/api/super/spawn", strings.NewReader(string(request))))
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("dispatch = %d %s", response.Code, response.Body)
+			}
+			sp.mu.Lock()
+			worker := cloneWorker(sp.st.Workers[name])
+			sp.mu.Unlock()
+			if worker.Topic != topic || worker.LarkRequestTrigger != question.ID {
+				t.Fatalf("wrong worker topic or request: %+v", worker)
+			}
+			if got := loadMainLarkChatEntry(sp.db, anchor); got == nil || got.Topic != topic {
+				t.Fatalf("dispatch did not file the original question: %+v", got)
+			}
+			if got := loadMainLarkChatEntry(sp.db, unrelated); got == nil || got.Topic != "" {
+				t.Fatalf("dispatch claimed an unrelated question: %+v", got)
+			}
+			must(t, sp.Report(t.Context(), name, "Review completed"))
+			var reportID string
+			sp.mu.Lock()
+			for _, trigger := range sp.st.Triggers {
+				if trigger.Source == "worker" && trigger.LarkRequestTrigger == question.ID {
+					reportID = trigger.ID
+				}
+			}
+			sp.mu.Unlock()
+			if reportID == "" {
+				t.Fatal("worker report did not retain the original Feishu request")
+			}
+			for _, reference := range []*Trigger{question, {ID: reportID, Thread: question.Thread}} {
+				for _, flags := range []string{"", `,"progress":true`} {
+					out := ownerBotTopicReply(t, fixture, reference, "", flags, http.StatusOK)
+					if out.State != extproto.DeliverySent || out.MainChatTopic != topic || out.MainChatAnchor != anchor || out.ReplyTo != question.Ref {
+						t.Fatalf("reference %s (%s) did not inherit the topic: %+v", reference.ID, flags, out)
+					}
+				}
+			}
+			rows, _ := mainChatTopicPage(t, sp, topic, "")
+			projectedReplies := 0
+			for _, entry := range rows {
+				if entry.Channel == larkBotID && entry.Role == "collie" {
+					projectedReplies++
+					if entry.Topic != topic || entry.Re == nil || entry.Re.Entry != anchor {
+						t.Fatalf("wrong projected reply: %+v", entry)
+					}
+				}
+			}
+			if projectedReplies != 4 {
+				t.Fatalf("projected replies = %d, want 4", projectedReplies)
+			}
+		})
+	}
+}
+
 func TestOwnerBotTopicExactAnchorsAndManualReopen(t *testing.T) {
 	fixture := newBotTestFixture(t)
 	sp := fixture.sp
