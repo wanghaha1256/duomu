@@ -356,6 +356,7 @@ duomuApp.register(function* (shared) {
       delete autoErr[src];
       if (src === "ext" || src === "inbox") duomuExt.learn(r);
       if (src === "inbox" && shared.view === "wb") shared.workbench.refreshInboxCount();
+      if ((src === "inbox" || src === "timers" || src === "ext") && typeof shared.updateMobileBadges === "function") shared.updateMobileBadges();
       if (src === "memory") (window.requestIdleCallback || setTimeout)(() => (0, shared.memHTML)(r));
       return r;
     }, (err) => {
@@ -561,85 +562,116 @@ duomuApp.register(function* (shared) {
       ok: (globalThis.DuomuI18n?.t("inbox.readAll") ?? "全部已读"),
     }))) return;
     const ids = convs.map((c) => c.id);
+    if (!ids.length) return;
     if (typeof shared.inboxList?.cancelRead === "function") {
       for (const id of ids) shared.inboxList.cancelRead(id);
     }
-    const invalidatedBefore = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(ids) : false;
-    (0, shared.busy)(button);
-    try {
-      const res = await (0, shared.api)("/api/inbox/read-all", { body: { ids } });
-      const msg = res?.local_only > 0
-        ? (globalThis.DuomuI18n?.t("inbox.readAllDoneLocalOnly", { n: res.read, local: res.local_only }) ?? `${res.read} 个会话已读（其中 ${res.local_only} 个仅在 Duomu 已读）`)
-        : (globalThis.DuomuI18n?.t("inbox.readAllDone", { n: res.read }) ?? "{n} 个会话已读".replace(/\{(\w+)\}/g, (_, k) => ({ n: res.read })[k] ?? ""));
-      (0, shared.toast)(msg);
-    } catch (err) {
-      const d = err?.data;
-      if (d?.sync_failed > 0 && d?.read > 0) {
-        const msg = d.local_only > 0
-          ? (globalThis.DuomuI18n?.t("inbox.readAllPartialLocalOnly", { n: d.read, failed: d.sync_failed, local: d.local_only }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个同步失败，${d.local_only} 个仅在 Duomu 已读`)
-          : (globalThis.DuomuI18n?.t("inbox.readAllPartial", { n: d.read, failed: d.sync_failed }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个未能同步`);
-        (0, shared.toast)(msg, "attn");
-      } else {
-        (0, shared.toast)(err.message, "attn");
+    const commitReadAll = async ({ silentDoneToast = false, ids: targetIds = ids, ifCurrentById = null } = {}) => {
+      if (!targetIds.length) return;
+      const invalidatedBefore = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(targetIds) : false;
+      (0, shared.busy)(button);
+      try {
+        const body = ifCurrentById ? { ids: targetIds, if_current_by_id: ifCurrentById } : { ids: targetIds };
+        const res = await (0, shared.api)("/api/inbox/read-all", { body });
+        if (!silentDoneToast || res?.local_only > 0) {
+          const msg = res?.local_only > 0
+            ? (globalThis.DuomuI18n?.t("inbox.readAllDoneLocalOnly", { n: res.read, local: res.local_only }) ?? `${res.read} 个会话已读（其中 ${res.local_only} 个仅在 Duomu 已读）`)
+            : (globalThis.DuomuI18n?.t("inbox.readAllDone", { n: res.read }) ?? "{n} 个会话已读".replace(/\{(\w+)\}/g, (_, k) => ({ n: res.read })[k] ?? ""));
+          (0, shared.toast)(msg);
+        }
+      } catch (err) {
+        const d = err?.data;
+        if (d?.sync_failed > 0 && d?.read > 0) {
+          const msg = d.local_only > 0
+            ? (globalThis.DuomuI18n?.t("inbox.readAllPartialLocalOnly", { n: d.read, failed: d.sync_failed, local: d.local_only }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个同步失败，${d.local_only} 个仅在 Duomu 已读`)
+            : (globalThis.DuomuI18n?.t("inbox.readAllPartial", { n: d.read, failed: d.sync_failed }) ?? `${d.read} 个会话已在 Duomu 已读，${d.sync_failed} 个未能同步`);
+          (0, shared.toast)(msg, "attn");
+        } else {
+          (0, shared.toast)(err.message, "attn");
+        }
       }
-    }
-    const invalidatedAfter = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(ids) : false;
-    await fetchAuto("inbox", { force: true }).catch(() => {});
-    if (typeof shared.inboxDetails === "object" && shared.inboxDetails?.delete) {
-      for (const id of ids) shared.inboxDetails.delete(id);
-    }
-    if (typeof shared.inboxCur === "string" && shared.inboxCur && ids.includes(shared.inboxCur)) {
-      const latest = autoData.inbox?.convs?.find((c) => c.id === shared.inboxCur);
-      if (latest) {
-        const latestUnread = latest.unread || 0;
-        const latestAppUnread = latest.app_unread || 0;
-        const latestReadBase = latest.read_base || 0;
-        const mergeReadConv = (conv) => ({
-          ...conv,
-          unread: latestUnread,
-          at_me: !!latest.at_me,
-          app_unread: latestAppUnread,
-          read_base: latestReadBase,
-          ...(latest.read_source !== undefined && { read_source: latest.read_source }),
-          ...(latest.read_through !== undefined && { read_through: latest.read_through }),
-        });
-        if (typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
-          shared.inboxDetail = { ...shared.inboxDetail, conv: mergeReadConv(shared.inboxDetail.conv) };
-        }
-        if (typeof shared.inboxPreview === "object" && shared.inboxPreview?.conv?.id === shared.inboxCur) {
-          shared.inboxPreview = { ...shared.inboxPreview, conv: mergeReadConv(shared.inboxPreview.conv) };
-        }
-        if (typeof shared.inboxUnread !== "undefined" && shared.inboxUnread?.conv === shared.inboxCur) {
-          if (!latestUnread) {
-            shared.inboxUnread = null;
-          } else {
-            shared.inboxUnread = {
-              conv: shared.inboxCur,
-              anchorId: "",
-              count: latestUnread,
-              jump: false,
-              appUnread: latestAppUnread,
-              base: latestReadBase,
-              atMe: !!latest.at_me,
-            };
-            if (typeof shared.resolveInboxUnread === "function" && typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
-              (0, shared.resolveInboxUnread)(shared.inboxDetail);
+      const invalidatedAfter = typeof shared.invalidateInboxConvs === "function" ? (0, shared.invalidateInboxConvs)(targetIds) : false;
+      await fetchAuto("inbox", { force: true }).catch(() => {});
+      if (typeof shared.inboxDetails === "object" && shared.inboxDetails?.delete) {
+        for (const id of targetIds) shared.inboxDetails.delete(id);
+      }
+      if (typeof shared.inboxCur === "string" && shared.inboxCur && targetIds.includes(shared.inboxCur)) {
+        const latest = autoData.inbox?.convs?.find((c) => c.id === shared.inboxCur);
+        if (latest) {
+          const latestUnread = latest.unread || 0;
+          const latestAppUnread = latest.app_unread || 0;
+          const latestReadBase = latest.read_base || 0;
+          const mergeReadConv = (conv) => ({
+            ...conv,
+            unread: latestUnread,
+            at_me: !!latest.at_me,
+            app_unread: latestAppUnread,
+            read_base: latestReadBase,
+            ...(latest.read_source !== undefined && { read_source: latest.read_source }),
+            ...(latest.read_through !== undefined && { read_through: latest.read_through }),
+          });
+          if (typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
+            shared.inboxDetail = { ...shared.inboxDetail, conv: mergeReadConv(shared.inboxDetail.conv) };
+          }
+          if (typeof shared.inboxPreview === "object" && shared.inboxPreview?.conv?.id === shared.inboxCur) {
+            shared.inboxPreview = { ...shared.inboxPreview, conv: mergeReadConv(shared.inboxPreview.conv) };
+          }
+          if (typeof shared.inboxUnread !== "undefined" && shared.inboxUnread?.conv === shared.inboxCur) {
+            if (!latestUnread) {
+              shared.inboxUnread = null;
+            } else {
+              shared.inboxUnread = {
+                conv: shared.inboxCur,
+                anchorId: "",
+                count: latestUnread,
+                jump: false,
+                appUnread: latestAppUnread,
+                base: latestReadBase,
+                atMe: !!latest.at_me,
+              };
+              if (typeof shared.resolveInboxUnread === "function" && typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) {
+                (0, shared.resolveInboxUnread)(shared.inboxDetail);
+              }
             }
           }
+          if (typeof shared.resetInboxReads === "function") (0, shared.resetInboxReads)();
         }
-        if (typeof shared.resetInboxReads === "function") (0, shared.resetInboxReads)();
+        if ((invalidatedBefore || invalidatedAfter) && !(typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) && typeof shared.loadConv === "function") {
+          void (0, shared.loadConv)().then(() => {
+            if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox, null, true);
+          }).catch(() => {});
+        }
       }
-      if ((invalidatedBefore || invalidatedAfter) && !(typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === shared.inboxCur) && typeof shared.loadConv === "function") {
-        void (0, shared.loadConv)().then(() => {
-          if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox, null, true);
-        }).catch(() => {});
+      if ((0, shared.inboxOpen)()) {
+        (0, shared.drawAuto)(autoData.inbox);
+        if (typeof shared.syncConvJumps === "function") (0, shared.syncConvJumps)();
       }
+      (0, shared.busy)(button, false);
+    };
+    if (typeof shared.inboxList?.queueReadAll === "function") {
+      const prevDetail = (typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv && ids.includes(shared.inboxDetail.conv.id))
+        ? { conv: { ...shared.inboxDetail.conv }, unread: shared.inboxUnread ? { ...shared.inboxUnread } : null }
+        : null;
+      if (prevDetail) {
+        shared.inboxDetail = { ...shared.inboxDetail, conv: { ...shared.inboxDetail.conv, unread: 0, at_me: false } };
+        shared.inboxUnread = null;
+      }
+      shared.inboxList.queueReadAll(convs, ({ ids: targetIds, if_current_by_id } = {}) => commitReadAll({
+        silentDoneToast: true,
+        ids: Array.isArray(targetIds) ? targetIds : ids,
+        ifCurrentById: if_current_by_id || null,
+      }), {
+        getText: () => globalThis.DuomuI18n?.t("inbox.readAllDone", { n: convs.length }) ?? `${convs.length} 个会话已读`,
+        onUndo: () => {
+          if (prevDetail && typeof shared.inboxDetail === "object" && shared.inboxDetail?.conv?.id === prevDetail.conv.id) {
+            shared.inboxDetail = { ...shared.inboxDetail, conv: prevDetail.conv };
+            shared.inboxUnread = prevDetail.unread;
+          }
+        },
+      });
+      return;
     }
-    if ((0, shared.inboxOpen)()) {
-      (0, shared.drawAuto)(autoData.inbox);
-      if (typeof shared.syncConvJumps === "function") (0, shared.syncConvJumps)();
-    }
-    (0, shared.busy)(button, false);
+    await commitReadAll();
   }
   function handleInboxToolbar(button) {
     if (button.hasAttribute("data-inbox-help")) {

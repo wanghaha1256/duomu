@@ -102,8 +102,13 @@ func (h *extHost) sendOutFiles(thread, text, kind string, ri runInfo, trig strin
 }
 
 func (h *extHost) sendOutMessage(thread, text, kind string, ri runInfo, trig string, files []sendFile, resolveRun func() runInfo) (*OutboxItem, error) {
-	o, _, err := h.sendOutMessageWithWake(thread, text, kind, ri, trig, files, resolveRun, nil, "", 0)
+	o, _, _, err := h.sendOutMessageInternal(thread, text, kind, ri, trig, files, resolveRun, nil, "", 0, false, nil)
 	return o, err
+}
+
+func (h *extHost) sendOutAutoProgress(thread, text, trig string) (*OutboxItem, bool, error) {
+	o, reused, _, err := h.sendOutMessageInternal(thread, text, extproto.KindProgress, runInfo{}, trig, nil, nil, nil, "", 0, true, nil)
+	return o, reused, err
 }
 
 // replySettleWait bounds how long `duomu reply` waits for its send's first
@@ -144,13 +149,18 @@ func (h *extHost) sendOutMessageWithWake(thread, text, kind string, ri runInfo, 
 }
 
 func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo, trig string, files []sendFile, resolveRun func() runInfo, wakePlan *replyWakePlan, wakeOwner string, settle time.Duration, mainTopic *string) (*OutboxItem, *Timer, error) {
+	o, _, wakeTimer, err := h.sendOutMessageInternal(thread, text, kind, ri, trig, files, resolveRun, wakePlan, wakeOwner, settle, false, mainTopic)
+	return o, wakeTimer, err
+}
+
+func (h *extHost) sendOutMessageInternal(thread, text, kind string, ri runInfo, trig string, files []sendFile, resolveRun func() runInfo, wakePlan *replyWakePlan, wakeOwner string, settle time.Duration, autoProgress bool, mainTopic *string) (*OutboxItem, bool, *Timer, error) {
 	_, convID, ok := channelOf(thread)
 	if !ok {
-		return nil, nil, fmt.Errorf("%s is not an extension conversation", thread)
+		return nil, false, nil, fmt.Errorf("%s is not an extension conversation", thread)
 	}
 	conv, ok := h.store.conv(convID)
 	if !ok {
-		return nil, nil, fmt.Errorf("no conversation %s", convID)
+		return nil, false, nil, fmt.Errorf("no conversation %s", convID)
 	}
 	topic := topicOf(thread)
 	ask := conv.askOf(topic)
@@ -296,11 +306,12 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	}
 	ref, err := newRef()
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 	o := &OutboxItem{
 		Ref: ref, Conv: convID, Kind: kind, Trigger: trig, State: outPending, At: time.Now(),
-		WatchRuleID: watchRuleID, WatchMsgKey: watchMsgKey, WatchReplyKind: watchReplyKind,
+		AutoProgress: autoProgress,
+		WatchRuleID:  watchRuleID, WatchMsgKey: watchMsgKey, WatchReplyKind: watchReplyKind,
 		WatchOriginRootID: watchOriginRootID, WatchOriginTopic: watchOriginTopic, WatchOriginAt: watchOriginAt,
 		WatchDeliveryGroup: watchDeliveryGroup,
 		Feedback:           feedbackItems, MalformedFeedback: malformedFeedback,
@@ -311,38 +322,38 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	}
 	if conv.Kind == "doc" {
 		if wakePlan != nil {
-			return nil, nil, fmt.Errorf("文档评论暂不支持 wake_timeout")
+			return nil, false, nil, fmt.Errorf("文档评论暂不支持 wake_timeout")
 		}
 		if anchorErr != nil {
-			return nil, nil, anchorErr
+			return nil, false, nil, anchorErr
 		}
 		if docRoute == nil || (topic != "" && docRoute.Comment != topic) || kind != extproto.KindAnswer || len(files) != 0 {
-			return nil, nil, fmt.Errorf("文档评论只接受原请求的纯文字回答")
+			return nil, false, nil, fmt.Errorf("文档评论只接受原请求的纯文字回答")
 		}
 		docOut, docErr := h.queueDocReply(conv, o, docRoute, text, footer)
-		return docOut, nil, docErr
+		return docOut, false, nil, docErr
 	}
 	if err := h.checkLarkSend(conv, o, true, text, footer); err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 	for _, f := range files {
 		if err := h.checkLarkSend(conv, o, true, f.Name); err != nil {
-			return nil, nil, err
+			return nil, false, nil, err
 		}
 	}
 	if anchorErr != nil {
-		return nil, nil, anchorErr
+		return nil, false, nil, anchorErr
 	}
 	if mainTopic != nil && anchored && (kind == extproto.KindAnswer || kind == extproto.KindProgress) && conv.isBotOwnerDM() {
 		if id, message := mainLarkQuestionForTrigger(t); id == convID && message != "" && message == ask.AskMsg {
 			o.MainChatAnchor, err = mainLarkIncomingAnchor(h.store.db, id, message)
 			if err != nil {
-				return nil, nil, outboxCommitError{err}
+				return nil, false, nil, outboxCommitError{err}
 			}
 			if o.MainChatAnchor != "" && kind == extproto.KindProgress {
 				o.MainChatTopic, err = mainLarkKnownTopic(h.store.db, id, o.MainChatAnchor)
 				if err != nil {
-					return nil, nil, outboxCommitError{err}
+					return nil, false, nil, outboxCommitError{err}
 				}
 				if o.MainChatTopic == "" {
 					o.MainChatAnchor = ""
@@ -354,17 +365,17 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	}
 	if len(files) > 0 {
 		if conv.Ext == larkBotID && conv.Kind == chatGroup {
-			return nil, nil, fmt.Errorf("飞书机器人群聊只允许发送文字")
+			return nil, false, nil, fmt.Errorf("飞书机器人群聊只允许发送文字")
 		}
 		if m == nil || !m.has(capSend) {
-			return nil, nil, fmt.Errorf("%s 只能发文字", conv.Ext)
+			return nil, false, nil, fmt.Errorf("%s 只能发文字", conv.Ext)
 		}
 		if conv.Ext == larkxID {
 			if !m.has(capSendImages) {
-				return nil, nil, fmt.Errorf("当前飞书扩展版本只支持文字，请更新后发送图片")
+				return nil, false, nil, fmt.Errorf("当前飞书扩展版本只支持文字，请更新后发送图片")
 			}
 			if err := h.validateLarkMedia(files, m.has(capSendFiles)); err != nil {
-				return nil, nil, err
+				return nil, false, nil, err
 			}
 		}
 		var links []string
@@ -372,7 +383,7 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 			of, err := h.keepFile(o, i, f)
 			if err != nil {
 				h.dropUnsentOutboxFiles(ref)
-				return nil, nil, fmt.Errorf("file %d: %v", i+1, err)
+				return nil, false, nil, fmt.Errorf("file %d: %v", i+1, err)
 			}
 			if of.Link != "" {
 				links = append(links, of.Name+"："+of.Link)
@@ -402,12 +413,15 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 			o.ReplyMode = "quote"
 		}
 	}
-	wakeTimer, err := h.saveThreadReplyWithWake(o, thread, anchored, wakePlan, wakeOwner)
+	saved, reused, wakeTimer, err := h.saveThreadReplyWithWake(o, thread, anchored, wakePlan, wakeOwner)
 	if err != nil {
 		if len(o.Files) > 0 {
 			h.dropUnsentOutboxFiles(ref)
 		}
-		return nil, nil, err
+		return nil, false, nil, err
+	}
+	if reused {
+		return saved, true, wakeTimer, nil
 	}
 	display := full
 	if imageOnly {
@@ -427,11 +441,11 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	// produce a feedback side effect.
 	r := h.run(conv.Ext)
 	if r == nil {
-		return o, wakeTimer, nil
+		return o, false, wakeTimer, nil
 	}
 	if settle <= 0 {
 		go h.trySend(r, o)
-		return o, wakeTimer, nil
+		return o, false, wakeTimer, nil
 	}
 	// The attempt works on its own copy: o is returned while it may still run.
 	attempt := *o
@@ -446,7 +460,7 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 	}
 	stored := h.store.out(o.Ref)
 	if stored == nil {
-		return o, wakeTimer, nil
+		return o, false, wakeTimer, nil
 	}
 	if wakeTimer != nil && (stored.State == extproto.DeliveryFailed || stored.State == extproto.DeliveryExpired) {
 		// Nothing went out, so nothing will be answered: the caller replies
@@ -457,7 +471,7 @@ func (h *extHost) sendOutMessageWithTopic(thread, text, kind string, ri runInfo,
 			wakeTimer = nil
 		}
 	}
-	return stored, wakeTimer, nil
+	return stored, false, wakeTimer, nil
 }
 
 // dropTimer deletes a timer whose purpose went away.
@@ -652,19 +666,332 @@ func (h *extHost) delivered(r *extRun, d extproto.Delivery) error {
 		// extension may still deliver one; count it once it really went out.
 		from = append(from, extproto.DeliveryExpired)
 	}
-	changed, err := h.settleOutboxIfChanged(o, from...)
-	if err != nil || !changed {
+	changed, err := h.settleOutboxTransition(o, from...)
+	if err != nil {
+		if cur, rerr := h.store.readOut(o.Ref); rerr == nil && cur != nil && cur.State == d.State {
+			h.dispatchOutboxSettled(cur)
+			if cur.State == extproto.DeliveryFailed || cur.State == extproto.DeliveryExpired {
+				h.recordWatchReplyFailedIfNeeded(cur)
+			}
+			return nil
+		}
 		return err
 	}
-	switch d.State {
-	case extproto.DeliverySent:
-		// A deferred send is now confirmed delivered, so its feedback, watch
-		// ledger and manual self-reply invalidation run through one exit.
-		h.onOutboxSent(o)
-	case extproto.DeliveryFailed, extproto.DeliveryExpired:
+	if !changed {
+		return nil
+	}
+	if d.State == extproto.DeliveryFailed || d.State == extproto.DeliveryExpired {
 		h.recordWatchReplyFailedIfNeeded(o)
 	}
 	return nil
+}
+
+// editLarkProgress updates an existing larkx progress placeholder in place.
+// Any failure or uncertain result is logged and ignored so progress updates
+// never spam additional messages or block the worker turn.
+func (h *extHost) editLarkProgress(convID, triggerID, progRef, msgID, text string) {
+	if h == nil || h.store == nil || convID == "" || msgID == "" || text == "" {
+		return
+	}
+	if _, busy := h.progressEdits.LoadOrStore(msgID, true); busy {
+		return
+	}
+	defer h.progressEdits.Delete(msgID)
+
+	conv, ok := h.store.conv(convID)
+	if !ok || conv.Ext != larkxID || conv.Kind == "doc" {
+		return
+	}
+	r := h.run(conv.Ext)
+	if r == nil || !r.running() {
+		return
+	}
+	if triggerID != "" {
+		if h.sp != nil && !h.sp.isConvProgressTurnActive(convID, triggerID) {
+			return
+		}
+		if allowed, err := h.larkxReplyAllowed(&OutboxItem{Conv: convID, Trigger: triggerID}); err != nil || !allowed {
+			return
+		}
+	}
+	reqID, err := newRef()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), larkProgressActionWait)
+	defer cancel()
+	var res extproto.ActionResult
+	args := extproto.ActionsDo{
+		Contribution: r.man.Contributes.Connector.ID,
+		Name:         "edit_message",
+		Args: map[string]any{
+			"chat":       conv.Chat,
+			"message_id": msgID,
+			"text":       text,
+			"ai_footer":  false,
+		},
+		RequestID: reqID,
+	}
+	if err := r.call(ctx, extproto.MActionsDo, args, &res); err != nil {
+		log.Printf("ext %s: edit progress %s: %v", conv.Ext, msgID, err)
+		return
+	}
+	if progRef != "" && (triggerID == "" || h.sp == nil || h.sp.isConvProgressTurnActive(convID, triggerID)) {
+		h.store.updateMsgView(convID, "out:"+progRef, text, nil)
+	}
+}
+
+func isUnknownLarkActionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return extproto.IsCode(err, extproto.ErrUnknownMethod) ||
+		strings.Contains(msg, "未知的飞书收件箱操作") ||
+		strings.Contains(msg, "未知的飞书操作")
+}
+
+func (h *extHost) queryLarkSendStatus(r *extRun, ref string) (extproto.SendStatusResult, error) {
+	var res extproto.SendStatusResult
+	if r == nil || !r.running() || ref == "" {
+		return res, extproto.Errorf(extproto.ErrNotRunning, "extension is not running")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), larkProgressActionWait)
+	defer cancel()
+	req := extproto.SendStatusRequest{
+		Contribution: r.man.Contributes.Connector.ID,
+		Ref:          ref,
+	}
+	err := r.call(ctx, extproto.MChannelSendStatus, req, &res)
+	return res, err
+}
+
+// verifyLarkProgressRecall checks an attempted recall using only read RPCs.
+func (h *extHost) verifyLarkProgressRecall(r *extRun, conv InboxConv, progRef, msgID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), larkProgressActionWait)
+	defer cancel()
+	var res extproto.InboxLarkActionResult
+	req := extproto.InboxLarkActionRequest{Action: "recall_status", ChatID: conv.Chat, MessageID: msgID}
+	check := func() (bool, error) {
+		started, err := h.store.beginProgressRecallCheck(conv.ID, msgID)
+		if err != nil || !started {
+			return false, err
+		}
+		return true, r.call(ctx, extproto.MInboxLarkAction, req, &res)
+	}
+	checked, err := check()
+	if checked && isUnknownLarkActionErr(err) {
+		// Older connectors can verify disappearance through read_message.
+		req.Action = "read_message"
+		_, err = check()
+	}
+	if err != nil && !extproto.IsCode(err, extproto.ErrMessageRecalled) && !extproto.IsCode(err, extproto.ErrMessageNotFound) {
+		log.Printf("ext %s: verify progress recall %s: %v", conv.Ext, msgID, err)
+		return
+	}
+	if extproto.IsCode(err, extproto.ErrMessageRecalled) || extproto.IsCode(err, extproto.ErrMessageNotFound) || res.RecallStatus == "recalled" {
+		h.finishLarkProgressRecall(conv.ID, progRef, msgID)
+	}
+}
+
+// recallLarkProgress retries only definite pre-write refusals. If the result
+// is missing or ambiguous, subsequent attempts only verify the remote state.
+func (h *extHost) recallLarkProgress(convID, progRef, msgID string) {
+	if h == nil || h.store == nil || convID == "" || msgID == "" {
+		return
+	}
+	conv, ok := h.store.conv(convID)
+	if !ok || conv.Ext != larkxID || conv.Kind == "doc" {
+		return
+	}
+	key := convID + "\x00" + msgID
+	if _, busy := h.progressRecalling.LoadOrStore(key, true); busy {
+		return
+	}
+	defer h.progressRecalling.Delete(key)
+
+	todo, err := h.store.progressRecallTodo(convID, msgID)
+	if err != nil {
+		log.Printf("ext %s: read progress recall %s: %v", conv.Ext, msgID, err)
+		return
+	}
+	if todo == nil || todo.State == progressRecallStateExhausted {
+		return
+	}
+	if progRef == "" {
+		progRef = todo.Ref
+	}
+	if progRef != "" {
+		stored, err := h.store.readOut(progRef)
+		if err != nil {
+			log.Printf("ext %s: read progress %s: %v", conv.Ext, progRef, err)
+			return
+		}
+		if stored != nil && stored.ProgressRecalled {
+			h.finishLarkProgressRecall(convID, progRef, msgID)
+			return
+		}
+	}
+	r := h.run(conv.Ext)
+	if r == nil || !r.running() || !r.man.has(capLarkInbox) {
+		return
+	}
+	if todo.State == progressRecallStateVerify {
+		h.verifyLarkProgressRecall(r, conv, progRef, msgID)
+		return
+	}
+	started, err := h.store.beginProgressRecall(convID, msgID)
+	if err != nil {
+		log.Printf("ext %s: record progress recall %s: %v", conv.Ext, msgID, err)
+		return
+	}
+	if !started {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), larkProgressActionWait)
+	defer cancel()
+	var res extproto.InboxLarkActionResult
+	req := extproto.InboxLarkActionRequest{
+		Action:    "recall",
+		ChatID:    conv.Chat,
+		MessageID: msgID,
+	}
+	if err := r.call(ctx, extproto.MInboxLarkAction, req, &res); err != nil &&
+		!extproto.IsCode(err, extproto.ErrMessageRecalled) && !extproto.IsCode(err, extproto.ErrMessageNotFound) {
+		var rpcErr *extproto.Error
+		if errors.As(err, &rpcErr) {
+			switch rpcErr.Code {
+			case extproto.ErrNotReady, extproto.ErrNotSignedIn, extproto.ErrNotRunning, extproto.ErrHubUnavailable:
+				if saveErr := h.store.requeueUnstartedProgressRecall(convID, msgID); saveErr != nil {
+					log.Printf("ext %s: requeue unstarted progress recall %s: %v", conv.Ext, msgID, saveErr)
+				}
+			}
+		}
+		log.Printf("ext %s: recall progress %s: %v", conv.Ext, msgID, err)
+		return
+	}
+	h.finishLarkProgressRecall(convID, progRef, msgID)
+}
+
+func (h *extHost) finishLarkProgressRecall(convID, progRef, msgID string) {
+	if err := h.store.completeProgressRecall(convID, msgID, progRef); err != nil {
+		log.Printf("ext %s: complete progress recall %s: %v", larkxID, msgID, err)
+		return
+	}
+	if progRef != "" {
+		h.store.updateMsgView(convID, "out:"+progRef, inboxRecallText, &extproto.MessageView{Kind: "recalled"})
+	}
+}
+
+func (h *extHost) flushLarkProgressReceipts(r *extRun) {
+	if h == nil || h.store == nil || r == nil || r.man.ID != larkxID || !r.running() {
+		return
+	}
+	if !h.progressReceipts.TryLock() {
+		return
+	}
+	defer h.progressReceipts.Unlock()
+	for _, todo := range h.store.pendingProgressReceipts() {
+		if !r.running() {
+			return
+		}
+		res, err := h.queryLarkSendStatus(r, todo.Ref)
+		if err != nil {
+			log.Printf("ext %s: check progress receipt %s: %v", r.man.ID, todo.Ref, err)
+			continue
+		}
+		switch res.State {
+		case extproto.DeliverySent:
+			if res.MessageID == "" {
+				continue
+			}
+			if _, _, err := h.store.resolveProgressReceiptSent(todo.Ref, res.MessageID, time.Now()); err != nil {
+				log.Printf("ext %s: resolve sent progress receipt %s: %v", r.man.ID, todo.Ref, err)
+			}
+		case outPending:
+			// Still in-flight in the connector; re-check on the next pass.
+		case extproto.DeliveryUncertain:
+			if err := h.store.resolveProgressReceiptUncertain(todo.Ref, res.Reason, time.Now()); err != nil {
+				log.Printf("ext %s: resolve uncertain progress receipt %s: %v", r.man.ID, todo.Ref, err)
+			}
+		case extproto.SendStatusNotFound:
+			// Confirmed not sent ("not_found"): clear check while preserving outbox history.
+			h.store.deleteProgressReceipt(todo.Ref)
+		}
+	}
+}
+
+func (h *extHost) flushLarkProgressRecalls(r *extRun) {
+	if h == nil || h.store == nil || r == nil || r.man.ID != larkxID || !r.running() || !r.man.has(capLarkInbox) {
+		return
+	}
+	for _, todo := range h.store.pendingProgressRecalls() {
+		if !r.running() {
+			return
+		}
+		h.recallLarkProgress(todo.Conv, todo.Ref, todo.MsgID)
+	}
+}
+
+func (h *extHost) recallLarkProgressForTrigger(convID, triggerID string) {
+	if h == nil || h.store == nil || !strings.HasPrefix(convID, larkxID+":") || triggerID == "" {
+		return
+	}
+	now := time.Now()
+	for _, p := range h.store.sentAutoProgressOuts(convID, triggerID) {
+		h.store.enqueueProgressRecall(p.Conv, p.MessageID, p.Ref, p.Trigger, now)
+	}
+	r := h.run(larkxID)
+	if r == nil || !r.running() || !r.man.has(capLarkInbox) {
+		return
+	}
+	for _, todo := range h.store.pendingProgressRecallsForTrigger(convID, triggerID) {
+		go h.recallLarkProgress(todo.Conv, todo.Ref, todo.MsgID)
+	}
+}
+
+func (h *extHost) handleLarkProgressOutboxSent(o *OutboxItem) {
+	if h == nil || o == nil || !strings.HasPrefix(o.Conv, larkxID+":") || o.Trigger == "" {
+		return
+	}
+	if o.AutoProgress && o.Kind == extproto.KindProgress {
+		if o.MessageID == "" {
+			return
+		}
+		// If a final reply already settled (queued atomically in the same
+		// transaction or present in the outbox/ledger), recall this late
+		// placeholder immediately without attaching it to the worker as live.
+		if h.store.hasProgressRecall(o.Conv, o.MessageID) || h.store.hasTerminalFinalReply(o.Conv, o.Trigger) {
+			h.store.enqueueProgressRecall(o.Conv, o.MessageID, o.Ref, o.Trigger, time.Now())
+			go h.recallLarkProgress(o.Conv, o.Ref, o.MessageID)
+			return
+		}
+		if h.sp == nil {
+			return
+		}
+		if stale := h.sp.noteConvProgressSent(o.Conv, o.Trigger, o.Ref, o.MessageID); stale {
+			h.store.enqueueProgressRecall(o.Conv, o.MessageID, o.Ref, o.Trigger, time.Now())
+			go h.recallLarkProgress(o.Conv, o.Ref, o.MessageID)
+		}
+		return
+	}
+	if o.Kind == extproto.KindAnswer || o.Kind == extproto.KindResult {
+		h.recallLarkProgressForTrigger(o.Conv, o.Trigger)
+	}
+}
+
+// handleLarkProgressOutboxTerminal recalls any delivered automatic progress
+// placeholder once the turn's final answer reaches a terminal outbox state
+// (failed, expired, or uncertain). For uncertain main replies, the reply itself
+// remains terminal and is never resent, while the stale "processing" notice is
+// cleaned up best-effort so the chat is not left hanging indefinitely.
+func (h *extHost) handleLarkProgressOutboxTerminal(o *OutboxItem) {
+	if h == nil || o == nil || !strings.HasPrefix(o.Conv, larkxID+":") || o.Trigger == "" {
+		return
+	}
+	if o.Kind == extproto.KindAnswer || o.Kind == extproto.KindResult {
+		h.recallLarkProgressForTrigger(o.Conv, o.Trigger)
+	}
 }
 
 // interestChats: chats with a send still waiting or a timer set to send there.

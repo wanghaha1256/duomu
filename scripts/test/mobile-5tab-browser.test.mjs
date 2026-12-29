@@ -1,0 +1,283 @@
+// Headless Chromium E2E regressions for Web Mobile 5-Tab core layout & flows:
+// - 5-Tab fixed order (Today · Tasks · Chat · Inbox · More) on 344/360/390/412px
+// - 0 bottom bar & 0 regressions on foldable unfolded (720/768px) and desktop (1440px)
+// - All 5 tabs real flows (Today single bottom bar, Tasks 5 sub-tabs, Chat session drawer
+//   with search/+ launcher/quickview, Inbox mark-all-read + working Undo, More single Timers entry)
+// - Mobile quickview 4-form compatibility + 768->1440 history cleanup (0 stale Back entry)
+// - Soft keyboard editing-aware kb-open, SafeArea insets, >=44px hit targets, >=16px inputs, zh/en live switching
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { launchChromium, openMobile5TabDemo } from "./mobile-5tab-browser-harness.mjs";
+
+let browser;
+before(async () => { browser = await launchChromium(); });
+after(async () => { await browser?.close(); });
+
+const openDemo = (t, opts, hash) => openMobile5TabDemo(browser, t, opts, hash);
+
+test("5-Tab bottom bar: exact order, 44px hit targets, SafeArea, >=16px inputs, and zero overflow across 344/360/390/412px", async (t) => {
+  for (const vp of [
+    { name: "344-cover-zh-light", width: 344, height: 748, lang: "zh", theme: "light", safeBottom: 20 },
+    { name: "360-android-zh-dark", width: 360, height: 780, lang: "zh", theme: "dark", safeBottom: 0 },
+    { name: "390-ios-zh-light", width: 390, height: 844, lang: "zh", theme: "light", safeBottom: 34 },
+    { name: "390-ios-en-dark", width: 390, height: 844, lang: "en", theme: "dark", safeBottom: 34 },
+    { name: "412-android-en-light", width: 412, height: 915, lang: "en", theme: "light", safeBottom: 16 },
+  ]) {
+    const { page } = await openDemo(t, vp, "#/collie");
+    await page.locator("#mob-tabbar").waitFor({ state: "visible" });
+    const metrics = await page.evaluate(() => {
+      const bar = document.getElementById("mob-tabbar");
+      const tabs = [...bar.querySelectorAll(".mob-tab")];
+      const input = document.getElementById("super-input");
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        order: tabs.map((el) => el.dataset.mobTab),
+        labels: tabs.map((el) => el.querySelector(".mob-tab-lbl")?.textContent.trim() || ""),
+        active: tabs.find((el) => el.getAttribute("aria-current") === "page")?.dataset.mobTab || "",
+        boxes: tabs.map((el) => {
+          const r = el.getBoundingClientRect();
+          return { w: r.width, h: r.height };
+        }),
+        barBottom: Math.round(bar.getBoundingClientRect().bottom),
+        barHeight: Math.round(bar.getBoundingClientRect().height),
+        inputFontSize: input ? parseFloat(getComputedStyle(input).fontSize) : 0,
+      };
+    });
+    assert.equal(metrics.overflowX, false, `${vp.name}: zero horizontal overflow`);
+    assert.deepEqual(metrics.order, ["today", "tasks", "chat", "inbox", "more"], `${vp.name}: exact 5-Tab order`);
+    assert.deepEqual(
+      metrics.labels,
+      vp.lang === "en" ? ["Today", "Tasks", "Chat", "Inbox", "More"] : ["今日", "任务", "对话", "收件箱", "更多"],
+      `${vp.name}: exact tab labels`,
+    );
+    assert.equal(metrics.active, "chat", `${vp.name}: Chat tab active on #/collie`);
+    for (const box of metrics.boxes) {
+      assert.ok(box.w >= 44 && box.h >= 44, `${vp.name}: tab hit target >= 44x44 (got ${box.w}x${box.h})`);
+    }
+    assert.ok(Math.abs(metrics.barBottom - vp.height) <= 1, `${vp.name}: tabbar flush with bottom`);
+    if (vp.safeBottom > 0) {
+      assert.ok(metrics.barHeight >= 52 + vp.safeBottom, `${vp.name}: tabbar includes safe-area-inset-bottom (${metrics.barHeight})`);
+    }
+    assert.ok(metrics.inputFontSize >= 16, `${vp.name}: composer textarea >= 16px (got ${metrics.inputFontSize})`);
+    if (vp.lang === "en") {
+      assert.equal(/[\u4e00-\u9fff]/.test(metrics.labels.join(" ")), false, `${vp.name}: 0 Han in EN tab labels`);
+    }
+  }
+});
+
+test("Foldable unfolded (720px / 768px) and desktop (1440px): 0 bottom bar and untouched layout", async (t) => {
+  for (const vp of [
+    { name: "720-foldable-portrait", width: 720, height: 800, mobile: true, expectSide: false },
+    { name: "768-foldable-landscape", width: 768, height: 670, mobile: true, expectSide: true },
+    { name: "1440-desktop", width: 1440, height: 900, mobile: false, expectSide: true },
+  ]) {
+    const { page } = await openDemo(t, vp, "#/collie");
+    await page.locator("#v-duomu").waitFor({ state: "visible" });
+    const state = await page.evaluate(() => {
+      const bar = document.getElementById("mob-tabbar");
+      const side = document.getElementById("session-sidebar");
+      const taskBtn = document.getElementById("task-btn");
+      return {
+        hasClass: document.body.classList.contains("mob-5tab"),
+        barVisible: !!bar && getComputedStyle(bar).display !== "none",
+        sideWidth: side ? Math.round(side.getBoundingClientRect().width) : 0,
+        taskBtnW: taskBtn ? Math.round(taskBtn.getBoundingClientRect().width) : 0,
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    assert.equal(state.hasClass, false, `${vp.name}: mob-5tab inactive`);
+    assert.equal(state.barVisible, false, `${vp.name}: 0 bottom bar`);
+    assert.equal(state.overflowX, false, `${vp.name}: 0 overflow`);
+    if (vp.expectSide) {
+      assert.ok(state.sideWidth >= 200, `${vp.name}: sidebar intact (w=${state.sideWidth})`);
+    }
+    if (!vp.mobile) {
+      assert.ok(state.taskBtnW >= 30 && state.taskBtnW <= 36, `${vp.name}: desktop icon button stays 32-34px (got ${state.taskBtnW})`);
+    }
+    await page.evaluate(() => { location.hash = "#/more"; });
+    await page.waitForFunction(() => location.hash === "#/collie");
+  }
+});
+
+test("All 5 Tabs real flows: Today single bar, Tasks 5 sub-tabs, Chat drawer + launcher, Inbox Read-All Undo, More single Timers entry", async (t) => {
+  const { page } = await openDemo(t, { width: 390, height: 844, mobile: true, lang: "zh", quickview: true }, "#/collie");
+
+  // 1. Tab 1: Today (#/wb) — single bottom bar (#wb-tabs hidden!)
+  await page.locator('#mob-tabbar [data-mob-tab="today"]').click();
+  await page.locator("#v-wb").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#wb-tabs").isVisible(), false, "old #wb-tabs hidden under 5-Tab so there is never a double bottom bar");
+  assert.equal(await page.locator('#mob-tabbar [data-mob-tab="today"]').getAttribute("aria-current"), "page");
+
+  // 2. Tab 2: Tasks (#/tasks) — hosts real #task-panel with all 5 sub-tabs
+  await page.locator('#mob-tabbar [data-mob-tab="tasks"]').click();
+  await page.locator("#v-tasks").waitFor({ state: "visible" });
+  await page.locator("#v-tasks #task-panel [data-task-tab]").first().waitFor({ state: "visible" });
+  const taskTabs = await page.locator("#v-tasks #task-panel [data-task-tab]").evaluateAll((els) => els.map((e) => e.dataset.taskTab));
+  assert.deepEqual(taskTabs, ["goals", "topics", "active", "done", "bookmarks"], "all 5 real task sub-tabs present");
+  await page.locator("#v-tasks #tp-tab-active").click();
+  await page.locator("#v-tasks #tp-tab-bookmarks").click();
+  assert.equal(await page.locator("#v-tasks #tp-tab-bookmarks").getAttribute("aria-selected"), "true");
+
+  // 3. Tab 3: Chat (#/collie) — session drawer with search, + launcher (focus return), quickview
+  await page.locator('#mob-tabbar [data-mob-tab="chat"]').click();
+  await page.locator("#v-duomu").waitFor({ state: "visible" });
+  await page.locator("#v-duomu > .d-head > .back").click();
+  await page.locator("body.mob-drawer-open #session-sidebar").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#quickview-btn").isVisible(), true, "quickview entry visible inside drawer when setting ON");
+  await page.locator("#new-btn").click();
+  await page.locator("#launch[open]").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#launch").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "new-btn", "Esc from launcher returns focus to #new-btn");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.body.classList.contains("mob-drawer-open"));
+
+  // 4. Tab 4: Inbox (#/auto/inbox) — #auto-tabs hidden, Mark All Read + Undo restores exact unread state
+  await page.locator('#mob-tabbar [data-mob-tab="inbox"]').click();
+  await page.locator("#v-auto").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#auto-tabs").isVisible(), false, "#auto-tabs hidden under 5-Tab");
+  await page.locator("[data-inbox-read-all]").waitFor({ state: "visible" });
+  const unreadBefore = await page.locator("#inbox-rows .inbox-unread").count();
+  assert.ok(unreadBefore > 0, "demo inbox has unread conversations");
+  await page.locator("[data-inbox-read-all]").click();
+  const confirmOk = page.locator("#ask[open] button[value='ok']");
+  if (await confirmOk.isVisible().catch(() => false)) await confirmOk.click();
+  await page.waitForFunction(() => document.querySelectorAll("#inbox-rows .inbox-unread").length === 0);
+  const undoBtn = page.locator("#toasts .toast-act");
+  await undoBtn.waitFor({ state: "visible" });
+  const toastAboveBar = await page.evaluate(() => {
+    const toast = document.querySelector("#toasts .toast")?.getBoundingClientRect();
+    const bar = document.getElementById("mob-tabbar")?.getBoundingClientRect();
+    return toast && bar && toast.bottom <= bar.top + 1;
+  });
+  assert.equal(toastAboveBar, true, "Undo toast floats cleanly above 5-Tab bottom bar");
+  await undoBtn.click();
+  await page.waitForFunction((n) => document.querySelectorAll("#inbox-rows .inbox-unread").length === n, unreadBefore);
+  assert.equal(await page.evaluate(() => window.__testReadAllCalls), 0, "Undo prevented /api/inbox/read-all call");
+
+  // 5. Tab 5: More (#/more) — single [data-entry="timers"] entry & working sub-view back navigation
+  await page.locator('#mob-tabbar [data-mob-tab="more"]').click();
+  await page.locator("#v-more").waitFor({ state: "visible" });
+  assert.equal(await page.locator('#v-more [data-entry="timers"]').count(), 1, "single Timers entry on More root");
+  assert.equal(await page.locator('[data-entry="timers"]').count(), 1, "zero duplicate Timers entries elsewhere");
+  assert.equal(await page.locator("#v-more .mob-row.danger").count(), 1, "danger red Sign Out preserved");
+  await page.locator('#v-more [data-entry="timers"]').click();
+  await page.locator("#v-auto").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#v-auto > .d-head > .back").isVisible(), true, "sub-view shows back button");
+  await page.locator("#v-auto > .d-head > .back").click();
+  await page.locator("#v-more").waitFor({ state: "visible" });
+});
+
+test("Mobile quickview 4-form compatibility + 768->1440 resize closes quickview without empty history step", async (t) => {
+  {
+    const { page } = await openDemo(t, { width: 390, height: 844, mobile: true, quickview: false }, "#/collie");
+    await page.locator("#v-duomu > .d-head > .back").click();
+    await page.locator("body.mob-drawer-open #session-sidebar").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#quickview-btn").isHidden(), true, "quickview hidden when setting OFF");
+  }
+  {
+    const { page } = await openDemo(t, { width: 768, height: 670, mobile: true, quickview: true }, "#/collie");
+    await page.locator("#quickview-btn").waitFor({ state: "visible" });
+    await page.locator("#quickview-btn").click();
+    await page.locator("#quickview-dialog[open]").waitFor();
+    assert.equal(await page.evaluate(() => !!history.state?.quickView && history.state?.duomuIdx === 1), true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator("#quickview-dialog").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => !history.state?.quickView && history.state?.duomuIdx === 0);
+    assert.equal(await page.locator("#quickview-btn").isHidden(), true, "quickview entry hidden at 1440px");
+    await page.evaluate(() => history.forward());
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("#quickview-dialog").evaluate((d) => d.open), false, "Forward cannot reopen invalid quickview");
+  }
+});
+
+test("Soft keyboard detection distinguishes editing shrink from non-editing short viewport and restores layout", async (t) => {
+  const { page } = await openDemo(t, { width: 390, height: 844, mobile: true }, "#/collie");
+  await page.locator("#mob-tabbar").waitFor({ state: "visible" });
+
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains("kb-open")), false, "non-editing short viewport is not kb-open");
+  assert.equal(await page.locator("#mob-tabbar").isVisible(), true, "non-editing short viewport keeps 5-Tab bar visible");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  await page.locator("#super-input").focus();
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.waitForFunction(() => document.documentElement.classList.contains("kb-open"));
+  assert.equal(await page.locator("#mob-tabbar").isVisible(), false, "editing + shrink hides 5-Tab bar");
+
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => !document.documentElement.classList.contains("kb-open"));
+  await page.locator("#mob-tabbar").waitFor({ state: "visible" });
+  const inputInView = await page.evaluate(() => {
+    const r = document.getElementById("super-input").getBoundingClientRect();
+    const bar = document.getElementById("mob-tabbar").getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= bar.top + 1;
+  });
+  assert.equal(inputInView, true, "composer input stays cleanly positioned above 5-Tab bar after keyboard dismiss");
+});
+
+test("Live zh -> en language switch leaves zero Han characters across More and 5-Tab bar", async (t) => {
+  const { page } = await openDemo(t, { width: 390, height: 844, mobile: true, lang: "zh" }, "#/more");
+  await page.locator("#v-more").waitFor({ state: "visible" });
+  await page.evaluate(() => window.DuomuI18n.setLang("en"));
+  await page.waitForFunction(() => document.querySelector('#mob-tabbar [data-mob-tab="more"] .mob-tab-lbl')?.textContent.trim() === "More");
+  const text = await page.evaluate(() => {
+    const more = document.getElementById("v-more")?.innerText || "";
+    const bar = document.getElementById("mob-tabbar")?.innerText || "";
+    return more + "\n" + bar;
+  });
+  assert.equal(/[\u4e00-\u9fff]/.test(text), false, `zero Han characters in EN More + 5-Tab bar:\n${text}`);
+});
+
+test("Chat uses the Duomu mark in all skins, themes and selection states", async (t) => {
+  const { page } = await openDemo(t, { safeBottom: 34 }, "#/collie");
+  for (const active of ["chat", "more"]) {
+    await page.locator('[data-mob-tab="' + active + '"]').click();
+    await page.locator('[data-mob-tab="' + active + '"][aria-current="page"]').waitFor();
+    const rows = await page.evaluate(() => {
+      const root = document.documentElement;
+      const chat = document.querySelector('[data-mob-tab="chat"]');
+      const logo = chat.querySelector("svg");
+      const paths = (svg) => Array.from(svg.querySelectorAll("path"), p => p.getAttribute("d"));
+      const expected = paths(document.querySelector("#boot-logo svg"));
+      const result = [];
+      for (const skin of ["", "codex", "linear", "kami"]) {
+        if (skin) root.dataset.skin = skin;
+        else delete root.dataset.skin;
+        for (const theme of ["light", "dark"]) {
+          root.dataset.theme = theme;
+          // Compare settled colors, after the tab and MD3 icon transitions.
+          chat.getAnimations({ subtree: true }).forEach(animation => animation.finish());
+          const box = logo.getBoundingClientRect();
+          const slot = logo.parentElement.getBoundingClientRect();
+          result.push({
+            skin, theme, viewBox: logo.getAttribute("viewBox"),
+            exact: expected.length === 5 && JSON.stringify(paths(logo)) === JSON.stringify(expected),
+            size: [box.width, box.height], stroke: getComputedStyle(logo).stroke,
+            centered: Math.abs(box.x + box.width / 2 - slot.x - slot.width / 2) < 0.1 &&
+              Math.abs(box.y + box.height / 2 - slot.y - slot.height / 2) < 0.1,
+            coral: getComputedStyle(logo.querySelector(".boot-logo-coral")).fill,
+            ink: getComputedStyle(logo.querySelector("path")).fill,
+            label: getComputedStyle(chat.querySelector(".mob-tab-lbl")).color,
+          });
+        }
+      }
+      return result;
+    });
+    for (const row of rows) {
+      const id = [active, row.skin, row.theme].join("/");
+      assert.equal(row.viewBox, "0 0 64 64", id);
+      assert.ok(row.exact && row.centered, id);
+      assert.deepEqual(row.size, [19, 19], id);
+      assert.equal(row.stroke, "none", id);
+      assert.equal(row.coral, "rgb(227, 93, 66)", id);
+      assert.equal(row.ink, row.label, id);
+    }
+  }
+  await page.setViewportSize({ width: 720, height: 844 });
+  await page.locator("#mob-tabbar").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".mob-logo:visible").count(), 0);
+});

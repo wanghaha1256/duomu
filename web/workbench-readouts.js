@@ -39,6 +39,7 @@
   function mount({ api, snapshot, onChange, load, isToday = (showHome) => showHome }) {
     const { messagesPath } = window.duomuWorkbenchShell;
     const native = new Map();
+    const nativeViews = new Map();
     let active = null, loadedUnread, loadedTimers, config, poll;
     let home = false, moduleSummaries = {}, workerProgress = {};
 
@@ -101,8 +102,10 @@
           summaries[m.id] = moduleSummaries.extension[m.open_web_id];
         }
       }
+      const moduleViews = Object.create(null);
+      for (const [id, view] of nativeViews.entries()) moduleViews[id] = view;
       return {
-        metrics, moduleMetrics, moduleSummaries: summaries, timers,
+        metrics, moduleMetrics, moduleSummaries: summaries, moduleViews, timers,
         collie: { pending, running: state.workers?.filter((worker) => !worker.ended && running.has(worker.status)).length,
           context: Number.isFinite(state.router?.context) ? state.router.context : undefined, href: "#/collie" },
         inbox: { unread },
@@ -155,17 +158,22 @@
         try {
           const data = await api("/api/wb/" + encodeURIComponent(id) + "/render", { signal: request.controller.signal });
           if (active === request) {
-            if (data?.state === "ready") native.set(id, nativeReadouts(data.view, id));
-            else native.delete(id);
+            if (data?.state === "ready") {
+              native.set(id, nativeReadouts(data.view, id));
+              nativeViews.set(id, data.view);
+            } else {
+              native.delete(id);
+              nativeViews.delete(id);
+            }
           }
         } catch (err) {
-          if (active === request) { native.delete(id); console.warn("读取模块读数失败", err); }
+          if (active === request) { native.delete(id); nativeViews.delete(id); console.warn("读取模块读数失败", err); }
         }
       }
     }
 
-    function open(cfg, showHomeSummaries = false) {
-      if (!cfg) return;
+    function open(cfg, showHomeSummaries = false, opts = {}) {
+      if (!cfg) return Promise.resolve();
       config = cfg;
       home = showHomeSummaries;
       const today = isToday(home);
@@ -175,23 +183,26 @@
       const ids = [...new Set((cfg.modules || []).filter(readableView).map((module) => module.id))];
       const key = JSON.stringify([home, today, ...ids.sort()]);
       const now = Date.now();
-      if (active?.key === key && now - active.started < FRESH_MS) return;
+      if (!opts.force && active?.key === key && now - active.started < FRESH_MS) return Promise.resolve();
       active?.controller.abort();
-      for (const id of native.keys()) if (!ids.includes(id)) native.delete(id);
+      for (const id of native.keys()) if (!ids.includes(id)) { native.delete(id); nativeViews.delete(id); }
       const request = active = { key, started: now, controller: new AbortController() };
+      const tasks = [];
       if (load) {
-        void source("inbox", request);
-        void source("timers", request);
+        tasks.push(source("inbox", request));
+        tasks.push(source("timers", request));
       }
       if (home) {
-        void loadHomeSummaries("extension", request);
-        void loadHomeSummaries("feed", request);
+        tasks.push(loadHomeSummaries("extension", request));
+        tasks.push(loadHomeSummaries("feed", request));
       }
-      if (today) void loadWorkerProgress(request);
-      if (!ids.length) return;
-      const pending = [...ids];
-      void Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => queue(pending, request)))
-        .then(() => { if (active === request) onChange?.(); });
+      if (today) tasks.push(loadWorkerProgress(request));
+      if (ids.length) {
+        const pending = [...ids];
+        tasks.push(Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => queue(pending, request)))
+          .then(() => { if (active === request) onChange?.(); }));
+      }
+      return Promise.allSettled(tasks);
     }
 
     function close() {
@@ -200,6 +211,7 @@
       active?.controller.abort();
       active = null;
       native.clear();
+      nativeViews.clear();
       loadedUnread = loadedTimers = undefined;
       moduleSummaries = {};
       workerProgress = {};
@@ -210,7 +222,31 @@
       void source("timers", active);
     }
 
-    return { open, close, project, inboxUnread, refreshTimers, workerProgress: () => workerProgress };
+    async function refreshAll(nextCfg = config) {
+      if (!nextCfg) return;
+      await open(nextCfg, home, { force: true });
+    }
+
+    async function refreshModule(id) {
+      if (!active || !id) return;
+      const req = active;
+      try {
+        const data = await api("/api/wb/" + encodeURIComponent(id) + "/render", { signal: req.controller.signal });
+        if (active !== req) return;
+        if (data?.state === "ready") {
+          native.set(id, nativeReadouts(data.view, id));
+          nativeViews.set(id, data.view);
+        } else {
+          native.delete(id);
+          nativeViews.delete(id);
+        }
+        onChange?.();
+      } catch (err) {
+        if (active === req) console.warn("刷新模块读数失败", id, err);
+      }
+    }
+
+    return { open, close, project, inboxUnread, refreshTimers, refreshAll, refreshModule, workerProgress: () => workerProgress };
   }
 
   window.duomuWorkbenchReadouts = { mount };

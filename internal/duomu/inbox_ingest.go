@@ -207,7 +207,7 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 	var ctxWin ContextWindow
 	if requestCandidate {
 		var err error
-		text, ctxWin, err = h.requestText(m, c, in, reqStr)
+		text, ctxWin, err = h.requestTextWithPolicy(m, c, in, reqStr, larkReq)
 		if err != nil {
 			return InboxConv{}, nil, fmt.Errorf("read conversation context: %w", err)
 		}
@@ -397,6 +397,11 @@ func (h *extHost) fileIncoming(m *ExtManifest, in incomingMsg) (InboxConv, *Trig
 	}
 	sp.applySelfReplyCancelLocked(selfCancel)
 	watchWake, watchNotify, watchSem = sp.applyIngressEvalLocked(watchRes, stagedThreads)
+	if !keptTrigger && !keptWatchTrigger && len(watchSem) > 0 && len(savedUploads) > 0 {
+		// Inline attachments were materialized only for async semantic rules;
+		// hand ownership to the semantic batch so all-skip cleans them up.
+		watchSem[0].ephemeralUploads = slices.Clone(savedUploads)
+	}
 	return c, t, nil
 }
 

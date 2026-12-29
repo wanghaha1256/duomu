@@ -48,6 +48,10 @@ func (h *extHost) trySend(r *extRun, o *OutboxItem) bool {
 	return h.trySendOne(r, o) == trySendSettled
 }
 
+func isLarkAutoProgressItem(conv InboxConv, o *OutboxItem) bool {
+	return conv.Ext == larkxID && o != nil && o.Kind == extproto.KindProgress && (o.AutoProgress || o.LegacyDupProgress)
+}
+
 func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 	if !r.running() {
 		return trySendConnectorBlocked
@@ -77,13 +81,54 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 		}
 		return trySendConnectorBlocked
 	}
+	failPending := func(state, reason string) trySendOutcome {
+		o.State, o.Reason, o.DoneAt = state, reason, time.Now()
+		_, saveErr := h.settleOutboxTransition(o, outPending)
+		if saveErr != nil {
+			if cur, rerr := h.store.readOut(o.Ref); rerr == nil && cur != nil && cur.State != outPending {
+				h.dispatchOutboxSettled(cur)
+				return trySendSettled
+			}
+		}
+		return trySendSaved(saveErr)
+	}
+	if isLarkAutoProgressItem(conv, o) {
+		// Another retry pass may have stopped this ref after our pending scan.
+		current, err := h.store.readOut(o.Ref)
+		if err != nil {
+			log.Printf("ext %s: read progress %s: %v", r.man.ID, o.Ref, err)
+			return trySendItemDeferred
+		}
+		if current == nil || current.State != outPending {
+			return trySendSettled
+		}
+	}
+	// Stop sending stale placeholders and hand their refs to the durable
+	// receipt queue before moving on to the main reply.
+	stopProgress := func(reason string) trySendOutcome {
+		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, reason, time.Now()
+		if err := h.store.stopPendingProgress(o); err != nil {
+			log.Printf("ext %s: stop stale progress %s: %v", r.man.ID, o.Ref, err)
+			return trySendItemDeferred
+		}
+		return trySendSettled
+	}
+	if isLarkAutoProgressItem(conv, o) {
+		if o.LegacyDupProgress {
+			return stopProgress("旧版本重复进度占位，已停发")
+		}
+		if o.Trigger != "" && ((h.sp != nil && !h.sp.isConvProgressTurnActive(o.Conv, o.Trigger)) || h.store.hasTerminalFinalReply(o.Conv, o.Trigger)) {
+			return stopProgress("任务已结束，跳过过期进度提示")
+		}
+	}
 	if err := h.checkPendingLarkSend(conv, o); err != nil {
-		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, err.Error(), time.Now()
-		return trySendSaved(h.store.putOutIf(o, outPending))
+		if isLarkAutoProgressItem(conv, o) {
+			return stopProgress(err.Error())
+		}
+		return failPending(extproto.DeliveryFailed, err.Error())
 	}
 	if o.isWatchAutoReply() && h.setting(conv.Ext).NoWrites {
-		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, errFixedReplyNeedsApproval.Error(), time.Now()
-		return trySendSaved(h.store.putOutIf(o, outPending))
+		return failPending(extproto.DeliveryFailed, errFixedReplyNeedsApproval.Error())
 	}
 	if o.isWatchAutoReply() && h.sp != nil {
 		if blocked, err := h.cancelPendingWatchAutoIfSelfReplied(conv, o); err != nil {
@@ -99,8 +144,10 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 			log.Printf("larkx: check reply %s: %v", o.Ref, err)
 			return trySendConnectorBlocked
 		} else if !allowed {
-			o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, "飞书会话授权已变更", time.Now()
-			return trySendSaved(h.store.putOutIf(o, outPending))
+			if isLarkAutoProgressItem(conv, o) {
+				return stopProgress("飞书会话授权已变更")
+			}
+			return failPending(extproto.DeliveryFailed, "飞书会话授权已变更")
 		}
 	}
 	ctx := context.Background()
@@ -113,15 +160,13 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 			route, err = h.currentPersonalRoute(ctx, r, conv, *o.Personal)
 		}
 		if !time.Now().Before(expires) {
-			o.State, o.Reason, o.DoneAt = extproto.DeliveryExpired, "本人发送已过期，请重新发送", time.Now()
-			return trySendSaved(h.store.putOutIf(o, outPending))
+			return failPending(extproto.DeliveryExpired, "本人发送已过期，请重新发送")
 		}
 		if extproto.IsCode(err, extproto.ErrNotReady) {
 			return trySendConnectorBlocked
 		}
 		if err != nil {
-			o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, err.Error(), time.Now()
-			return trySendSaved(h.store.putOutIf(o, outPending))
+			return failPending(extproto.DeliveryFailed, err.Error())
 		}
 		chat = route.Chat
 	} else if conv.Ext == larkBotID {
@@ -130,16 +175,14 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 			return trySendConnectorBlocked
 		}
 		if err != nil || !h.currentLarkReply(o, binding) {
-			o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, "飞书机器人会话授权已变更", time.Now()
-			return trySendSaved(h.store.putOutIf(o, outPending))
+			return failPending(extproto.DeliveryFailed, "飞书机器人会话授权已变更")
 		}
 	}
 	var err error
 	var res extproto.SendResult
 	if o.Decision != nil {
 		if err := h.prepareLarkCard(r, o); err != nil {
-			o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, err.Error(), time.Now()
-			return trySendSaved(h.store.putOutIf(o, outPending))
+			return failPending(extproto.DeliveryFailed, err.Error())
 		}
 	}
 	start := func() {
@@ -148,8 +191,7 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 		h.sendAttempts.Store(o.Ref, o.AttemptAt)
 	}
 	if o.ReplyMode != "" && !r.man.has(capLarkInbox) {
-		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, "飞书扩展版本不支持这个回复方式", time.Now()
-		return trySendSaved(h.store.putOutIf(o, outPending))
+		return failPending(extproto.DeliveryFailed, "飞书扩展版本不支持这个回复方式")
 	}
 	if conv.Ext == larkxID && r.man.has(capSendImages) {
 		allowFiles := r.man.has(capSendFiles)
@@ -158,8 +200,7 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 				continue
 			}
 			if !strings.HasPrefix(f.Mime, "image/") && !allowFiles {
-				o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, errLarkOtherFiles.Error(), time.Now()
-				return trySendSaved(h.store.putOutIf(o, outPending))
+				return failPending(extproto.DeliveryFailed, errLarkOtherFiles.Error())
 			}
 		}
 	}
@@ -185,9 +226,7 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 			}
 			b, rerr := os.ReadFile(f.Path)
 			if rerr != nil {
-				o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, "附件不见了："+f.Name, time.Now()
-				h.store.putOutIf(o, outPending)
-				return trySendSettled
+				return failPending(extproto.DeliveryFailed, "附件不见了："+f.Name)
 			}
 			encodedLen := base64.StdEncoding.EncodedLen(len(b))
 			if inlineBytes+encodedLen > extInlineBatchMost {
@@ -195,9 +234,7 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 				// attachment becomes a hub download link instead.
 				link, lerr := h.fileLink(o.Ref, i, o.At)
 				if lerr != nil {
-					o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, lerr.Error(), time.Now()
-					h.store.putOutIf(o, outPending)
-					return trySendSettled
+					return failPending(extproto.DeliveryFailed, lerr.Error())
 				}
 				if o.Kind == extproto.KindResult {
 					resultLinks = append(resultLinks, link)
@@ -256,16 +293,48 @@ func (h *extHost) trySendOne(r *extRun, o *OutboxItem) trySendOutcome {
 		log.Printf("ext %s: send %s failed: %v", r.man.ID, o.Ref, err)
 		o.State, o.Reason, o.DoneAt = extproto.DeliveryFailed, err.Error(), time.Now()
 	}
-	changed, saveErr := h.settleOutboxIfChanged(o, outPending)
+	changed, saveErr := h.settleOutboxTransition(o, outPending)
 	if saveErr != nil {
+		// Read back on ambiguous write error so a committed transition still
+		// fires its idempotent post-settlement hooks instead of stalling.
+		if cur, rerr := h.store.readOut(o.Ref); rerr == nil && cur != nil && cur.State != outPending {
+			h.dispatchOutboxSettled(cur)
+			if cur.State == extproto.DeliverySent {
+				persistedSent = true
+			}
+			return trySendSettled
+		}
 		log.Printf("ext %s: settle send %s: %v", r.man.ID, o.Ref, saveErr)
 		return trySendConnectorBlocked
 	}
 	if changed && o.State == extproto.DeliverySent {
 		persistedSent = true
-		h.onOutboxSent(o)
 	}
 	return trySendSettled
+}
+
+// settleOutboxTransition persists an outbox state change and dispatches
+// post-settlement hooks uniformly across every send, pre-send refusal,
+// delivery receipt, and terminal uncertainty path.
+func (h *extHost) settleOutboxTransition(o *OutboxItem, from ...string) (bool, error) {
+	changed, err := h.settleOutboxIfChanged(o, from...)
+	if err != nil || !changed {
+		return false, err
+	}
+	h.dispatchOutboxSettled(o)
+	return true, nil
+}
+
+func (h *extHost) dispatchOutboxSettled(o *OutboxItem) {
+	if o == nil {
+		return
+	}
+	switch o.State {
+	case extproto.DeliverySent:
+		h.onOutboxSent(o)
+	case extproto.DeliveryFailed, extproto.DeliveryExpired, extproto.DeliveryUncertain:
+		h.handleLarkProgressOutboxTerminal(o)
+	}
 }
 
 // settleOutboxIfChanged persists an outbox state transition. When a manual
@@ -322,6 +391,7 @@ func (h *extHost) onOutboxSent(o *OutboxItem) {
 	// chat; only now may its feedback side effect enter chat:main.
 	h.deliverOutboxFeedback(o)
 	h.recordWatchReplySentIfNeeded(o)
+	h.handleLarkProgressOutboxSent(o)
 }
 
 func (h *extHost) cancelPendingWatchAutoIfSelfReplied(conv InboxConv, o *OutboxItem) (bool, error) {
@@ -442,6 +512,14 @@ func sentIDOf(text string) string {
 // auto-reply whose self-reply guard check hits a transient DB error stays
 // pending without blocking ordinary sends on the same healthy connector.
 func (h *extHost) retrySends(r *extRun) {
+	h.retryPendingSends(r)
+	if r.man.ID == larkxID {
+		h.flushLarkProgressReceipts(r)
+		h.flushLarkProgressRecalls(r)
+	}
+}
+
+func (h *extHost) retryPendingSends(r *extRun) {
 	blocked := make(map[string]bool)
 	blockedAutoConv := make(map[string]bool)
 	multi := r.man.ID == larkBotID && r.man.has(capMultiBot)

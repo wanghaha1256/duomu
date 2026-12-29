@@ -309,6 +309,9 @@ duomuApp.register(function* (shared) {
     if (shared.view === "auto" && (0, shared.shownAutoTab)() === "timers") {
       void loadAuto(null, { background: true });
     }
+    if (shared.view === "more" && typeof shared.ensureMoreCounts === "function") {
+      shared.ensureMoreCounts();
+    }
   }
 
   // drawAuto shows r in the open tab, keeping the scroll and which folds are
@@ -469,6 +472,8 @@ duomuApp.register(function* (shared) {
           m2.parentElement.querySelector("[data-conv-jump-bottom]:not([hidden])")?.focus({ preventScroll: true });
         }
       }
+      if (typeof shared.updateMobileBadges === "function") shared.updateMobileBadges();
+      if (typeof shared.syncToastPos === "function") shared.syncToastPos();
       (0, shared.bindInboxComposer)();
       (0, shared.scheduleInboxReads)();
       (0, shared.syncInboxDraftProgress)();

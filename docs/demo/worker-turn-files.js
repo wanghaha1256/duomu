@@ -116,8 +116,8 @@
   }
 
   function counts({ added, removed, unknown }) {
-    const title = unknown ? ` title="${esc(tx("wt.unknownLinesTitle", "含行数未完整记录的编辑"))}"` : "";
-    return `<span class="worker-turn-counts"${title}><span>+${added}</span><span>−${removed}</span>${unknown ? `<span aria-label="${esc(tx("wt.unknownLinesAria", "部分行数未知"))}">…</span>` : ""}</span>`;
+    const title = unknown ? ` data-unknown="1" title="${esc(tx("wt.unknownLinesTitle", "含行数未完整记录的编辑"))}"` : "";
+    return `<span class="worker-turn-counts"${title}><span>+${added}</span><span>−${removed}</span>${unknown ? `<span data-unknown-mark aria-label="${esc(tx("wt.unknownLinesAria", "部分行数未知"))}">…</span>` : ""}</span>`;
   }
 
   function failureRows(turn) {
@@ -175,57 +175,427 @@
       const no = kind === "-" ? oldLine : newLine;
       if (oldLine !== undefined && kind !== "+" && kind !== "\\") oldLine++;
       if (newLine !== undefined && kind !== "-" && kind !== "\\") newLine++;
-      const css = kind === "+" ? "add" : kind === "-" ? "del" : "";
-      return `<div class="worker-diff-line ${css}"><span aria-hidden="true">${kind === "\\" ? "" : no ?? ""}</span><code>${esc(line)}</code></div>`;
+      const css = kind === "+" ? " add" : kind === "-" ? " del" : "";
+      const hasNo = kind !== "\\" && no !== undefined;
+      const lineAttr = hasNo ? ` data-line-no="${no}"` : "";
+      return `<div class="worker-diff-line${css}"${lineAttr}><span aria-hidden="true">${hasNo ? no : ""}</span><code>${esc(line)}</code></div>`;
     }).join("");
   }
 
-  function dialogHTML(files, index, tool) {
-    const f = files[index];
-    const button = (label, glyph, action, disabled = false) =>
-      `<button type="button" class="worker-diff-button" aria-label="${label}" title="${label}" data-diff-action="${action}" ${disabled ? "disabled" : ""}>${icon(glyph)}</button>`;
-    const parts = f.parts?.length ? f.parts : [f];
-    const code = parts.map((part) => `
-      ${parts.length > 1 ? `<div class="worker-diff-part">${esc(tx("wt.stepPart", "{name} · 步骤 {step}", { name: part.name, step: part.step }))}</div>` : ""}
-      ${part.lines?.length ? diffLines(part.lines) : `<div class="worker-diff-note">${tx("wt.noPatch", "没有记录可显示的补丁片段")}</div>`}
-      ${part.partial ? `<div class="worker-diff-note">${tx("wt.patchExcerpt", "补丁节选，后续行已省略")}</div>` : ""}`).join("");
-    return `<header class="worker-diff-title">${icon("file-text")}<strong id="worker-diff-title">${tool ? tx("wt.toolDiff", "工具 Diff") : tx("wt.turnFileDiff", "本轮文件 Diff")}</strong>
-      ${button(tx("wt.closeDiff", "关闭 Diff"), "x", "close")}</header>
-      ${!tool || files.length > 1 ? `<div class="worker-diff-toolbar"><select data-native aria-label="${esc(tx("wt.switchFile", "切换文件"))}">
-        ${files.map((file, i) => `<option value="${i}" ${i === index ? "selected" : ""}>${esc(file.path)}</option>`).join("")}</select>
-        ${button(tx("wt.prevFile", "上一个文件"), "chevron-left", "previous", index === 0)}${button(tx("wt.nextFile", "下一个文件"), "chevron-right", "next", index === files.length - 1)}</div>` : ""}
-      <div class="worker-diff-info"><code>${esc(f.path)}</code>${counts(f)}</div>
-      <div class="worker-diff-code" tabindex="0" role="region" aria-label="${esc(tx("wt.codeRegionAria", "代码变更片段"))}">${code}</div>
-      <p class="worker-diff-note">${tx("wt.fromTurnLog", "来自本轮工具记录")}${f.unknown ? tx("wt.unknownSuffix", " · 部分变更行数未知") : ""}</p>`;
+  function renderFileCode(file) {
+    const parts = file.parts?.length ? file.parts : [file];
+    return parts.map((part) => `
+      ${parts.length > 1 ? `<div class="worker-diff-part" data-part-name="${esc(part.name)}" data-part-step="${esc(part.step)}">${esc(tx("wt.stepPart", "{name} · 步骤 {step}", { name: part.name, step: part.step }))}</div>` : ""}
+      ${part.lines?.length ? diffLines(part.lines) : `<div class="worker-diff-note" data-diff-note="no-patch">${esc(tx("wt.noPatch", "没有记录可显示的补丁片段"))}</div>`}
+      ${part.partial ? `<div class="worker-diff-note" data-diff-note="patch-excerpt">${esc(tx("wt.patchExcerpt", "补丁节选，后续行已省略"))}</div>` : ""}`).join("");
   }
 
-  function openDiff(files, index, tool, trigger) {
-    if (!files?.[index]) return;
+  function renderFileCodeRegion(file) {
+    const path = String(file.path || "");
+    return `<div class="worker-diff-code" tabindex="0" role="region" aria-label="${esc(tx("wt.codeRegionAria", "代码变更片段"))}" data-diff-path="${esc(path)}">${renderFileCode(file)}</div>`;
+  }
+
+  function dialogHTML(files, index, tool, opts = {}) {
+    const list = Array.isArray(files) ? files.filter(Boolean) : [];
+    if (!list.length) return "";
+    const initial = list[index] ? index : 0;
+    const openFiles = opts?.openFiles && typeof opts.openFiles[Symbol.iterator] === "function"
+      ? new Set(opts.openFiles)
+      : new Set([initial]);
+    const total = list.reduce((sum, f) => ({
+      added: sum.added + (Number(f.added) || 0),
+      removed: sum.removed + (Number(f.removed) || 0),
+      unknown: sum.unknown || !!f.unknown,
+    }), { added: 0, removed: 0, unknown: false });
+    const allOpen = openFiles.size >= list.length;
+    const toggleLabel = allOpen ? tx("wt.collapseAll", "全部收起") : tx("wt.expandAll", "全部展开");
+    const closeLabel = tx("wt.closeDiff", "关闭 Diff");
+    const rows = list.map((f, i) => {
+      const isOpen = openFiles.has(i);
+      const path = String(f.path || "");
+      const split = path.lastIndexOf("/") + 1;
+      return `<section class="worker-diff-file" role="listitem" data-diff-file-index="${i}"${isOpen ? ' data-open="1"' : ""}>
+        <button type="button" class="worker-diff-file-head" data-diff-toggle="${i}" aria-expanded="${isOpen}" title="${esc(path)}">
+          ${icon("chevron-right", "worker-diff-chev")}
+          <span class="worker-turn-path"><strong>${esc(path.slice(split))}</strong><small>${esc(path.slice(0, split))}</small></span>
+          ${counts(f)}
+        </button>
+        <div class="worker-diff-file-body"${isOpen ? "" : " hidden"}>
+          ${isOpen ? renderFileCodeRegion(f) : ""}
+        </div>
+      </section>`;
+    }).join("");
+    return `<header class="worker-diff-title">
+      ${icon("file-text")}
+      <strong id="worker-diff-title">${esc(tool ? tx("wt.toolDiff", "工具 Diff") : tx("wt.turnFileDiff", "本轮文件 Diff"))}</strong>
+      <span class="worker-diff-summary-pill">
+        ${counts(total)}
+        <span class="worker-diff-sep" aria-hidden="true">·</span>
+        <span data-diff-file-count>${esc(tx("wt.fileCount", "{n} 个文件", { n: list.length }))}</span>
+      </span>
+      ${list.length > 1 ? `<button type="button" class="worker-diff-toggle-all" data-diff-action="toggle-all">${esc(toggleLabel)}</button>` : ""}
+      <button type="button" class="worker-diff-button" aria-label="${esc(closeLabel)}" title="${esc(closeLabel)}" data-diff-action="close">${icon("x")}</button>
+    </header>
+    <div class="worker-diff-accordion" role="list" aria-label="${esc(tx("wt.filesListAria", "改动文件列表"))}">${rows}</div>
+    <footer class="worker-diff-foot">
+      <p class="worker-diff-note">${esc(tx("wt.fromTurnLog", "来自本轮工具记录"))}${total.unknown ? esc(tx("wt.unknownSuffix", " · 部分变更行数未知")) : ""}</p>
+      <div class="worker-diff-qbar">
+        <button type="button" class="worker-diff-qbtn" data-diff-action="quote-snippet">${icon("quote")}<span>${esc(tx("wt.quoteToInput", "引用到输入框"))}</span></button>
+      </div>
+    </footer>`;
+  }
+
+  function sliceCodeRange(range, codeNode) {
+    if (!codeNode) return "";
+    if (typeof document !== "undefined" && typeof document.createRange === "function" && typeof codeNode.nodeType === "number") {
+      try {
+        const clip = document.createRange();
+        clip.selectNodeContents(codeNode);
+        if (clip.comparePoint(range.endContainer, range.endOffset) < 0) return "";
+        if (clip.comparePoint(range.startContainer, range.startOffset) > 0) return "";
+        if (clip.comparePoint(range.startContainer, range.startOffset) === 0) {
+          clip.setStart(range.startContainer, range.startOffset);
+        }
+        if (clip.comparePoint(range.endContainer, range.endOffset) === 0) {
+          clip.setEnd(range.endContainer, range.endOffset);
+        }
+        return clip.toString();
+      } catch {
+        return "";
+      }
+    }
+    const full = codeNode.textContent || "";
+    if (!full) return "";
+    const textNode = codeNode.firstChild || codeNode;
+    const start = (range.startContainer === textNode || range.startContainer === codeNode) && Number.isInteger(range.startOffset)
+      ? range.startOffset : 0;
+    const end = (range.endContainer === textNode || range.endContainer === codeNode) && Number.isInteger(range.endOffset)
+      ? range.endOffset : full.length;
+    if (end <= start) return "";
+    return full.slice(Math.max(0, start), Math.min(full.length, end));
+  }
+
+  function isCodeBlockVisible(codeEl) {
+    if (!codeEl || codeEl.hidden) return false;
+    const body = codeEl.closest?.(".worker-diff-file-body");
+    if (body?.hidden) return false;
+    const section = codeEl.closest?.(".worker-diff-file");
+    if (section && section.dataset?.open !== "1") return false;
+    if (codeEl.closest?.("[hidden]")) return false;
+    return true;
+  }
+
+  function extractSelectionQuote(dialog, sel) {
+    if (!dialog || !sel || sel.isCollapsed || sel.rangeCount <= 0) return null;
+    const range = sel.getRangeAt(0);
+    let codeBlocks = [];
+    if (typeof dialog.querySelectorAll === "function") {
+      codeBlocks = [...dialog.querySelectorAll(".worker-diff-code")].filter((el) => {
+        if (!isCodeBlockVisible(el)) return false;
+        try { return range.intersectsNode(el); } catch { return false; }
+      });
+    } else {
+      const anchor = range.startContainer || sel.anchorNode;
+      const anchorEl = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
+      const codeEl = anchorEl?.closest?.(".worker-diff-code");
+      if (codeEl && dialog.contains(codeEl) && isCodeBlockVisible(codeEl)) codeBlocks = [codeEl];
+    }
+    if (!codeBlocks.length) return null;
+    const blocks = [];
+    for (const codeEl of codeBlocks) {
+      const path = codeEl.dataset?.diffPath || "";
+      const rows = [...codeEl.querySelectorAll(".worker-diff-line")].filter((row) => {
+        try { return range.intersectsNode(row); } catch { return false; }
+      });
+      const lines = [];
+      const nums = [];
+      for (const row of rows) {
+        if (row.classList?.contains?.("hunk")) continue;
+        const text = sliceCodeRange(range, row.querySelector("code"));
+        if (!text) continue;
+        lines.push(text);
+        const n = Number(row.dataset?.lineNo || 0);
+        if (n > 0) nums.push(n);
+      }
+      if (!lines.length) continue;
+      const min = nums.length ? Math.min(...nums) : 0;
+      const max = nums.length ? Math.max(...nums) : 0;
+      const rangeTag = min ? `:${min}${max !== min ? "-" + max : ""}` : "";
+      blocks.push({
+        path,
+        lines,
+        formatted: `> ${path}${rangeTag}\n${lines.map((l) => "> " + l).join("\n")}\n`,
+      });
+    }
+    if (!blocks.length) return null;
+    if (blocks.length === 1) return blocks[0];
+    return {
+      path: blocks.map((b) => b.path).join(", "),
+      paths: blocks.map((b) => b.path),
+      lines: blocks.flatMap((b) => b.lines),
+      formatted: blocks.map((b) => b.formatted).join("\n"),
+    };
+  }
+
+  function extractQuote(dialog, files, openFiles) {
+    const list = Array.isArray(files) ? files.filter(Boolean) : [];
+    if (!list.length) return null;
+    const fromSelection = extractSelectionQuote(dialog, globalThis.getSelection?.());
+    if (fromSelection) return fromSelection;
+    const openIdx = openFiles && typeof openFiles[Symbol.iterator] === "function"
+      ? [...openFiles].filter((i) => Number.isInteger(i) && list[i]).sort((a, b) => a - b)[0]
+      : undefined;
+    const file = list[openIdx ?? 0] || list[0];
+    if (!file) return null;
+    const parts = file.parts?.length ? file.parts : [file];
+    const sample = [];
+    for (const part of parts) {
+      for (const line of part.lines || []) {
+        if (line.startsWith("@@")) continue;
+        sample.push(line);
+        if (sample.length >= 3) break;
+      }
+      if (sample.length >= 3) break;
+    }
+    const path = String(file.path || "");
+    const formatted = sample.length
+      ? `> ${path}\n${sample.map((l) => "> " + l).join("\n")}\n`
+      : `> ${path}\n`;
+    return { path, lines: sample, formatted };
+  }
+
+  function defaultQuoteInsert(picked) {
+    if (!picked?.formatted || typeof document === "undefined") return false;
+    const candidates = ["#input", "#x-input", "#run-input", "#super-input"];
+    let input = null;
+    for (const sel of candidates) {
+      const node = document.querySelector(sel);
+      if (!node || node.disabled || node.closest("[hidden]")) continue;
+      input = node;
+      break;
+    }
+    if (!input) return false;
+    input.value = (input.value ? input.value.replace(/\n*$/, "\n") : "") + picked.formatted;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus({ preventScroll: true });
+    const end = input.value.length;
+    try { input.setSelectionRange?.(end, end); } catch {}
+    return true;
+  }
+
+  function focusablesIn(dialog) {
+    return [...dialog.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((node) => node.offsetParent !== null || node.getClientRects().length > 0);
+  }
+
+  function openDiff(files, index, tool, trigger, opts = {}) {
+    const list = Array.isArray(files) ? files.filter(Boolean) : [];
+    if (!list.length) return;
+    const initial = list[index] ? index : 0;
+    const openFiles = new Set([initial]);
+    const hasUnknown = list.some((f) => !!f.unknown);
+    let quoted = false;
+    let pendingSelectionQuote = null;
     const dialog = document.createElement("dialog");
     dialog.className = "worker-diff";
     dialog.setAttribute("aria-labelledby", "worker-diff-title");
-    const render = () => { dialog.innerHTML = dialogHTML(files, index, tool); };
-    function select(next, action) {
-      if (!files[next]) return;
-      index = next;
-      render();
-      const target = action && dialog.querySelector(`[data-diff-action="${action}"]:not([disabled])`);
-      (target || dialog.querySelector("select")).focus({ preventScroll: true });
-    }
-    dialog.addEventListener("change", (event) => select(Number(event.target.value)));
-    dialog.addEventListener("click", (event) => {
-      const action = event.target.closest("button")?.dataset.diffAction;
-      if (action === "close" || (event.target === dialog && !inside(dialog, event))) dialog.close();
-      if (action === "previous") select(index - 1, action);
-      if (action === "next") select(index + 1, action);
+
+    const syncToggleAllLabel = () => {
+      const btn = dialog.querySelector('[data-diff-action="toggle-all"]');
+      if (!btn) return;
+      btn.textContent = openFiles.size >= list.length
+        ? tx("wt.collapseAll", "全部收起")
+        : tx("wt.expandAll", "全部展开");
+    };
+
+    const setFileOpen = (idx, nextOpen) => {
+      const section = dialog.querySelector(`[data-diff-file-index="${idx}"]`);
+      if (!section) return;
+      const head = section.querySelector("[data-diff-toggle]");
+      const body = section.querySelector(".worker-diff-file-body");
+      if (nextOpen) {
+        openFiles.add(idx);
+        section.setAttribute("data-open", "1");
+        head?.setAttribute("aria-expanded", "true");
+        if (body && !body.querySelector(".worker-diff-code")) {
+          body.innerHTML = renderFileCodeRegion(list[idx]);
+        }
+        if (body) body.hidden = false;
+      } else {
+        openFiles.delete(idx);
+        section.removeAttribute("data-open");
+        head?.setAttribute("aria-expanded", "false");
+        if (body) body.hidden = true;
+      }
+    };
+
+    // Update localized copy and ARIA labels in place so keyboard focus (including
+    // inside a diff code region), scroll position, and active text selection survive.
+    const updateLangInPlace = () => {
+      const titleEl = dialog.querySelector("#worker-diff-title");
+      if (titleEl) titleEl.textContent = tool ? tx("wt.toolDiff", "工具 Diff") : tx("wt.turnFileDiff", "本轮文件 Diff");
+      const countEl = dialog.querySelector("[data-diff-file-count]");
+      if (countEl) countEl.textContent = tx("wt.fileCount", "{n} 个文件", { n: list.length });
+      syncToggleAllLabel();
+      const closeBtn = dialog.querySelector('[data-diff-action="close"]');
+      if (closeBtn) {
+        const closeLabel = tx("wt.closeDiff", "关闭 Diff");
+        closeBtn.setAttribute("aria-label", closeLabel);
+        closeBtn.setAttribute("title", closeLabel);
+      }
+      const acc = dialog.querySelector(".worker-diff-accordion");
+      if (acc) acc.setAttribute("aria-label", tx("wt.filesListAria", "改动文件列表"));
+      const codeAria = tx("wt.codeRegionAria", "代码变更片段");
+      dialog.querySelectorAll(".worker-diff-code").forEach((node) => node.setAttribute("aria-label", codeAria));
+      dialog.querySelectorAll(".worker-diff-part").forEach((node) => {
+        node.textContent = tx("wt.stepPart", "{name} · 步骤 {step}", {
+          name: node.dataset.partName || "",
+          step: node.dataset.partStep || "",
+        });
+      });
+      dialog.querySelectorAll('[data-diff-note="no-patch"]').forEach((node) => {
+        node.textContent = tx("wt.noPatch", "没有记录可显示的补丁片段");
+      });
+      dialog.querySelectorAll('[data-diff-note="patch-excerpt"]').forEach((node) => {
+        node.textContent = tx("wt.patchExcerpt", "补丁节选，后续行已省略");
+      });
+      const unknownTitle = tx("wt.unknownLinesTitle", "含行数未完整记录的编辑");
+      const unknownAria = tx("wt.unknownLinesAria", "部分行数未知");
+      dialog.querySelectorAll('.worker-turn-counts[data-unknown="1"]').forEach((node) => {
+        node.setAttribute("title", unknownTitle);
+        node.querySelector("[data-unknown-mark]")?.setAttribute("aria-label", unknownAria);
+      });
+      const footNote = dialog.querySelector(".worker-diff-foot .worker-diff-note");
+      if (footNote) {
+        footNote.textContent = tx("wt.fromTurnLog", "来自本轮工具记录")
+          + (hasUnknown ? tx("wt.unknownSuffix", " · 部分变更行数未知") : "");
+      }
+      const quoteLabel = dialog.querySelector('[data-diff-action="quote-snippet"] > span');
+      if (quoteLabel) quoteLabel.textContent = tx("wt.quoteToInput", "引用到输入框");
+    };
+
+    const captureSelectionQuote = () => extractSelectionQuote(dialog, globalThis.getSelection?.());
+
+    dialog.addEventListener("pointerdown", (event) => {
+      if (event.target.closest?.('button[data-diff-action="quote-snippet"]')) {
+        pendingSelectionQuote = captureSelectionQuote();
+      } else {
+        pendingSelectionQuote = null;
+      }
     });
+
+    dialog.addEventListener("mousedown", (event) => {
+      // Keep the browser from clearing an active diff text selection before click fires.
+      if (event.target.closest?.('button[data-diff-action="quote-snippet"]')) {
+        event.preventDefault();
+      }
+    });
+
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return;
+      const items = focusablesIn(dialog);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    });
+
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog && !inside(dialog, event)) {
+        dialog.close();
+        return;
+      }
+      const toggleBtn = event.target.closest("button[data-diff-toggle]");
+      if (toggleBtn) {
+        pendingSelectionQuote = null;
+        const idx = Number(toggleBtn.dataset.diffToggle);
+        setFileOpen(idx, !openFiles.has(idx));
+        syncToggleAllLabel();
+        toggleBtn.focus({ preventScroll: true });
+        return;
+      }
+      const action = event.target.closest("button[data-diff-action]")?.dataset.diffAction;
+      if (action === "close") {
+        dialog.close();
+      } else if (action === "toggle-all") {
+        pendingSelectionQuote = null;
+        const expand = openFiles.size < list.length;
+        list.forEach((_, i) => setFileOpen(i, expand));
+        syncToggleAllLabel();
+        dialog.querySelector('[data-diff-action="toggle-all"]')?.focus({ preventScroll: true });
+      } else if (action === "quote-snippet") {
+        const picked = captureSelectionQuote() || pendingSelectionQuote || extractQuote(dialog, list, openFiles);
+        pendingSelectionQuote = null;
+        if (!picked) return;
+        quoted = true;
+        globalThis.getSelection?.()?.removeAllRanges?.();
+        dialog.close();
+        if (typeof opts.onQuote === "function") opts.onQuote(picked);
+        else defaultQuoteInsert(picked);
+      }
+    });
+
+    const unsubLang = globalThis.DuomuI18n?.onChange?.(() => {
+      if (!dialog.open) return;
+      updateLangInPlace();
+    });
+
+    const triggerHost = trigger?.closest?.("#thread, #x-thread") || null;
+    const triggerSnap = trigger?.dataset ? {
+      turnTool: trigger.dataset.turnTool,
+      turnReceipt: trigger.dataset.turnReceipt,
+      turnFile: trigger.dataset.turnFile,
+      path: String(list[initial]?.path || trigger.getAttribute?.("title") || ""),
+    } : null;
+
+    const findFallbackTrigger = () => {
+      if (typeof opts.resolveTrigger === "function") {
+        const resolved = opts.resolveTrigger();
+        if (resolved?.isConnected) return resolved;
+      }
+      if (!triggerHost?.isConnected || !triggerSnap) return null;
+      if (triggerSnap.turnTool !== undefined && triggerSnap.turnFile !== undefined) {
+        const exact = triggerHost.querySelector(`button[data-turn-tool="${triggerSnap.turnTool}"][data-turn-file="${triggerSnap.turnFile}"]`);
+        if (exact) return exact;
+      }
+      if (triggerSnap.turnReceipt !== undefined && triggerSnap.turnFile !== undefined) {
+        const exact = triggerHost.querySelector(`button[data-turn-receipt="${triggerSnap.turnReceipt}"][data-turn-file="${triggerSnap.turnFile}"]`);
+        if (exact) return exact;
+      }
+      if (triggerSnap.path) {
+        const byPath = [...triggerHost.querySelectorAll("button.worker-turn-file, button.worker-turn-tool-link")]
+          .find((btn) => btn.getAttribute("title") === triggerSnap.path);
+        if (byPath) return byPath;
+      }
+      if (triggerSnap.turnTool !== undefined) {
+        return triggerHost.querySelector(`button[data-turn-tool="${triggerSnap.turnTool}"]`);
+      }
+      if (triggerSnap.turnReceipt !== undefined) {
+        return triggerHost.querySelector(`button[data-turn-receipt="${triggerSnap.turnReceipt}"]`);
+      }
+      return null;
+    };
+
     dialog.addEventListener("close", () => {
+      unsubLang?.();
       dialog.remove();
-      if (trigger.isConnected) trigger.focus({ preventScroll: true });
+      if (quoted) return;
+      const target = trigger?.isConnected ? trigger : findFallbackTrigger();
+      if (target?.isConnected) target.focus({ preventScroll: true });
     }, { once: true });
-    render();
+
+    dialog.innerHTML = dialogHTML(list, initial, tool, { openFiles });
     document.body.append(dialog);
     dialog.showModal();
+    if (initial > 0) {
+      dialog.querySelector(`[data-diff-file-index="${initial}"]`)?.scrollIntoView?.({ block: "nearest" });
+    }
+    dialog.querySelector('[data-diff-action="close"]')?.focus({ preventScroll: true });
   }
 
   function inside(dialog, { clientX, clientY }) {
@@ -252,8 +622,8 @@
     clock.hidden = false;
   }
 
-  function bind(el, msgs, receipts) {
-    el._workerTurn = { msgs, receipts };
+  function bind(el, msgs, receipts, options = {}) {
+    el._workerTurn = { msgs, receipts, onQuote: options.onQuote };
     if (el._workerTurnBound) return;
     el._workerTurnBound = true;
     el.addEventListener("click", (event) => {
@@ -263,15 +633,30 @@
       if (d.turnFailure !== undefined) reveal(el, d.turnFailure);
       if (d.turnFile === undefined) return;
       const state = el._workerTurn;
-      if (d.turnTool !== undefined) {
-        openDiff(state.msgs[Number(d.turnTool)]?.tool_files, Number(d.turnFile), true, button);
-      } else {
-        const receipt = state.receipts.get(Number(d.turnReceipt));
-        if (!receipt) return;
-        openDiff(receipt.files, Number(d.turnFile), false, button);
-      }
+      const fileIndex = Number(d.turnFile);
+      const isTool = d.turnTool !== undefined;
+      const files = isTool ? state.msgs[Number(d.turnTool)]?.tool_files : state.receipts.get(Number(d.turnReceipt))?.files;
+      if (!files) return;
+      const path = String(files[fileIndex]?.path || "");
+      const resolveTrigger = () => {
+        if (!el.isConnected) return null;
+        const exact = isTool
+          ? el.querySelector(`button[data-turn-tool="${d.turnTool}"][data-turn-file="${d.turnFile}"]`)
+          : el.querySelector(`button[data-turn-receipt="${d.turnReceipt}"][data-turn-file="${d.turnFile}"]`);
+        if (exact) return exact;
+        if (path) {
+          const byPath = [...el.querySelectorAll("button.worker-turn-file, button.worker-turn-tool-link")]
+            .find((btn) => btn.getAttribute("title") === path);
+          if (byPath) return byPath;
+        }
+        return isTool
+          ? el.querySelector(`button[data-turn-tool="${d.turnTool}"]`)
+          : el.querySelector(`button[data-turn-receipt="${d.turnReceipt}"]`);
+      };
+      const openOpts = { resolveTrigger, ...(state.onQuote ? { onQuote: state.onQuote } : {}) };
+      openDiff(files, fileIndex, isTool, button, openOpts);
     });
   }
 
-  window.duomuWorkerTurns = { pending, retryKind, isRealUserTurn, isTurnBoundary, plan, receipt, failureRows, toolLinks, live, tick, bind, diffLines, dialogHTML, reveal };
+  window.duomuWorkerTurns = { pending, retryKind, isRealUserTurn, isTurnBoundary, plan, receipt, failureRows, toolLinks, live, tick, bind, diffLines, dialogHTML, extractQuote, openDiff, reveal };
 })();

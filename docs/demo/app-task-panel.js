@@ -399,8 +399,12 @@ duomuApp.register(function* (shared) {
             const segScroll = hdr.querySelector?.(".tp-tabs .seg")?.scrollLeft || 0;
             hdr.innerHTML = built.headerInnerHTML;
             shared.taskDock.syncControls();
-            if (segScroll) hdr.querySelector?.(".tp-tabs .seg")?.scrollTo({ left: segScroll });
-            if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: false });
+            const nextSeg = hdr.querySelector?.(".tp-tabs .seg");
+            if (segScroll && nextSeg) {
+              if (typeof nextSeg.scrollTo === "function") nextSeg.scrollTo({ left: segScroll, behavior: "instant" });
+              else nextSeg.scrollLeft = segScroll;
+            }
+            if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: true });
           }
           taskPanel._headerHTML = built.headerInnerHTML;
         }
@@ -425,8 +429,12 @@ duomuApp.register(function* (shared) {
           taskPanel._html = html;
           taskPanel._headerHTML = built.headerInnerHTML;
           shared.taskDock.syncControls();
-          if (segScroll) hdr.querySelector?.(".tp-tabs .seg")?.scrollTo({ left: segScroll });
-          if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: false });
+          const nextSeg = hdr.querySelector?.(".tp-tabs .seg");
+          if (segScroll && nextSeg) {
+            if (typeof nextSeg.scrollTo === "function") nextSeg.scrollTo({ left: segScroll, behavior: "instant" });
+            else nextSeg.scrollLeft = segScroll;
+          }
+          if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: true });
           restoreFocus(true, false);
         } else {
           const segScroll = taskPanel.querySelector?.(".tp-tabs .seg")?.scrollLeft || 0;
@@ -435,8 +443,12 @@ duomuApp.register(function* (shared) {
           taskPanel._contentHTML = built && !built.isLeaderDetail ? built.contentHTML : "";
           if (typeof window !== "undefined") window.duomuTime?.syncTimers?.(taskPanel);
           shared.taskDock.syncControls();
-          if (segScroll) taskPanel.querySelector?.(".tp-tabs .seg")?.scrollTo({ left: segScroll });
-          if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: false });
+          const nextSeg = taskPanel.querySelector?.(".tp-tabs .seg");
+          if (segScroll && nextSeg) {
+            if (typeof nextSeg.scrollTo === "function") nextSeg.scrollTo({ left: segScroll, behavior: "instant" });
+            else nextSeg.scrollLeft = segScroll;
+          }
+          if (typeof shared.syncBookmarkTabUI === "function") shared.syncBookmarkTabUI(taskPanel, { revealTab: true });
           if (bmInputFocused) {
             const nextIn = taskPanel.querySelector("#bm-panel-q");
             if (nextIn) {
@@ -458,10 +470,11 @@ duomuApp.register(function* (shared) {
     }
     if (Date.now() - taskAt >= TASK_REFRESH_MS) loadTasks();
     if (taskAuthenticated) taskCompletions.refresh();
+    if (typeof shared.updateMobileBadges === "function") shared.updateMobileBadges();
   }
   setInterval(renderTaskPanel, TASK_REFRESH_MS);
   function prefetchTasks() {
-    if (taskAuthenticated && shared.view === "collie" && Date.now() - taskAt >= TASK_REFRESH_MS) loadTasks();
+    if (taskAuthenticated && (shared.view === "collie" || shared.view === "tasks" || shared.view === "today") && Date.now() - taskAt >= TASK_REFRESH_MS) loadTasks();
   }
   async function findDeliveryTitle(path) {
     let file;
@@ -728,9 +741,13 @@ duomuApp.register(function* (shared) {
     renderTaskPanel();
     const selected = (0, shared.$)("#tp-tab-" + taskTab);
     selected?.focus({ preventScroll: true });
-    // Narrow pinned docks can clip a tab; bring it back without vertical scrolling.
-    if (typeof shared.syncTabRail === "function") shared.syncTabRail({ reveal: true });
-    else selected?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    // Narrow pinned docks and EN mobile panels can clip a tab; bring it back cleanly.
+    if (typeof shared.syncTabRail === "function") {
+      shared.syncTabRail({ reveal: true });
+      requestAnimationFrame(() => shared.syncTabRail({ reveal: true }));
+    } else {
+      selected?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
   }
   taskPanel.addEventListener("keydown", (e) => {
     if (!e.target.matches("[data-task-tab]") || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
@@ -765,8 +782,15 @@ duomuApp.register(function* (shared) {
     if (topicFilterBtn) {
       e.stopPropagation();
       const name = topicFilterBtn.dataset.ptxFilter || "";
-      const go = () => { if (typeof shared.selectTopicFilter === "function") (0, shared.selectTopicFilter)(name, true); };
-      if (shared.taskDock.pinned) go();
+      const go = () => {
+        if (shared.view === "tasks") {
+          location.hash = "#/collie";
+          requestAnimationFrame(() => { if (typeof shared.selectTopicFilter === "function") (0, shared.selectTopicFilter)(name, true); });
+          return;
+        }
+        if (typeof shared.selectTopicFilter === "function") (0, shared.selectTopicFilter)(name, true);
+      };
+      if (shared.view === "tasks" || shared.taskDock.pinned) go();
       else dismissTaskPanel(go);
       return;
     }
@@ -792,7 +816,7 @@ duomuApp.register(function* (shared) {
     } else if (e.target.closest("[data-task-remind]")) editTaskReminder(item.dataset.task);
   });
   function closeTaskOnOutsideClick(e) {
-    if (taskPanel.hidden || shared.taskDock.pinned || e.target.closest("#task-delivery")) return;
+    if (shared.view === "tasks" || taskPanel.hidden || shared.taskDock.pinned || e.target.closest("#task-delivery")) return;
     const link = e.target.closest("#task-panel a[href]");
     if (e.target.closest(".task-wrap") && !link) return;
     if (!taskPanelLayer) { toggleTaskPanel(false); return; }
@@ -806,7 +830,7 @@ duomuApp.register(function* (shared) {
   }
   document.addEventListener("click", closeTaskOnOutsideClick);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !taskPanel.hidden && !shared.taskDock.pinned && !(0, shared.$)("dialog[open]") && !(0, shared.composing)(e)) {
+    if (shared.view !== "tasks" && e.key === "Escape" && !taskPanel.hidden && !shared.taskDock.pinned && !(0, shared.$)("dialog[open]") && !(0, shared.composing)(e)) {
       const hadFocus = taskPanel.contains(document.activeElement);
       dismissTaskPanel();
       if (hadFocus) (0, shared.$)("#task-btn")?.focus({ preventScroll: true });

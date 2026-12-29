@@ -74,8 +74,9 @@
     <footer class="side-foot">
       <div class="foot-devices">
         <a class="foot-status" href="#/devices" id="nav-devices">
-          <span class="conn" id="conn"></span><span class="update-note" id="update-note" data-i18n="side.updateNote" hidden>有新版</span><span id="herdr-status" class="muted status-text status-text-full">connecting…</span><span id="herdr-status-short" class="muted status-text status-text-short">connecting…</span>
+          <span class="conn" id="conn"></span><span id="herdr-status" class="muted status-text status-text-full">connecting…</span><span id="herdr-status-short" class="muted status-text status-text-short">connecting…</span>
         </a>
+        <button type="button" class="update-note" id="update-note" data-i18n="side.updateNote" hidden>有新版</button>
         <div class="version-tip" id="version-tip" role="tooltip" hidden></div>
       </div>
       <div class="foot-actions">
@@ -104,7 +105,12 @@
               <svg viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M7 16v-5"/><path d="M12 16V8"/><path d="M17 16V4"/></svg>
               <span data-i18n="dev.tabStats">统计</span>
             </a>
+            <button type="button" class="foot-menu-item" role="menuitem" id="menu-project-scopes" data-scope-sheet-open>
+              <svg viewBox="0 0 24 24"><path d="M4 7h10M4 17h6M18 7h2M14 17h6"/><circle cx="16" cy="7" r="2"/><circle cx="12" cy="17" r="2"/></svg>
+              <span data-i18n="scopes.menuConfig">项目与话题配置</span>
+            </button>
             <a class="foot-menu-item" role="menuitem" href="#/settings/shortcuts">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></svg>
               <span data-i18n="settings.shortcuts">快捷键</span><kbd class="shortcut-key">?</kbd>
             </a>
             <button type="button" class="foot-menu-item" role="menuitem" id="menu-hard-reload">
@@ -155,7 +161,30 @@
         <button data-tab="machines" data-i18n="dev.tabMachines">电脑</button>
         <button data-tab="stats" data-i18n="dev.tabStats">统计</button>
       </div>
+      <div class="ha-top-alert" id="dev-top-alert" role="status" aria-live="polite" hidden></div>
       <div class="auto-body" id="devices-body"></div>
+    </section>
+
+    <!-- ── mobile 5-tab root views (<720px only) ── -->
+    <section class="view" id="v-tasks" hidden>
+      <div class="v-tasks-host" id="v-tasks-host"></div>
+    </section>
+
+    <section class="view" id="v-more" hidden>
+      <header class="d-head">
+        <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-tip="common.back" aria-label="返回" data-tip="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+        <div class="d-title"><div class="d-name" data-i18n="mob.tabMore">更多</div></div>
+        <span id="mob-more-status" hidden></span>
+      </header>
+      <div class="mob-more-body" id="more-body"></div>
+    </section>
+
+    <section class="view" id="v-today" hidden>
+      <header class="d-head">
+        <button type="button" class="icon-btn back" data-i18n-aria="common.back" data-i18n-tip="common.back" aria-label="返回" data-tip="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+        <div class="d-title"><div class="d-name" data-i18n="mob.todayTitle">今日</div><div class="d-meta muted"></div></div>
+      </header>
+      <div class="mob-today-body" id="today-body"></div>
     </section>`);
   wb.insertAdjacentHTML("afterend", `    <!-- ── an agent running in another terminal: read-only, can be taken over ── -->
     <section class="view" id="v-ext" hidden>
@@ -255,10 +284,12 @@
       <nav class="tabs" id="settings-tabs" data-i18n-aria="settings.title" aria-label="设置">
         <a href="#/settings/general" data-settings-tab="general" data-i18n="settings.general">通用</a>
         <a href="#/settings/duomu" data-settings-tab="duomu">Duomu</a>
+        <a href="#/settings/scopes" data-settings-tab="scopes" data-i18n="settings.scopes">项目与话题</a>
         <a href="#/settings/shortcuts" data-settings-tab="shortcuts" data-i18n="settings.shortcuts">快捷键</a>
       </nav>
       <div class="auto-body" id="prefs-body" hidden></div>
       <div class="auto-body" id="duomu-settings-body" hidden></div>
+      <div class="auto-body" id="scopes-settings-body" hidden></div>
       <div class="auto-body" id="shortcuts-body" hidden></div>
     </section>
 
@@ -484,5 +515,19 @@
     <div id="fv-ancestors" hidden></div>
     <div class="fv-body" id="fv-body"></div>
     </div>
-  </aside>`);
+  </aside>
+  <div class="ha-pop-scrim" id="ha-pop-scrim" data-ha-act="close-pop" hidden></div>
+  <section class="ha-pop" id="ha-pop" role="dialog" aria-modal="true" aria-labelledby="ha-pop-title" tabindex="-1" hidden>
+    <div class="ha-pop-handle" aria-hidden="true"></div>
+    <div class="ha-pop-mobile-head">
+      <span id="ha-pop-title" data-i18n="haPop.title">连接与主备状态</span>
+      <button type="button" class="icon-btn" id="ha-pop-close" data-ha-act="close-pop" data-i18n-aria="common.close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div class="ha-pop-body" id="ha-pop-body"></div>
+    <div class="ha-pop-foot">
+      <span class="ha-pop-ver" id="ha-pop-ver"></span>
+      <button type="button" class="ha-pop-link" data-ha-act="pop-goto-connect"><span data-i18n="haPop.openConnect">连接设置</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
+    </div>
+  </section>
+  <section class="ha-recovery-shell" id="ha-recovery-shell" role="alertdialog" aria-live="polite" hidden></section>`);
 })();

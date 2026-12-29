@@ -106,6 +106,7 @@ duomuApp.register(function* (shared) {
     (0, shared.resetTaskPanel)();
     if (typeof shared.resetBookmarks === "function") shared.resetBookmarks();
     (0, shared.resetHeaderStatus)?.();
+    if (typeof shared.clearDockBadge === "function") shared.clearDockBadge();
     (0, shared.dropSnap)();
     shared.resetLeaderPins?.();
     (0, shared.cancelBootRetry)?.();
@@ -179,6 +180,7 @@ duomuApp.register(function* (shared) {
   (0, shared.$)("#logout").addEventListener("click", async () => {
     const sw = (0, shared.beginHeaderStatusAuthSwitch)?.();
     try {
+      if (typeof shared.clearDockBadge === "function") shared.clearDockBadge();
       await (0, shared.dropPush)();
       await fetch("/api/logout", { method: "POST" });
     } finally {
@@ -381,6 +383,7 @@ duomuApp.register(function* (shared) {
     clearSSEDisconnectTimer();
     if (wait <= 0) {
       sseDisconnected = true;
+      if (typeof shared.setHaOutageActive === "function") shared.setHaOutageActive(true);
       if (typeof shared.renderResourceAlerts === "function") (0, shared.renderResourceAlerts)();
       return;
     }
@@ -388,11 +391,13 @@ duomuApp.register(function* (shared) {
       sseDisconnectTimer = 0;
       if (!sseTransportDown || sseDisconnected) return;
       sseDisconnected = true;
+      if (typeof shared.setHaOutageActive === "function") shared.setHaOutageActive(true);
       if (typeof shared.renderResourceAlerts === "function") (0, shared.renderResourceAlerts)();
     }, wait);
     sseDisconnectTimer?.unref?.();
   }
   function markSSEConnected() {
+    if (typeof shared.setHaOutageActive === "function") shared.setHaOutageActive(false);
     if (!sseTransportDown && !sseDisconnected && !sseDisconnectAt) return false;
     clearSSEDisconnectState();
     return true;
@@ -687,6 +692,7 @@ duomuApp.register(function* (shared) {
       if (typeof shared.pruneSuperAsks === "function") (0, shared.pruneSuperAsks)(next.agents);
       notifyTransitions(next);
       state = next;
+      if (typeof shared.syncDockBadge === "function") shared.syncDockBadge();
       queueBgSide();
       if (view === "pane") (0, shared.renderHead)();
       if (view === "collie") {
@@ -714,7 +720,10 @@ duomuApp.register(function* (shared) {
       // A failed startup settings read may have coincided with the restart;
       // retry once the event stream is back. The loader coalesces requests and
       // becomes a no-op after a successful read.
-      if (shared.taskAuthenticated) shared.refreshMobileQuickview?.();
+      if (shared.taskAuthenticated) {
+        shared.refreshMobileQuickview?.();
+        if (typeof shared.syncMobile5Tab === "function") shared.syncMobile5Tab();
+      }
     };
     ev.onerror = async () => {
       if (!current()) return;

@@ -1,0 +1,554 @@
+package duomu
+
+import (
+	"bytes"
+	"context"
+
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"time"
+)
+
+const haLocalStateFileName = "ha_local_state.json"
+
+var (
+	errHALeaseHeld        = errors.New("exclusive HA lease is currently held by another hub")
+	errHALeaseUnavailable = errors.New("exclusive HA lease arbiter unavailable")
+	errHALeaseExpired     = errors.New("exclusive HA lease reply arrived after conservative local deadline")
+	errHAPolicyRevoked    = errors.New("standby auto-failover policy revoked or stale")
+	errHAOutOfBandReq     = errors.New("out-of-band isolation confirmation is required when no exclusive lease arbiter is configured")
+	errHASnapMismatch     = errors.New("standby snapshot does not match expected final failover snapshot")
+)
+
+// HALocalState is persisted locally in <dataDir>/ha_local_state.json OUTSIDE
+// herd.db so swapping or reverse-installing herd.db during promotion/failback
+// can NEVER clobber this Hub's local role, pending failover journal, sequence
+// counters, or standby auto-failover policy.
+type HALocalState struct {
+	Version              int                   `json:"version"`
+	Role                 string                `json:"role"` // "primary" | "standby" | "fenced"
+	Lease                HALease               `json:"lease"`
+	LeaseExpiresAt       time.Time             `json:"lease_expires_at,omitempty"`
+	Pending              *HATransition         `json:"pending,omitempty"`
+	LastTransition       *HATransition         `json:"last_transition,omitempty"`
+	PrimarySyncSeq       uint64                `json:"primary_sync_seq,omitempty"`
+	StandbySnapEpoch     uint64                `json:"standby_snap_epoch,omitempty"`
+	StandbySyncSeq       uint64                `json:"standby_sync_seq,omitempty"`
+	StandbySnapSHA       string                `json:"standby_snap_sha,omitempty"`
+	StandbySnapPath      string                `json:"standby_snap_path,omitempty"`
+	StandbySyncAt        time.Time             `json:"standby_sync_at,omitempty"`
+	StandbySyncBytes     int64                 `json:"standby_sync_bytes,omitempty"`
+	WarmStandbys         []WarmStandby         `json:"warm_standbys,omitempty"`
+	ActiveWarmID         string                `json:"active_warm_id,omitempty"`
+	GraceMin             int                   `json:"grace_min"`
+	GraceSet             bool                  `json:"grace_set,omitempty"`
+	ColdMachineID        string                `json:"cold_machine_id,omitempty"`
+	ColdSchedule         string                `json:"cold_schedule,omitempty"`
+	ColdHistory          map[string]ColdRecord `json:"cold_history,omitempty"`
+	ArbiterPolicyPending bool                  `json:"arbiter_policy_pending,omitempty"`
+	PolicyVersion        uint64                `json:"policy_version,omitempty"`
+	AutoEligible         bool                  `json:"auto_eligible,omitempty"`
+	UpdatedAt            time.Time             `json:"updated_at,omitempty"`
+}
+
+func (m *haManager) localStatePath() string {
+	if strings.TrimSpace(m.dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(m.dataDir, haLocalStateFileName)
+}
+
+func (m *haManager) loadLocalState() bool {
+	p := m.localStatePath()
+	if p == "" {
+		return false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	var st HALocalState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return false
+	}
+	if st.Role == "primary" || st.Role == "standby" || st.Role == "fenced" {
+		m.role = st.Role
+		m.cfg.PersistedRole = st.Role
+	}
+	if st.Lease.Epoch > 0 {
+		m.cfg.Lease = st.Lease
+	}
+	m.leaseExpiresAt = st.LeaseExpiresAt
+	m.cfg.Pending = st.Pending
+	m.cfg.LastTransition = st.LastTransition
+	if st.PrimarySyncSeq > m.primarySyncSeq {
+		m.primarySyncSeq = st.PrimarySyncSeq
+	}
+	if st.StandbySnapEpoch > 0 {
+		m.standbySnapEpoch = st.StandbySnapEpoch
+	}
+	if st.StandbySyncSeq > 0 {
+		m.standbySyncSeq = st.StandbySyncSeq
+	}
+	if st.StandbySnapSHA != "" {
+		m.standbySnapSHA = st.StandbySnapSHA
+	}
+	if st.StandbySnapPath != "" {
+		m.standbySnapPath = st.StandbySnapPath
+	}
+	if !st.StandbySyncAt.IsZero() {
+		m.standbySyncAt = st.StandbySyncAt
+	}
+	if st.StandbySyncBytes > 0 {
+		m.standbySyncBytes = st.StandbySyncBytes
+	}
+	if st.WarmStandbys != nil || st.Version > 0 {
+		m.cfg.WarmStandbys = st.WarmStandbys
+	}
+	if st.ActiveWarmID != "" || st.Version > 0 {
+		m.cfg.ActiveWarmID = st.ActiveWarmID
+	}
+	if st.GraceSet && isValidGraceMin(st.GraceMin) {
+		m.cfg.GraceMin = st.GraceMin
+	}
+	if st.ColdMachineID != "" || st.Version > 0 {
+		m.cfg.ColdMachineID = st.ColdMachineID
+	}
+	if st.ColdSchedule == "daily" || st.ColdSchedule == "weekly" {
+		m.cfg.ColdSchedule = st.ColdSchedule
+	}
+	if st.ColdHistory != nil {
+		m.cfg.ColdHistory = st.ColdHistory
+	}
+	if st.PolicyVersion > m.policyVersion {
+		m.policyVersion = st.PolicyVersion
+	}
+	m.arbiterPolicyPending = st.ArbiterPolicyPending
+	m.autoEligible = st.AutoEligible
+	if m.role == "fenced" {
+		if m.cfg.Pending != nil && m.cfg.Pending.Stage != "" {
+			m.failover.State = "uncertain"
+			m.failover.Action = m.cfg.Pending.Action
+			m.failover.TargetID = m.cfg.Pending.TargetID
+		} else if m.cfg.Lease.HolderID != "" && m.cfg.Lease.HolderID != "primary" {
+			m.failover.State = "standby"
+			m.failover.TargetID = m.cfg.Lease.HolderID
+		}
+	}
+	return true
+}
+
+func (m *haManager) saveLocalStateLocked() error {
+	if strings.TrimSpace(m.dataDir) == "" {
+		return nil
+	}
+	realDir, err := evalExistingOrCreateDir(m.dataDir)
+	if err != nil {
+		return err
+	}
+	st := HALocalState{
+		Version:              1,
+		Role:                 m.role,
+		Lease:                m.cfg.Lease,
+		LeaseExpiresAt:       m.leaseExpiresAt,
+		Pending:              m.cfg.Pending,
+		LastTransition:       m.cfg.LastTransition,
+		PrimarySyncSeq:       m.primarySyncSeq,
+		StandbySnapEpoch:     m.standbySnapEpoch,
+		StandbySyncSeq:       m.standbySyncSeq,
+		StandbySnapSHA:       m.standbySnapSHA,
+		StandbySnapPath:      m.standbySnapPath,
+		StandbySyncAt:        m.standbySyncAt,
+		StandbySyncBytes:     m.standbySyncBytes,
+		WarmStandbys:         m.cfg.WarmStandbys,
+		ActiveWarmID:         m.cfg.ActiveWarmID,
+		GraceMin:             m.cfg.GraceMin,
+		GraceSet:             true,
+		ColdMachineID:        m.cfg.ColdMachineID,
+		ColdSchedule:         m.cfg.ColdSchedule,
+		ColdHistory:          m.cfg.ColdHistory,
+		PolicyVersion:        m.policyVersion,
+		AutoEligible:         m.autoEligible,
+		ArbiterPolicyPending: m.arbiterPolicyPending,
+		UpdatedAt:            m.now(),
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomicVerifiedFile(realDir, haLocalStateFileName, b, 0o600, nil)
+}
+
+// ---------------------------------------------------------------- exclusive lease arbiter
+
+// HAAutoPolicy records the primary's authoritative versioned auto-failover
+// authorization enforced by the exclusive lease arbiter.
+type HAAutoPolicy struct {
+	PolicyVersion uint64    `json:"policy_version"`
+	Enabled       bool      `json:"enabled"`
+	GraceMin      int       `json:"grace_min"`
+	AllowedName   string    `json:"allowed_name,omitempty"`
+	AllowedURL    string    `json:"allowed_url,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+}
+
+// HALeaseGrant represents an authoritative time-bounded lease grant from an
+// external exclusive lease arbiter (--lease-url).
+type HALeaseGrant struct {
+	OK         bool          `json:"ok"`
+	Epoch      uint64        `json:"epoch"`
+	HolderID   string        `json:"holder_id"`
+	HolderName string        `json:"holder_name,omitempty"`
+	HolderURL  string        `json:"holder_url,omitempty"`
+	TTLMS      int64         `json:"ttl_ms"`
+	ExpiresAt  time.Time     `json:"expires_at"`
+	Expired    bool          `json:"expired,omitempty"`
+	Released   bool          `json:"released,omitempty"`
+	AutoPolicy *HAAutoPolicy `json:"auto_policy,omitempty"`
+	Code       string        `json:"code,omitempty"`
+	Error      string        `json:"error,omitempty"`
+}
+
+// computeLeaseTTL returns a lease duration strictly shorter than grace_min
+// so the old primary always self-fences before standby's grace_min elapses.
+func computeLeaseTTL(graceMin int) time.Duration {
+	if graceMin <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(graceMin) * time.Minute / 2
+}
+
+func (m *haManager) effectiveLeaseTTLLocked(graceMin int) time.Duration {
+	if m.leaseTTLOverride > 0 {
+		return m.leaseTTLOverride
+	}
+	return computeLeaseTTL(graceMin)
+}
+
+func (m *haManager) effectiveLeaseTTL(graceMin int) time.Duration {
+	m.mu.RLock()
+	ttl := m.effectiveLeaseTTLLocked(graceMin)
+	m.mu.RUnlock()
+	return ttl
+}
+
+// leaseGuardMargin returns a conservative pre-expiry safety buffer so local
+// write & runtime fencing always completes strictly BEFORE the arbiter's TTL expires.
+func leaseGuardMargin(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	guard := ttl / 10
+	if guard > 2*time.Second {
+		guard = 2 * time.Second
+	}
+	if guard < 20*time.Millisecond && ttl >= 100*time.Millisecond {
+		guard = 20 * time.Millisecond
+	}
+	if guard >= ttl {
+		guard = ttl / 2
+	}
+	return guard
+}
+
+// computeLocalLeaseDeadline computes the conservative upper bound for local
+// lease validity anchored at sentAt (captured BEFORE sending the HTTP request)
+// so delayed replies can NEVER extend local validity past the arbiter's expiry.
+func computeLocalLeaseDeadline(sentAt time.Time, requestedTTL time.Duration, grantedTTLMS int64) time.Time {
+	effective := requestedTTL
+	if grantedTTLMS > 0 {
+		granted := time.Duration(grantedTTLMS) * time.Millisecond
+		if granted < effective {
+			effective = granted
+		}
+	}
+	return sentAt.Add(effective - leaseGuardMargin(effective))
+}
+
+func (m *haManager) stopLeaseTimerLocked() {
+	if m.leaseFenceTimer != nil {
+		m.leaseFenceTimer.Stop()
+		m.leaseFenceTimer = nil
+	}
+}
+
+func (m *haManager) setLeaseDeadlineLocked(deadline time.Time) {
+	m.stopLeaseTimerLocked()
+	m.leaseRenewGen++
+	m.leaseExpiresAt = deadline
+	if deadline.IsZero() || strings.TrimSpace(m.opts.LeaseURL) == "" || m.role != "primary" {
+		return
+	}
+	m.setCommitLeaseLocked(deadline)
+	wait := deadline.Sub(m.now())
+	if wait <= 0 {
+		go m.fenceIfLeaseExpired()
+		return
+	}
+	m.leaseFenceTimer = time.AfterFunc(wait, func() {
+		m.fenceIfLeaseExpired()
+	})
+	m.wakeLeaseLoop()
+}
+
+func (m *haManager) lockLeaseOp(ctx context.Context) error {
+	if m == nil || m.leaseOpSem == nil {
+		return nil
+	}
+	select {
+	case m.leaseOpSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *haManager) unlockLeaseOp() {
+	if m == nil || m.leaseOpSem == nil {
+		return
+	}
+	<-m.leaseOpSem
+}
+
+func (m *haManager) wakeLeaseLoop() {
+	if m == nil || m.leaseWakeCh == nil {
+		return
+	}
+	select {
+	case m.leaseWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *haManager) cancelActiveStandbyPullLocked() {
+	if m.standbyPullCancel != nil {
+		m.standbyPullCancel()
+		m.standbyPullCancel = nil
+	}
+}
+
+func (m *haManager) fenceIfLeaseExpired() {
+	m.mu.Lock()
+	role := m.role
+	leaseURL := strings.TrimSpace(m.opts.LeaseURL)
+	exp := m.leaseExpiresAt
+	epoch := m.cfg.Lease.Epoch
+	expired := role == "primary" && leaseURL != "" && !exp.IsZero() && !m.now().Before(exp)
+	if !expired {
+		m.mu.Unlock()
+		return
+	}
+	m.fenceSelfLocked(epoch, "", "", "local lease deadline reached before renewal")
+	m.mu.Unlock()
+	m.stopRuntimeAndDisconnect()
+}
+
+func (m *haManager) currentAutoPolicy() *HAAutoPolicy {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.opts.Standby {
+		return nil
+	}
+	active := m.activeWarmLocked()
+	p := HAAutoPolicy{
+		PolicyVersion: m.policyVersion,
+		GraceMin:      m.cfg.GraceMin,
+	}
+	if active != nil && m.cfg.GraceMin > 0 {
+		p.Enabled = true
+		p.AllowedName = active.Name
+		p.AllowedURL = active.URL
+	} else {
+		p.Enabled = false
+		p.GraceMin = 0
+	}
+	return &p
+}
+
+func (m *haManager) leaseHolderID() string {
+	if m.opts.Standby {
+		if u := strings.TrimSpace(m.opts.AdvertiseURL); u != "" {
+			return "standby:" + u
+		}
+		return "standby:" + m.primaryName()
+	}
+	return "primary:" + m.primaryName()
+}
+
+func (m *haManager) leaseArbiterBase() (string, error) {
+	raw := strings.TrimSpace(m.opts.LeaseURL)
+	if raw == "" {
+		return "", nil
+	}
+	return m.normalizeRemoteHAURL(raw)
+}
+
+func (m *haManager) callLeaseArbiter(ctx context.Context, path string, payload any) (HALeaseGrant, int, error) {
+	base, err := m.leaseArbiterBase()
+	if err != nil || base == "" {
+		return HALeaseGrant{}, 0, errHALeaseUnavailable
+	}
+	var body io.Reader
+	method := http.MethodGet
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return HALeaseGrant{}, 0, err
+		}
+		body = bytes.NewReader(b)
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
+	if err != nil {
+		return HALeaseGrant{}, 0, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set(haPeerTokenHeader, m.PeerToken())
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return HALeaseGrant{}, 0, fmt.Errorf("%w: %v", errHALeaseUnavailable, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+	var grant HALeaseGrant
+	_ = json.Unmarshal(raw, &grant)
+	if resp.StatusCode == http.StatusConflict {
+		if grant.Code == "auto_policy_revoked" || grant.Code == "stale_policy" || grant.Code == "standby_not_authorized" {
+			return grant, resp.StatusCode, fmt.Errorf("%w: %s", errHAPolicyRevoked, grant.Error)
+		}
+		return grant, resp.StatusCode, fmt.Errorf("%w: %s", errHALeaseHeld, grant.Error)
+	}
+	if resp.StatusCode != http.StatusOK || !grant.OK {
+		msg := grant.Error
+		if msg == "" {
+			msg = fmt.Sprintf("lease arbiter returned HTTP %d", resp.StatusCode)
+		}
+		return grant, resp.StatusCode, fmt.Errorf("%w: %s", errHALeaseUnavailable, msg)
+	}
+	return grant, resp.StatusCode, nil
+}
+
+func (m *haManager) queryArbiterStatus(ctx context.Context) (HALeaseGrant, error) {
+	if strings.TrimSpace(m.opts.LeaseURL) == "" {
+		return HALeaseGrant{}, errHALeaseUnavailable
+	}
+	grant, _, err := m.callLeaseArbiter(ctx, "/status", nil)
+	return grant, err
+}
+
+func (m *haManager) publishArbiterPolicy(ctx context.Context) error {
+	if strings.TrimSpace(m.opts.LeaseURL) == "" {
+		return nil
+	}
+	pol := m.currentAutoPolicy()
+	if pol == nil {
+		return nil
+	}
+	m.mu.RLock()
+	epoch := m.cfg.Lease.Epoch
+	m.mu.RUnlock()
+	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	grant, _, err := m.callLeaseArbiter(pctx, "/policy", map[string]any{
+		"holder_id": m.leaseHolderID(),
+		"epoch":     epoch,
+		"policy":    pol,
+	})
+	if errors.Is(err, errHALeaseUnavailable) {
+		// A witness can still accept the policy via the lease owner's CAS renewal.
+		// Keep the original local deadline, even if this extends the remote lease.
+		if lerr := m.lockLeaseOp(ctx); lerr != nil {
+			return fmt.Errorf("%w: %v", errHALeaseUnavailable, lerr)
+		}
+		m.mu.RLock()
+		epoch = m.cfg.Lease.Epoch
+		remaining := m.leaseExpiresAt.Sub(m.now())
+		m.mu.RUnlock()
+		ttl := max(m.effectiveLeaseTTL(pol.GraceMin), remaining+leaseGuardMargin(remaining)+time.Second)
+		grant, _, err = m.renewArbiterLeaseBounded(ctx, epoch, ttl)
+		m.unlockLeaseOp()
+	}
+	if err != nil || !sameAutoPolicy(grant.AutoPolicy, pol) {
+		return fmt.Errorf("%w: policy change not confirmed, previous authorization may remain active", errHALeaseUnavailable)
+	}
+	return nil
+}
+
+func sameAutoPolicy(a, b *HAAutoPolicy) bool {
+	return a != nil && b != nil && a.PolicyVersion == b.PolicyVersion && a.Enabled == b.Enabled && a.GraceMin == b.GraceMin && a.AllowedName == b.AllowedName && a.AllowedURL == b.AllowedURL
+}
+
+func (m *haManager) acquireArbiterLeaseBounded(ctx context.Context, minEpoch uint64, ttl time.Duration, reason string, policyVer uint64) (HALeaseGrant, time.Time, error) {
+	sentAt := m.now()
+	payload := map[string]any{
+		"holder_id":      m.leaseHolderID(),
+		"holder_name":    m.primaryName(),
+		"holder_url":     m.selfURL(),
+		"min_epoch":      minEpoch,
+		"ttl_ms":         ttl.Milliseconds(),
+		"reason":         reason,
+		"policy_version": policyVer,
+	}
+	if pol := m.currentAutoPolicy(); pol != nil {
+		payload["auto_policy"] = pol
+	}
+	grant, _, err := m.callLeaseArbiter(ctx, "/acquire", payload)
+	if err != nil {
+		return grant, time.Time{}, err
+	}
+	if reason == "auto_failover" {
+		pol := grant.AutoPolicy
+		m.mu.RLock()
+		eligible := m.autoEligible && m.policyVersion == policyVer && policyVer > 0 && pol != nil && pol.Enabled && pol.PolicyVersion == policyVer && pol.GraceMin == m.cfg.GraceMin && pol.GraceMin > 0
+		m.mu.RUnlock()
+		if !eligible || !pol.allows(m.primaryName(), m.selfURL()) || grant.HolderID != m.leaseHolderID() {
+			return grant, time.Time{}, errHAPolicyRevoked
+		}
+	}
+	deadline := computeLocalLeaseDeadline(sentAt, ttl, grant.TTLMS)
+	if !m.now().Before(deadline) {
+		return grant, time.Time{}, fmt.Errorf("%w: acquire reply exceeded local deadline", errHALeaseExpired)
+	}
+	return grant, deadline, nil
+}
+
+func (m *haManager) renewArbiterLeaseBounded(ctx context.Context, epoch uint64, ttl time.Duration) (HALeaseGrant, time.Time, error) {
+	sentAt := m.now()
+	payload := map[string]any{
+		"holder_id": m.leaseHolderID(),
+		"epoch":     epoch,
+		"ttl_ms":    ttl.Milliseconds(),
+	}
+	if pol := m.currentAutoPolicy(); pol != nil {
+		payload["auto_policy"] = pol
+	}
+	grant, _, err := m.callLeaseArbiter(ctx, "/renew", payload)
+	if err != nil {
+		return grant, time.Time{}, err
+	}
+	deadline := computeLocalLeaseDeadline(sentAt, ttl, grant.TTLMS)
+	if !m.now().Before(deadline) {
+		return grant, time.Time{}, fmt.Errorf("%w: renew reply exceeded local deadline", errHALeaseExpired)
+	}
+	return grant, deadline, nil
+}
+
+func (m *haManager) releaseArbiterLease(ctx context.Context, epoch uint64) error {
+	if strings.TrimSpace(m.opts.LeaseURL) == "" {
+		return nil
+	}
+	_, _, err := m.callLeaseArbiter(ctx, "/release", map[string]any{
+		"holder_id": m.leaseHolderID(),
+		"epoch":     epoch,
+	})
+	return err
+}

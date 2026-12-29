@@ -93,7 +93,7 @@ func (sp *Super) tickWorkersWithSamplesLocked(now time.Time, paused bool, settle
 					if !sp.clearDraftTurnLocked(w, next) {
 						continue
 					}
-					sp.failWorkerDocTurnLocked(w, docWorkerExited)
+					sp.failWorkerConvTurnLocked(w, docWorkerExited)
 				case w.DraftTrigger == "" || a.Status == "working" || a.Status == "blocked":
 					*w = next
 				default:
@@ -115,7 +115,7 @@ func (sp *Super) tickWorkersWithSamplesLocked(now time.Time, paused bool, settle
 		if alive && settled[w.Name] != nil && settled[w.Name] != w {
 			continue // stale live snapshot from a previous generation of this name
 		}
-		if !alive && (unconfirmed[w.Name] || away[w.Machine] || sp.taskWorkerOfflineLocked(w, answered)) {
+		if !alive && (unconfirmed[w.Name] || away[w.Machine] || (answered != nil && !answered[w.Machine]) || sp.taskWorkerOfflineLocked(w, answered)) {
 			continue // its computer didn't answer: it may well be running
 		}
 		if !alive {
@@ -132,7 +132,14 @@ func (sp *Super) tickWorkersWithSamplesLocked(now time.Time, paused bool, settle
 				}
 				// Absorb single-frame herdr/tunnel glitches: require several
 				// consecutive independent samples before declaring the worker gone.
-				sample := samples[w.Machine]
+				var sample tickAgentSample
+				if samples != nil {
+					var ok bool
+					sample, ok = samples[w.Machine]
+					if !ok || (sample.ver.zero() && sample.sampledAt.IsZero()) {
+						continue
+					}
+				}
 				if prev, ok := sp.workerMissSample[w.Name]; ok && prev.sameOrOlder(sample) {
 					continue
 				}
@@ -310,13 +317,16 @@ func (sp *Super) tickWorkersWithSamplesLocked(now time.Time, paused bool, settle
 			}
 		}
 		if a.Status == "done" || a.Status == "idle" {
-			if (!w.BusySince.IsZero() || w.busyPhase != busyPhaseNone) && !(a.Status == "idle" && w.busyPhase == busyPhaseQuietResume && now.Sub(sp.lastAnswer[a.Pane]) < dialogRedraw) {
+			quietResume := a.Status == "idle" && w.busyPhase == busyPhaseQuietResume && now.Sub(sp.lastAnswer[a.Pane]) < dialogRedraw
+			if (!w.BusySince.IsZero() || w.busyPhase != busyPhaseNone) && !quietResume {
 				w.BusySince = time.Time{}
 				w.busyPhase = busyPhaseNone
 				sp.changed()
 			}
 			draft := w.DraftTrigger
 			docTurn := w.ConvTrigger != "" && isDocWorker(w)
+			ext, _, extOK := channelOf(w.Thread)
+			larkxConvTurn := w.ConvTrigger != "" && !docTurn && extOK && ext == larkxID
 			completed := prev == "working" || (a.Status == "done" && prev != "blocked" &&
 				(prev != "done" || (prevComp > 0 && a.CompletionSeq > prevComp)))
 			interrupted := prev == "blocked" && a.CompletionSeq <= prevComp
@@ -356,6 +366,8 @@ func (sp *Super) tickWorkersWithSamplesLocked(now time.Time, paused bool, settle
 					w.Background = newWorkerBackgroundWait(w, now)
 				}
 				fin = append(fin, workerTickResult{w: w})
+			case draft == "" && larkxConvTurn && interrupted && w.ResumeAt.IsZero() && !quietResume:
+				sp.failWorkerConvTurnLocked(w, "专属助手处理已中断，请在 Duomu 查看会话")
 			case draft == "" && completed && w.RetryBrief == "" && !(agy && w.RuntimeError):
 				// herdr can report completion before the agent paints its
 				// footer, and an extension agent deliberately ends its turn

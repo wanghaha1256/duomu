@@ -36,6 +36,14 @@ type Super struct {
 	dbMaintWG             sync.WaitGroup
 	lastDBMaint           time.Time
 	lastDBMaintLoaded     bool
+	uploadsGCRunning      atomic.Bool
+	uploadsGCWG           sync.WaitGroup
+	lastUploadsGC         time.Time
+	lastUploadsGCLoaded   bool
+	hubLiveLockMu         sync.Mutex
+	hubLiveLock           *os.File
+	hubLiveLockReady      atomic.Bool
+	startedAt             time.Time
 	shutdownDeadline      time.Time
 	searchBackfillOnce    sync.Once
 	searchBackfillDone    chan struct{}
@@ -248,6 +256,9 @@ type Super struct {
 	worktreeCreating        map[string]int  // machine -> in-flight --worktree creations not yet registered
 	worktreeProcCheck       func(string) ([]int, error)
 	worktreeAfterCreateHook func(worktreeCreateResult) // test hook between node create and Hub registration
+
+	projectScopes map[string]*ProjectScopeConfig
+	routerRecall  routerRecallState
 }
 
 type screenMark struct {
@@ -289,7 +300,20 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		bypassRelaunching:         map[string]bool{},
 		bypassRelaunchAt:          map[string]time.Time{},
 		bypassRelaunchAttempts:    map[string]int{},
+		projectScopes:             map[string]*ProjectScopeConfig{},
 	}
+	if err := sp.acquireHubLiveLock(); err != nil {
+		return nil, err
+	}
+	var initOK bool
+	defer func() {
+		if !initOK {
+			sp.releaseHubLiveLock()
+			if sp.db != nil {
+				_ = sp.db.Close()
+			}
+		}
+	}()
 	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
 	if err != nil {
 		return nil, err
@@ -312,6 +336,8 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, fmt.Errorf("initialize state save versions: %w", err)
 	}
 	sp.loadLastDBMaint()
+	sp.loadLastUploadsGC()
+	sp.startedAt = sp.now()
 	if sp.mainRead, err = loadMainChatRead(db); err != nil {
 		return nil, fmt.Errorf("load main chat read cursor: %w", err)
 	}
@@ -334,6 +360,9 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	sp.syncArchivedTasksLocked(time.Now())
 	sp.loadCallerTokensLocked()
 	sp.loadRouterCallerTokensLocked()
+	if err := sp.loadRouterRecall(); err != nil {
+		return nil, fmt.Errorf("load Router recall: %w", err)
+	}
 	sp.recoverReceiptLaunches()
 	sp.recoverHeldSelfMentionTriggers()
 	sp.startingRecoveryPending = sp.hasOrphanStartingWorkersLocked()
@@ -353,7 +382,11 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	if err := sp.loadWatchRules(); err != nil {
 		return nil, fmt.Errorf("load watch rules: %w", err)
 	}
+	if err := sp.loadProjectScopeConfigs(); err != nil {
+		return nil, fmt.Errorf("load project scope configs: %w", err)
+	}
 	sp.startSearchBackfill()
+	initOK = true
 	return sp, nil
 }
 
@@ -408,11 +441,15 @@ func (sp *Super) subscribe() (chan struct{}, func()) {
 }
 
 func (sp *Super) flush() {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if err := sp.flushLocked(); err != nil {
+	if err := sp.flushErr(); err != nil {
 		log.Printf("save state: %v", err)
 	}
+}
+
+func (sp *Super) flushErr() error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.flushLocked()
 }
 
 func (sp *Super) flushLocked() error {
@@ -641,6 +678,10 @@ func (sp *Super) replyWithAutoPick(thread, text, reID string, options []string, 
 		sp.appendEntryLocked(e)
 	}
 	sp.confirmReferencedReceiptLocked(reID, routerName, pane, e.At)
+	if isMainThread(thread) {
+		replyProj := sp.snapshotSearchProjectResolverLocked().resolveEntity(e.Cwd, e.Topic)
+		sp.attachAutoRecallToReplyLocked(e, reID, replyProj)
+	}
 	sp.mu.Unlock()
 	var warn string
 	if strings.TrimSpace(reID) != "" && re == nil {
@@ -883,6 +924,11 @@ func (sp *Super) Run(ctx context.Context) {
 					log.Printf("db maintenance still running after %s shutdown wait; exiting without waiting", rem.Round(time.Millisecond))
 				}
 			}
+			if rem := time.Until(deadline); rem > 0 {
+				if !sp.waitUploadsGCWithTimeout(rem) {
+					log.Printf("uploads gc still running after %s shutdown wait; exiting without waiting", rem.Round(time.Millisecond))
+				}
+			}
 			if !waitWithTimeout(time.Until(deadline), sp.notifications.wg.Wait) {
 				log.Printf("notification shutdown exceeded budget")
 			}
@@ -899,6 +945,7 @@ func (sp *Super) Run(ctx context.Context) {
 			now := sp.now()
 			sp.maybeCheckpointWAL(now)
 			sp.maybeRunScheduledDBMaintenance(now)
+			sp.maybeRunScheduledUploadsGC(ctx, now)
 		case <-activityPrune.C:
 			if err := sp.pruneActivityLogs(sp.now()); err != nil {
 				log.Printf("activity log retention: %v", err)

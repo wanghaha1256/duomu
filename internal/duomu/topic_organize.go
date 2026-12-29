@@ -251,13 +251,14 @@ func (sp *Super) organizeTopics(ctx context.Context, req topicOrganizeRequest) (
 	}
 
 	revision := sp.st.ChatRevision + 1
-	nextEntries, err := sp.writeTopicChangesTx(tx, req.To, plan, revision)
+	txRes, err := sp.writeTopicChangesTx(tx, req.To, plan, revision)
 	if err != nil {
 		return result, err
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}
+	nextEntries := txRes.nextEntries
 
 	for i, e := range sp.st.Entries {
 		if e != nil {
@@ -286,6 +287,11 @@ func (sp *Super) organizeTopics(ctx context.Context, req topicOrganizeRequest) (
 		delete(sp.pinnedCache, id)
 		delete(sp.heldCache, id)
 		delete(sp.searchHashes, "entry:"+id)
+		if next := nextEntries[id]; next != nil {
+			for _, p := range entryFilePaths(next) {
+				delete(sp.searchHashes, "file:"+p)
+			}
+		}
 	}
 	for name := range plan.workers {
 		delete(sp.searchHashes, "worker:"+name)
@@ -295,6 +301,11 @@ func (sp *Super) organizeTopics(ctx context.Context, req topicOrganizeRequest) (
 	}
 	for key := range plan.affected {
 		delete(sp.searchHashes, "topic:"+key)
+	}
+	if txRes.topicProjectChanged {
+		sp.searchDeleteGen = txRes.nextSearchDeleteGen
+		sp.searchHashesInit = false
+		sp.searchHashes = nil
 	}
 	for source := range plan.sources {
 		if source != "" {
@@ -310,9 +321,29 @@ func (sp *Super) organizeTopics(ctx context.Context, req topicOrganizeRequest) (
 	return result, nil
 }
 
-func (sp *Super) writeTopicChangesTx(tx *sql.Tx, to string, plan topicPlan, revision int) (map[string]*Entry, error) {
+type topicOrganizeTxResult struct {
+	nextEntries         map[string]*Entry
+	topicProjectChanged bool
+	nextSearchDeleteGen uint64
+}
+
+func (sp *Super) writeTopicChangesTx(tx *sql.Tx, to string, plan topicPlan, revision int) (topicOrganizeTxResult, error) {
+	var res topicOrganizeTxResult
+	beforeResolver, err := loadSearchProjectResolverTopicsTx(tx, sp.st, plan.affected)
+	if err != nil {
+		return res, err
+	}
+	beforeProjects := make(map[string]string, len(plan.affected))
+	for key := range plan.affected {
+		if key != "" {
+			beforeProjects[key] = beforeResolver.forTopic(key)
+		}
+	}
+
 	pinned := sp.pinnedSetLocked()
 	nextEntries := make(map[string]*Entry, len(plan.entries))
+	nextWorkers := make(map[string]*Worker, len(plan.workers))
+	affectedFiles := map[string]bool{}
 	newRow := false
 
 	for id, change := range plan.entries {
@@ -323,33 +354,31 @@ func (sp *Super) writeTopicChangesTx(tx *sql.Tx, to string, plan topicPlan, revi
 			next = &cp
 		}
 		if change.inDB {
-			if _, err := tx.Exec(`UPDATE entries SET data=json_set(data,'$.topic',?) WHERE id=?`, to, id); err != nil {
-				return nil, err
+			if _, err := tx.Exec(`UPDATE entries SET data=json_set(data,'$.topic',?), topic_key=? WHERE id=?`, to, topicKey(to), id); err != nil {
+				return res, err
 			}
 			if next == nil {
 				var raw string
 				if err := tx.QueryRow(`SELECT data FROM entries WHERE id=?`, id).Scan(&raw); err != nil {
-					return nil, err
+					return res, err
 				}
 				next = new(Entry)
 				if err := json.Unmarshal([]byte(raw), next); err != nil {
-					return nil, err
+					return res, err
 				}
 			}
 		} else {
 			if next == nil {
-				return nil, fmt.Errorf("missing live entry %s", id)
+				return res, fmt.Errorf("missing live entry %s", id)
 			}
 			if err := writeEntry(tx, next); err != nil {
-				return nil, err
+				return res, err
 			}
 			newRow = true
 		}
 		nextEntries[id] = next
-		if searchEntryIndexable(next) {
-			if err := upsertSearchDoc(tx, searchDocForEntry(next, pinned)); err != nil {
-				return nil, err
-			}
+		for _, p := range entryFilePaths(next) {
+			affectedFiles[p] = true
 		}
 	}
 
@@ -361,34 +390,32 @@ func (sp *Super) writeTopicChangesTx(tx *sql.Tx, to string, plan topicPlan, revi
 		} else if change.inDB {
 			var raw string
 			if err := tx.QueryRow(`SELECT data FROM workers WHERE name=?`, name).Scan(&raw); err != nil {
-				return nil, err
+				return res, err
 			}
 			if err := json.Unmarshal([]byte(raw), next); err != nil {
-				return nil, err
+				return res, err
 			}
 		} else {
-			return nil, fmt.Errorf("missing live worker %s", name)
+			return res, fmt.Errorf("missing live worker %s", name)
 		}
 		next.Topic = to
 		if change.inDB {
-			if _, err := tx.Exec(`UPDATE workers SET data=json_set(data,'$.topic',?) WHERE name=?`, to, name); err != nil {
-				return nil, err
+			if _, err := tx.Exec(`UPDATE workers SET data=json_set(data,'$.topic',?), topic_key=? WHERE name=?`, to, topicKey(to), name); err != nil {
+				return res, err
 			}
 		} else {
 			if err := writeWorker(tx, next); err != nil {
-				return nil, err
+				return res, err
 			}
 			newRow = true
 		}
-		if err := upsertSearchDoc(tx, searchDocForWorker(next)); err != nil {
-			return nil, err
-		}
+		nextWorkers[name] = next
 	}
 
 	for id, change := range plan.timers {
 		if change.inDB {
 			if _, err := tx.Exec(`UPDATE timers SET data=json_set(data,'$.topic',?) WHERE id=?`, to, id); err != nil {
-				return nil, err
+				return res, err
 			}
 			continue
 		}
@@ -402,29 +429,140 @@ func (sp *Super) writeTopicChangesTx(tx *sql.Tx, to string, plan topicPlan, revi
 			}
 		}
 		if next == nil {
-			return nil, fmt.Errorf("missing live timer %s", id)
+			return res, fmt.Errorf("missing live timer %s", id)
 		}
 		raw, err := json.Marshal(next)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		if _, err := tx.Exec(`INSERT INTO timers(id,data) VALUES(?,?)`, id, string(raw)); err != nil {
-			return nil, err
+			return res, err
 		}
 		newRow = true
 	}
 
+	postState := &State{
+		Entries: make([]*Entry, 0, len(sp.st.Entries)),
+		Workers: make(map[string]*Worker, len(sp.st.Workers)),
+	}
+	for _, e := range sp.st.Entries {
+		if e == nil {
+			continue
+		}
+		if next := nextEntries[e.ID]; next != nil {
+			postState.Entries = append(postState.Entries, next)
+		} else {
+			postState.Entries = append(postState.Entries, e)
+		}
+	}
+	for name, w := range sp.st.Workers {
+		if w == nil {
+			continue
+		}
+		if next := nextWorkers[name]; next != nil {
+			postState.Workers[name] = next
+		} else {
+			postState.Workers[name] = w
+		}
+	}
+	projResolver, err := loadSearchProjectResolverTopicsTx(tx, postState, plan.affected)
+	if err != nil {
+		return res, err
+	}
+	for _, next := range nextEntries {
+		if searchEntryIndexable(next) {
+			doc := searchDocForEntry(next, pinned)
+			if doc.DocID != "" {
+				if proj := projResolver.forEntry(next); doc.Project != proj {
+					doc.Project = proj
+					doc = doc.withHash()
+				}
+				if err := upsertSearchDoc(tx, doc); err != nil {
+					return res, err
+				}
+			}
+		}
+	}
+	for _, next := range nextWorkers {
+		doc := searchDocForWorker(next)
+		if doc.DocID != "" {
+			if proj := projResolver.forWorker(next); doc.Project != proj {
+				doc.Project = proj
+				doc = doc.withHash()
+			}
+			if err := upsertSearchDoc(tx, doc); err != nil {
+				return res, err
+			}
+		}
+	}
+
+	var changedTopics []string
+	changedSet := map[string]bool{}
+	for key := range plan.affected {
+		if key == "" {
+			continue
+		}
+		if beforeProjects[key] != projResolver.forTopic(key) {
+			changedTopics = append(changedTopics, key)
+			changedSet[key] = true
+		}
+	}
+	sort.Strings(changedTopics)
+	for _, key := range changedTopics {
+		if err := reconcileTopicSearchDocsProjectTx(tx, key, projResolver); err != nil {
+			return res, err
+		}
+	}
+	if len(changedSet) > 0 {
+		// Also reconcile any un-flushed in-memory entries/workers in changed topics
+		// whose search_docs rows may already exist from pending indexing.
+		for _, e := range postState.Entries {
+			if e == nil || e.ID == "" || e.Removed {
+				continue
+			}
+			if !changedSet[strings.ToLower(cleanTopic(e.Topic))] {
+				continue
+			}
+			proj := projResolver.forEntry(e)
+			if _, err := tx.Exec(`UPDATE search_docs SET project=?, hash='' WHERE doc_id=? AND project != ?`, proj, "entry:"+e.ID, proj); err != nil {
+				return res, err
+			}
+			for _, p := range entryFilePaths(e) {
+				affectedFiles[p] = true
+			}
+		}
+		for _, w := range postState.Workers {
+			if w == nil || w.Name == "" {
+				continue
+			}
+			if !changedSet[strings.ToLower(cleanTopic(w.Topic))] {
+				continue
+			}
+			proj := projResolver.forWorker(w)
+			if _, err := tx.Exec(`UPDATE search_docs SET project=?, hash='' WHERE doc_id=? AND project != ?`, proj, "worker:"+w.Name, proj); err != nil {
+				return res, err
+			}
+		}
+		nextGen, err := bumpSearchDeleteGenTx(tx)
+		if err != nil {
+			return res, err
+		}
+		res.topicProjectChanged = true
+		res.nextSearchDeleteGen = nextGen
+	}
+
 	if newRow {
 		if err := writeStateSeq(tx, sp.st.Seq); err != nil {
-			return nil, err
+			return res, err
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO kv(k,v) VALUES('chat_revision',?)
 		ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.Itoa(revision)); err != nil {
-		return nil, err
+		return res, err
 	}
-	if _, err := reconcileDeletedSearchDocsTx(tx, plan.affected, nil, nil); err != nil {
-		return nil, err
+	if _, err := reconcileDeletedSearchDocsTx(tx, plan.affected, affectedFiles, nil, &projResolver); err != nil {
+		return res, err
 	}
-	return nextEntries, nil
+	res.nextEntries = nextEntries
+	return res, nil
 }

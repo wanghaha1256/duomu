@@ -128,7 +128,13 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID, "token": token})
+	resp := map[string]any{"ok": true, "id": d.ID, "token": token}
+	if d.Kind == "machine" && s.ha != nil {
+		if hubs := s.ha.HubCandidates(); len(hubs) > 0 {
+			resp["hubs"] = hubs
+		}
+	}
+	writeJSON(w, 200, resp)
 }
 
 func setTokenCookie(w http.ResponseWriter, r *http.Request, token string) {
@@ -327,6 +333,13 @@ func (s *Server) nodeTunnelClosed(m *Machine, now time.Time) {
 // "http" its node API (chat, screens, directories, launching), "ext" the
 // extensions that run there (ext_proc.go).
 func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
+	if s.ha != nil && !s.ha.AcceptsBusinessWrites() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "hub is standby or fenced; connect to the active primary",
+			"code":  "ha_fenced",
+		})
+		return
+	}
 	_, d := s.identity(r)
 	if d == nil || d.Kind != "machine" {
 		writeJSON(w, 401, map[string]any{"error": "unauthorized"})
@@ -418,9 +431,26 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	if u := getDualHeader(r.Header, "X-Duomu-UI"); strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://localhost:") {
 		m.ui = u
 	}
+	// Atomically verify active primary lease and attach the tunnel under
+	// haWriteMu.RLock so concurrent fencing/DisconnectAllRemotes can never miss
+	// a tunnel that passed initial admission before fencing completed.
+	s.haWriteMu.RLock()
+	s.haAttachMu.Lock()
+	if s.ha != nil && !s.ha.AcceptsBusinessWrites() {
+		s.haAttachMu.Unlock()
+		s.haWriteMu.RUnlock()
+		sess.Close()
+		return
+	}
 	s.herdr.attach(m)
-	s.sup.nodeConnected(m.ID, m.Name, m.epoch, time.Now())
-	s.ext.wakeMachine(m.ID)
+	s.haAttachMu.Unlock()
+	s.haWriteMu.RUnlock()
+	if s.sup != nil {
+		s.sup.nodeConnected(m.ID, m.Name, m.epoch, time.Now())
+	}
+	if s.ext != nil {
+		s.ext.wakeMachine(m.ID)
+	}
 	if m.sessionSearch {
 		go s.drainNodeSearchDeleteOutbox(m.ID)
 	}

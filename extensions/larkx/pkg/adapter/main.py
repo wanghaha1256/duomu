@@ -59,6 +59,7 @@ class Extension(PendingMessages):
         self.shutting_down = False
         self.loaded = threading.Event()
         self.sent = {}
+        self._sending_refs = set()
         self.pending = {}
         self.pending_mu = threading.Lock()
         self.pending_db = None
@@ -92,6 +93,8 @@ class Extension(PendingMessages):
             return self.logout()
         if method == "channel.send":
             return self.send(params)
+        if method == "channel.send_status":
+            return self.send_status(params)
         if method == "connector.actions.do":
             import agent_actions
 
@@ -289,6 +292,17 @@ class Extension(PendingMessages):
         ref, chat = p.get("ref") or "", p.get("chat") or ""
         if not ref or not chat:
             raise peer.Error("invalid_params", "a send needs ref and chat")
+        with self.mu:
+            if ref in self._sending_refs:
+                raise peer.Error("not_ready", "这条消息正在发送")
+            self._sending_refs.add(ref)
+        try:
+            return self._send(p, ref, chat)
+        finally:
+            with self.mu:
+                self._sending_refs.remove(ref)
+
+    def _send(self, p, ref, chat):
         images = p.get("images") or []
         files = p.get("files") or []
         backend = self._backend()
@@ -342,6 +356,25 @@ class Extension(PendingMessages):
             log.error("recording send %s: %s", ref, e)
         return {"message_id": mid}
 
+    def send_status(self, p):
+        """Strictly read-only receipt lookup for a prior send ref.
+
+        Never claims the ref, never mutates sent.json, and never posts a message.
+        """
+        ref = p.get("ref") or ""
+        if not ref:
+            raise peer.Error("invalid_params", "send_status needs ref")
+        with self.mu:
+            done = self.sent.get(ref)
+            in_flight = ref in self._sending_refs
+        if done and done.get("id"):
+            return {"state": "sent", "message_id": str(done["id"])}
+        if in_flight:
+            return {"state": "pending"}
+        if done:
+            return {"state": "uncertain", "reason": "这条上次发到一半，可能已经发出，不再重发"}
+        return {"state": "not_found"}
+
     def _backend(self):
         """The signed-in backend, or the error to answer."""
         with self.mu:
@@ -381,7 +414,7 @@ class Extension(PendingMessages):
         os.replace(tmp, path)
 
     def _claim_send(self, ref):
-        # Complete the durable claim before another call can classify this ref.
+        # The caller publishes the in-flight ref before this durable claim.
         with self.write_mu:
             with self.mu:
                 done = self.sent.get(ref)

@@ -90,7 +90,7 @@ func (sp *Super) beginDeliveryWithTailLocked(target, pane string, list []*Trigge
 			next := *w
 			next.DraftTrigger, next.ConvTrigger = draft, convTrigger
 			if next.ConvTrigger != w.ConvTrigger {
-				next.ConvStartedAt, next.ConvProgressAt = time.Time{}, time.Time{}
+				next.clearConvProgressState()
 				if next.ConvTrigger != "" {
 					next.ConvStartedAt = baseAttempt.At
 				}
@@ -230,7 +230,7 @@ func (sp *Super) finishDeliveryWithResetLocked(target string, list []*Trigger, r
 		}
 		if next.ConvTrigger == list[0].ID && (retry || (failure != "" && isDocWorker(w))) {
 			next.ConvTrigger = ""
-			next.ConvStartedAt, next.ConvProgressAt = time.Time{}, time.Time{}
+			next.clearConvProgressState()
 		}
 		if !retry && failure == "" {
 			next.clearResume()
@@ -292,6 +292,12 @@ func (sp *Super) finishDeliveryWithResetLocked(target string, list []*Trigger, r
 	if !sp.updateDeliveryStateWithRowsLocked(list, notice, worker, progress, rows, func(t *Trigger) {
 		attempt := t.Deliveries[target]
 		delete(t.Deliveries, target)
+		if target == routerName && !retry {
+			t.RouterRecall = attempt.Recall
+			if failure == "" {
+				t.RouterRecall = confirmedRouterRecall(attempt.Recall)
+			}
+		}
 		if !retry && tracksDelivery(t, target) {
 			r := *t.Receipt
 			r.PaneID, r.Started, r.Finished = attempt.Pane, &attempt.At, receiptTime()
@@ -444,12 +450,14 @@ func (sp *Super) updateDeliveryStateWithRowsLocked(list []*Trigger, notice *Entr
 		updated[i].ConvChannel = cloneConvChannelTarget(t.ConvChannel)
 		update(&updated[i])
 	}
-	if err := sp.saveDeliveryProgressLocked(updated, notice, worker, progress, rows...); err != nil {
+	recall := sp.nextRouterRecallState(list, updated)
+	if err := sp.saveDeliveryWithRecallLocked(updated, notice, worker, progress, recall, rows...); err != nil {
 		log.Printf("save delivery for %s: %v", list[0].ID, err)
 		return false
 	}
 	for i, t := range list {
 		t.Deliveries, t.Targets, t.Status, t.Receipt = updated[i].Deliveries, updated[i].Targets, updated[i].Status, updated[i].Receipt
+		t.RouterRecall = updated[i].RouterRecall
 		t.CancelReason = updated[i].CancelReason
 		t.FirstDeliveryAttemptAt = updated[i].FirstDeliveryAttemptAt
 		t.RetryCount, t.RetryAt, t.RetryHoldUntil = updated[i].RetryCount, updated[i].RetryAt, updated[i].RetryHoldUntil
@@ -461,6 +469,9 @@ func (sp *Super) updateDeliveryStateWithRowsLocked(list []*Trigger, notice *Entr
 		t.ConvFallbackTried = updated[i].ConvFallbackTried
 		t.ConvRetried = updated[i].ConvRetried
 		t.ConvChannel = cloneConvChannelTarget(updated[i].ConvChannel)
+	}
+	if recall != nil {
+		sp.routerRecall = *recall
 	}
 	if progress != nil {
 		progress.publish(sp)
@@ -488,6 +499,10 @@ func (sp *Super) saveDeliveryStateLocked(list []Trigger, notice *Entry, worker *
 }
 
 func (sp *Super) saveDeliveryProgressLocked(list []Trigger, notice *Entry, worker *Worker, progress *routerProgress, rows ...*Entry) error {
+	return sp.saveDeliveryWithRecallLocked(list, notice, worker, progress, nil, rows...)
+}
+
+func (sp *Super) saveDeliveryWithRecallLocked(list []Trigger, notice *Entry, worker *Worker, progress *routerProgress, recall *routerRecallState, rows ...*Entry) error {
 	tx, err := sp.db.Begin()
 	if err != nil {
 		return err
@@ -527,6 +542,11 @@ func (sp *Super) saveDeliveryProgressLocked(list []Trigger, notice *Entry, worke
 	}
 	if progress != nil {
 		if err := progress.write(tx); err != nil {
+			return err
+		}
+	}
+	if recall != nil {
+		if err := recall.write(tx); err != nil {
 			return err
 		}
 	}

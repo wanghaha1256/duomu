@@ -1,0 +1,473 @@
+// Headless Chromium E2E regressions for Hub HA (Primary/Warm Standby + Cold Backup):
+// - 3-section bottom-left connection popover with explicit dividers, preserving Version & Update Note
+// - Single-Hub compatibility (collapses Standby section + divider in popover, keeps Warm & Cold pickers in Connect)
+// - Devices -> Connect Warm Standby add/probe/cancel/block-on-fail/edit/delete & sanitized start command
+// - Hard isolation: Warm Standby VPS never leaks into working machines or Cold Backup candidates
+// - Cold Backup daily/weekly toggle preserves historical last_ok_at & dynamically recomputes overdue
+// - R1 P2-2: Health check preserves keyboard focus inside popover
+// - R2 P2: Switching to EN leaves 0 CJK chars across the entire DOM including hidden #pick-pop
+// - Design System: 1440 desktop 32-34px controls, 1024 coarse pointer >=44px & 16px inputs,
+//   720 foldable, 390 mobile bottom drawer & form >=44px & 0 horizontal overflow, light/dark themes
+// - Outage recovery shell with 4-step out-of-band cold start guide
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { after, before, test } from "node:test";
+import { installDemoRoute } from "./activity-log-browser-harness.mjs";
+
+const playwright = process.env.COLLIE_TEST_PLAYWRIGHT;
+const require = createRequire(import.meta.url);
+const demo = "http://collie-test.local/";
+
+let browser;
+before(async () => {
+  assert.ok(playwright, "Run scripts/check.sh or set COLLIE_TEST_PLAYWRIGHT");
+  const { chromium } = require(playwright);
+  const options = { headless: true, args: ["--no-sandbox"] };
+  if (process.env.COLLIE_TEST_CHROMIUM) options.executablePath = process.env.COLLIE_TEST_CHROMIUM;
+  browser = await chromium.launch(options);
+});
+after(async () => { await browser?.close(); });
+
+async function open(t, { width = 1440, height = 900, mobile = false, coarse = false, lang = "zh", theme = "light" }, path) {
+  const context = await browser.newContext({
+    viewport: { width, height },
+    deviceScaleFactor: 2,
+    hasTouch: mobile || coarse,
+    isMobile: mobile,
+    locale: lang === "en" ? "en-US" : "zh-CN",
+    colorScheme: theme,
+    serviceWorkers: "block",
+    reducedMotion: "reduce",
+  });
+  t.after(() => context.close());
+  const errors = [];
+  await context.route("**/*", (route) => route.abort());
+  await installDemoRoute(context);
+  await context.addInitScript(({ th, lg }) => {
+    localStorage.setItem("duomu.theme", JSON.stringify(th));
+    localStorage.removeItem("duomu.skin");
+    localStorage.setItem("duomu.lang", JSON.stringify(lg));
+  }, { th: theme, lg: lang });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  page.on("pageerror", (err) => errors.push(err.message));
+  if (coarse && !mobile) {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "pointer", value: "coarse" }],
+    });
+  }
+  await page.goto(demo + path, { waitUntil: "networkidle" });
+  t.after(() => assert.deepEqual(errors, [], "page errors"));
+  return page;
+}
+
+test("3-section bottom-left popover, update note sibling, focus retention on health check, and single-Hub collapse", async (t) => {
+  // HA mode + update note visible
+  const page = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=update&clean#/devices/connect");
+  await page.locator("#ha-connect-card").waitFor({ state: "visible" });
+  await page.locator("#update-note").waitFor({ state: "visible" });
+
+  // Open bottom-left connection popover
+  await page.locator("#nav-devices").click();
+  await page.locator("#ha-pop:not([hidden])").waitFor({ state: "visible" });
+
+  const popInfo = await page.evaluate(() => {
+    const pop = document.querySelector("#ha-pop");
+    const sections = pop.querySelectorAll(".ha-pop-sec").length;
+    const dividers = pop.querySelectorAll(".ha-pop-divider").length;
+    const updateBtn = document.querySelector("#update-note");
+    const navDev = document.querySelector("#nav-devices");
+    const btns = [...pop.querySelectorAll("button.btn, button.icon-btn")]
+      .filter((b) => b.getClientRects().length > 0)
+      .map((b) => Math.round(b.getBoundingClientRect().height));
+    return {
+      sections,
+      dividers,
+      siblingUpdate: updateBtn && updateBtn.tagName === "BUTTON" && updateBtn.parentElement === navDev.parentElement && !navDev.contains(updateBtn),
+      hasStandby: pop.textContent.includes("standby-east"),
+      hasWorking: pop.textContent.includes("macbook") && pop.textContent.includes("studio"),
+      btns,
+    };
+  });
+  assert.equal(popInfo.sections, 3, "HA mode popover shows 3 sections (Primary / Standby / Working machines)");
+  assert.equal(popInfo.dividers, 2, "HA mode popover shows 2 explicit dividers");
+  assert.equal(popInfo.siblingUpdate, true, "#update-note is an independent sibling button next to #nav-devices");
+  assert.equal(popInfo.hasStandby, true);
+  assert.equal(popInfo.hasWorking, true);
+  assert.ok(popInfo.btns.every((h) => h >= 28 && h <= 34), `desktop popover buttons stay 28-34px (${popInfo.btns})`);
+
+  // R1 P2-2: Focus stays on health-check button after clicking it
+  const hcBtn = page.locator('#ha-pop [data-ha-act="health-check"]');
+  await hcBtn.focus();
+  await hcBtn.click();
+  await page.waitForTimeout(150);
+  const activeAct = await page.evaluate(() => document.activeElement?.getAttribute("data-ha-act"));
+  assert.equal(activeAct, "health-check", "health check must preserve keyboard focus on its button");
+
+  // Single-Hub mode: collapses Standby section + its divider in popover, keeps Warm & Cold pickers in Connect
+  const singlePage = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=single&clean#/devices/connect");
+  await singlePage.locator("#ha-connect-card").waitFor({ state: "visible" });
+  assert.equal(await singlePage.locator("#ha-warm-row .pick").isVisible(), true, "single-Hub keeps Warm picker in Connect");
+  assert.equal(await singlePage.locator("#ha-cold-row .pick").isVisible(), true, "single-Hub keeps Cold picker in Connect");
+  await singlePage.locator("#nav-devices").click();
+  await singlePage.locator("#ha-pop:not([hidden])").waitFor({ state: "visible" });
+  const singlePop = await singlePage.evaluate(() => ({
+    sections: document.querySelectorAll("#ha-pop .ha-pop-sec").length,
+    dividers: document.querySelectorAll("#ha-pop .ha-pop-divider").length,
+  }));
+  assert.equal(singlePop.sections, 2, "single-Hub popover collapses Standby section (2 sections remain)");
+  assert.equal(singlePop.dividers, 1, "single-Hub popover shows 1 divider");
+});
+
+test("Warm add/probe cancellation/failure blocking, Cold schedule history preservation, and hard isolation", async (t) => {
+  const page = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=overdue&clean#/devices/connect");
+  await page.locator("#ha-connect-card").waitFor({ state: "visible" });
+
+  // Verify Cold Backup picker lists ONLY working machines (no warm standby VPS)
+  await page.locator("#ha-cold-row .pick").click();
+  await page.locator("#pick-pop:not([hidden])").waitFor({ state: "visible" });
+  const coldOpts = await page.locator("#pick-pop .po").allTextContents();
+  assert.equal(coldOpts.some((s) => s.includes("standby-east") || s.includes("standby-west")), false, "Warm Standby VPS must NEVER appear in Cold Backup picker");
+  assert.equal(coldOpts.some((s) => s.includes("macbook")), true);
+  assert.equal(coldOpts.some((s) => s.includes("studio")), true);
+  await page.keyboard.press("Escape");
+
+  // Cold Backup: studio is 72h old -> overdue under daily; switching to weekly preserves last_ok_at and clears overdue
+  const beforeOverdue = await page.locator("#ha-cold-last-status").textContent();
+  assert.ok(beforeOverdue.includes("已逾周期"), `72h snapshot under daily must show overdue (got ${beforeOverdue})`);
+  await page.locator('[data-ha-cold-sched="weekly"]').click();
+  await page.waitForTimeout(100);
+  const afterWeekly = await page.locator("#ha-cold-last-status").textContent();
+  assert.equal(afterWeekly.includes("已逾周期"), false, `switching to weekly must clear overdue (got ${afterWeekly})`);
+  assert.equal(afterWeekly.includes("尚未备份"), false, `switching to weekly must preserve historical last_ok_at (got ${afterWeekly})`);
+  await page.locator('[data-ha-cold-sched="daily"]').click();
+  await page.waitForTimeout(100);
+  assert.ok((await page.locator("#ha-cold-last-status").textContent()).includes("已逾周期"), "switching back to daily recomputes overdue");
+
+  // Warm Standby: open inline "+ 添加温备" form
+  await page.locator("#ha-add-warm-btn").click();
+  await page.locator("#ha-warm-form").waitFor({ state: "visible" });
+
+  // R1 P1-1: Start a slow probe, immediately edit URL while in-flight -> stale probe must NOT mark reachable
+  await page.fill("#warm-form-name", "standby-north");
+  await page.fill("#warm-form-url", "https://slow-probe.example.com");
+  await page.locator("#warm-probe-btn").click();
+  await page.waitForTimeout(60);
+  await page.fill("#warm-form-url", "https://unreachable.example.com");
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator("#warm-probe-res.ok").count(), 0, "editing URL mid-probe must NOT show stale reachable result");
+
+  // Unreachable probe blocks save (form stays open, standby not added)
+  await page.locator("#warm-probe-btn").click();
+  await page.locator("#warm-probe-res.bad").waitFor({ state: "visible" });
+  await page.locator("#warm-save-btn").click();
+  await page.waitForTimeout(120);
+  assert.equal(await page.locator("#ha-warm-form").isVisible(), true, "unreachable standby must block Save and keep form open");
+
+  // Reachable probe enables Save, live sanitized command template never shows a real token
+  await page.fill("#warm-form-url", "https://standby-north.example.com");
+  const cmdText = await page.locator("#warm-cmd-text").textContent();
+  assert.ok(cmdText.includes("--advertise https://standby-north.example.com --ha-token <HA_PEER_TOKEN>"));
+  await page.locator("#warm-probe-btn").click();
+  await page.locator("#warm-probe-res.ok").waitFor({ state: "visible" });
+  await page.locator("#warm-save-btn").click();
+  await page.locator("#ha-warm-form").waitFor({ state: "hidden" });
+  assert.ok((await page.locator("#ha-warm-row .pick").textContent()).includes("standby-north"));
+
+  // Drill failover uses native confirm dialog with coral paw / danger button, then transitions to standby & failback works
+  await page.locator('[data-ha-act="ask-drill"]').click();
+  await page.locator("#ask[open]").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#ask-ok.warn").isVisible(), true, "drill confirm uses native danger (.warn) button");
+  await page.locator("#ask-ok").click();
+  await page.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  assert.ok((await page.locator("#dev-top-alert").textContent()).includes("standby-north"));
+
+  // Failback returns to primary
+  await page.locator('#dev-top-alert [data-ha-act="ask-failback"]').click();
+  await page.locator("#ask[open]").waitFor({ state: "visible" });
+  await page.locator("#ask-ok").click();
+  await page.locator("#dev-top-alert").waitFor({ state: "hidden" });
+});
+
+test("R2 P2: Switching ZH -> EN leaves 0 CJK chars across entire DOM including hidden #pick-pop", async (t) => {
+  const page = await open(t, { width: 1440, height: 900, lang: "zh", theme: "dark" }, "?clean#/devices/connect");
+  await page.locator("#ha-connect-card").waitFor({ state: "visible" });
+
+  // Open & close a picker in ZH so #pick-pop was populated with Chinese text
+  await page.locator("#ha-warm-row .pick").click();
+  await page.locator("#pick-pop:not([hidden])").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+
+  // Switch language to EN at runtime via DuomuI18n.setLang("en")
+  await page.evaluate(() => { globalThis.DuomuI18n.setLang("en", { persist: false }); });
+  await page.waitForTimeout(150);
+
+  // Also open popover and warm add form in EN to check every rendered surface
+  await page.locator("#nav-devices").click();
+  await page.locator("#ha-pop:not([hidden])").waitFor({ state: "visible" });
+  const domAudit = await page.evaluate(() => {
+    const pickPopText = document.querySelector("#pick-pop")?.textContent || "";
+    const haCardText = document.querySelector("#ha-connect-card")?.textContent || "";
+    const haPopText = document.querySelector("#ha-pop")?.textContent || "";
+    const topAlertText = document.querySelector("#dev-top-alert")?.textContent || "";
+    const cjk = /[\u4e00-\u9fff]/;
+    return {
+      pickPopCJK: cjk.test(pickPopText),
+      haCardCJK: cjk.test(haCardText),
+      haPopCJK: cjk.test(haPopText),
+      topAlertCJK: cjk.test(topAlertText),
+      pickPopLen: pickPopText.length,
+    };
+  });
+  assert.equal(domAudit.pickPopCJK, false, "hidden #pick-pop must have 0 CJK chars after EN switch");
+  assert.equal(domAudit.pickPopLen, 0, "closed #pick-pop must be emptied");
+  assert.equal(domAudit.haCardCJK, false, "HA card must have 0 CJK chars in EN");
+  assert.equal(domAudit.haPopCJK, false, "HA popover must have 0 CJK chars in EN");
+  assert.equal(domAudit.topAlertCJK, false, "HA top alert must have 0 CJK chars in EN");
+});
+
+test("Responsive matrix: 1440 desktop, 1024 coarse pointer, 720 foldable, 390 mobile drawer & form, plus outage recovery shell", async (t) => {
+  // 1. 1440 desktop fine pointer: controls 32-34px
+  const p1440 = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?clean#/devices/connect");
+  await p1440.locator("#ha-connect-card").waitFor({ state: "visible" });
+  const m1440 = await p1440.evaluate(() => {
+    const pickH = Math.round(document.querySelector("#ha-warm-row .pick").getBoundingClientRect().height);
+    const btnH = Math.round(document.querySelector('#ha-connect-card [data-ha-act="ask-drill"]').getBoundingClientRect().height);
+    return { pickH, btnH, overflowX: document.documentElement.scrollWidth > window.innerWidth };
+  });
+  assert.equal(m1440.overflowX, false);
+  assert.ok(m1440.pickH >= 32 && m1440.pickH <= 34, `1440 desktop picker height 32-34px (got ${m1440.pickH})`);
+  assert.ok(m1440.btnH >= 32 && m1440.btnH <= 34, `1440 desktop button height 32-34px (got ${m1440.btnH})`);
+
+  // 2. 1024 coarse pointer (iPad): touch targets >=44px & input font-size >=16px
+  const p1024 = await open(t, { width: 1024, height: 900, coarse: true, lang: "zh", theme: "light" }, "?clean#/devices/connect");
+  await p1024.locator("#ha-connect-card").waitFor({ state: "visible" });
+  await p1024.locator("#ha-add-warm-btn").click();
+  await p1024.locator("#ha-warm-form").waitFor({ state: "visible" });
+  const m1024 = await p1024.evaluate(() => ({
+    pickH: Math.round(document.querySelector("#ha-warm-row .pick").getBoundingClientRect().height),
+    inputFS: parseFloat(getComputedStyle(document.querySelector("#warm-form-url")).fontSize),
+    inputH: Math.round(document.querySelector("#warm-form-url").getBoundingClientRect().height),
+    overflowX: document.documentElement.scrollWidth > window.innerWidth,
+  }));
+  assert.equal(m1024.overflowX, false);
+  assert.ok(m1024.pickH >= 44, `1024 coarse picker height >=44px (got ${m1024.pickH})`);
+  assert.ok(m1024.inputH >= 44, `1024 coarse input height >=44px (got ${m1024.inputH})`);
+  assert.ok(m1024.inputFS >= 16, `1024 coarse input font-size >=16px (got ${m1024.inputFS})`);
+
+  // 3. 720 foldable: zero horizontal overflow
+  const p720 = await open(t, { width: 720, height: 900, lang: "en", theme: "dark" }, "?clean#/devices/connect");
+  await p720.locator("#ha-connect-card").waitFor({ state: "visible" });
+  assert.equal(await p720.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "720 foldable zero horizontal overflow");
+
+  // 4. 390 mobile: bottom drawer + warm form >=44px & 16px input & zero overflow
+  const p390 = await open(t, { width: 390, height: 844, mobile: true, lang: "zh", theme: "light" }, "?clean#/devices/connect");
+  await p390.locator("#ha-connect-card").waitFor({ state: "visible" });
+  await p390.locator("#ha-add-warm-btn").click();
+  await p390.locator("#ha-warm-form").waitFor({ state: "visible" });
+  const m390 = await p390.evaluate(() => ({
+    pickH: Math.round(document.querySelector("#ha-warm-row .pick").getBoundingClientRect().height),
+    inputFS: parseFloat(getComputedStyle(document.querySelector("#warm-form-url")).fontSize),
+    saveH: Math.round(document.querySelector("#warm-save-btn").getBoundingClientRect().height),
+    overflowX: document.documentElement.scrollWidth > window.innerWidth,
+  }));
+  assert.equal(m390.overflowX, false, "390 mobile zero horizontal overflow");
+  assert.ok(m390.pickH >= 44, `390 mobile picker >=44px (got ${m390.pickH})`);
+  assert.ok(m390.saveH >= 44, `390 mobile save button >=44px (got ${m390.saveH})`);
+  assert.ok(m390.inputFS >= 16, `390 mobile input font-size >=16px (got ${m390.inputFS})`);
+
+  // 5. Outage recovery shell (4-step out-of-band cold start guide + direct standby outage-promote)
+  const pOutage = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=outage&clean#/devices/connect");
+  await pOutage.locator("#ha-recovery-shell:not([hidden])").waitFor({ state: "visible" });
+  const outageInfo = await pOutage.evaluate(() => {
+    const shell = document.querySelector("#ha-recovery-shell");
+    const coldGuide = shell.querySelector("#ha-rec-cold-guide");
+    if (coldGuide) coldGuide.open = true;
+    const steps = shell.querySelectorAll("#ha-rec-cold-guide ol li").length;
+    return {
+      visible: !shell.hidden,
+      hasGrace: shell.textContent.includes("10"),
+      steps,
+    };
+  });
+  assert.equal(outageInfo.visible, true, "outage recovery shell is visible");
+  assert.equal(outageInfo.steps, 4, `outage recovery shell lists 4-step out-of-band cold guide (got ${outageInfo.steps})`);
+
+  // P1-5 & R3 P0-2: Outage promotion MUST NOT send out_of_band_fenced:true from a generic cutover dialog.
+  // In no-arbiter mode, the operator must go through the dedicated out-of-band isolation dialog (#ha-oob-dlg),
+  // read explicit fencing/isolation warning text, and check the explicit attestation box before confirm enables.
+  await pOutage.locator('[data-ha-act="rec-promote"]').click();
+  await pOutage.locator("#ha-oob-dlg[open]").waitFor({ state: "visible" });
+  const oobDialogInfo = await pOutage.evaluate(() => {
+    const dlg = document.querySelector("#ha-oob-dlg");
+    const txt = dlg?.textContent || "";
+    const okBtn = dlg?.querySelector("#ha-oob-ok");
+    const chk = dlg?.querySelector("#ha-oob-check");
+    return {
+      hasIsolationCopy: /停服|隔离|带外/.test(txt),
+      okDisabledInitially: !!okBtn?.disabled,
+      checkUncheckedInitially: chk ? !chk.checked : false,
+    };
+  });
+  assert.equal(oobDialogInfo.hasIsolationCopy, true, "outage promote dialog must explicitly explain out-of-band isolation");
+  assert.equal(oobDialogInfo.okDisabledInitially, true, "confirm button must stay disabled until operator attests out-of-band isolation");
+  assert.equal(oobDialogInfo.checkUncheckedInitially, true, "out-of-band isolation checkbox must start unchecked");
+
+  await pOutage.locator("#ha-oob-check").check();
+  assert.equal(await pOutage.locator("#ha-oob-ok").isDisabled(), false, "checking isolation box enables confirm button");
+  await pOutage.locator("#ha-oob-ok").click();
+  await pOutage.locator("#ha-rec-open-standby").waitFor({ state: "visible" });
+  const promoted = await pOutage.evaluate(() => ({
+    promoteURL: window.__duomuLastOutagePromoteURL || "",
+    promoteBody: window.__duomuLastOutagePromoteBody || null,
+    standbyHref: document.querySelector("#ha-rec-open-standby")?.getAttribute("href") || "",
+  }));
+  assert.equal(promoted.promoteURL, "https://standby-east.example.com/api/ha/outage-promote", "outage promote must call standby direct endpoint, not dead primary");
+  assert.equal(promoted.promoteBody?.out_of_band_fenced, true, "out_of_band_fenced:true sent only after explicit isolation attestation");
+  assert.equal(promoted.standbyHref, "https://standby-east.example.com", "outage promote renders direct link to promoted standby");
+
+  // Arbiter mode (?ha=outage-arbiter): relies on exclusive lease arbiter and NEVER sends out_of_band_fenced:true
+  const pArb = await open(t, { width: 960, height: 800, lang: "en", theme: "dark" }, "?ha=outage-arbiter&clean#/devices/connect");
+  await pArb.locator("#ha-recovery-shell:not([hidden])").waitFor({ state: "visible" });
+  await pArb.locator('[data-ha-act="rec-promote"]').click();
+  await pArb.locator("#ask[open]").waitFor({ state: "visible" });
+  const arbDlgText = await pArb.locator("#ask").textContent();
+  assert.match(arbDlgText, /arbiter|lease/i, "arbiter outage confirm dialog explains lease arbitration");
+  assert.equal(/[\u4e00-\u9fff]/.test(arbDlgText), false, "EN arbiter confirm dialog has 0 CJK chars");
+  await pArb.locator("#ask-ok").click();
+  await pArb.locator("#ha-rec-open-standby").waitFor({ state: "visible" });
+  const arbPromoted = await pArb.evaluate(() => ({
+    promoteURL: window.__duomuLastOutagePromoteURL || "",
+    promoteBody: window.__duomuLastOutagePromoteBody || null,
+  }));
+  assert.equal(arbPromoted.promoteURL, "https://standby-east.example.com/api/ha/outage-promote");
+  assert.equal(Boolean(arbPromoted.promoteBody?.out_of_band_fenced), false, "arbiter mode must NOT send out_of_band_fenced:true");
+
+  // 390px mobile viewport: outage isolation dialog has >=44px touch targets & zero horizontal overflow
+  const pOutage390 = await open(t, { width: 390, height: 844, mobile: true, lang: "zh", theme: "light" }, "?ha=outage&clean#/devices/connect");
+  await pOutage390.locator("#ha-recovery-shell:not([hidden])").waitFor({ state: "visible" });
+  await pOutage390.locator('[data-ha-act="rec-promote"]').click();
+  await pOutage390.locator("#ha-oob-dlg[open]").waitFor({ state: "visible" });
+  const oob390 = await pOutage390.evaluate(() => ({
+    okH: Math.round(document.querySelector("#ha-oob-ok").getBoundingClientRect().height),
+    chkRowH: Math.round(document.querySelector(".ha-oob-check").getBoundingClientRect().height),
+    overflowX: document.documentElement.scrollWidth > window.innerWidth,
+  }));
+  assert.equal(oob390.overflowX, false, "390 mobile outage isolation dialog zero horizontal overflow");
+  assert.ok(oob390.okH >= 44, `390 mobile outage isolation confirm button >=44px (got ${oob390.okH})`);
+  assert.ok(oob390.chkRowH >= 44, `390 mobile outage isolation checkbox label >=44px (got ${oob390.chkRowH})`);
+});
+
+test("Lagging banner distinguishes lagging, unsynced (lag=-1), and unreachable states in ZH and EN", async (t) => {
+  // 1. Measured lag > threshold (?ha=lagging): shows lag seconds and server threshold, no outdated 1-5s/WAL copy.
+  const pZh = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=lagging&clean#/devices/connect");
+  await pZh.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const zhText = await pZh.locator("#dev-top-alert").textContent();
+  assert.match(zhText, /210s/);
+  assert.match(zhText, /180s/);
+  assert.equal(/1[–-]5s|\bWAL\b/.test(zhText), false, `ZH lagging banner leaked outdated copy: ${zhText}`);
+
+  const pEn = await open(t, { width: 1440, height: 900, lang: "en", theme: "dark" }, "?ha=lagging&clean#/devices/connect");
+  await pEn.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const enText = await pEn.locator("#dev-top-alert").textContent();
+  assert.match(enText, /210s/);
+  assert.match(enText, /180s/);
+  assert.equal(/1[–-]5s|\bWAL\b/.test(enText), false, `EN lagging banner leaked outdated copy: ${enText}`);
+  assert.equal(/[\u4e00-\u9fff]/.test(enText), false, `EN lagging banner leaked CJK: ${enText}`);
+
+  // 2. Reachable but unsynced (?ha=unsynced, synced=false, sync_lag_sec=-1): shows unsynced title ONLY, NO false "180s threshold" reason and NO "-1s" copy.
+  const pUnsyncedZh = await open(t, { width: 390, height: 844, mobile: true, lang: "zh", theme: "light" }, "?ha=unsynced&clean#/devices/connect");
+  await pUnsyncedZh.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const unsyncedZh = await pUnsyncedZh.evaluate(() => ({
+    title: document.querySelector("#dev-top-alert .ha-ta-title")?.textContent || "",
+    reasonCount: document.querySelectorAll("#dev-top-alert .ha-ta-reason").length,
+    alertText: document.querySelector("#dev-top-alert")?.textContent || "",
+    cardText: document.querySelector("#ha-connect-card")?.textContent || "",
+    overflowX: document.documentElement.scrollWidth > window.innerWidth,
+  }));
+  assert.match(unsyncedZh.title, /尚未完成同步/);
+  assert.equal(unsyncedZh.reasonCount, 0, `ZH unsynced banner must not render threshold reason: ${unsyncedZh.alertText}`);
+  assert.equal(/180s|阈值|-1s/.test(unsyncedZh.alertText), false, `ZH unsynced banner falsely claimed threshold or -1s: ${unsyncedZh.alertText}`);
+  assert.equal(/-1s/.test(unsyncedZh.cardText), false, `ZH unsynced card leaked -1s: ${unsyncedZh.cardText}`);
+  assert.match(unsyncedZh.cardText, /尚未同步/);
+  assert.equal(unsyncedZh.overflowX, false, "390 mobile unsynced view zero horizontal overflow");
+  // Clicking "Sync & recheck" on unsynced clears banner and marks synced=true in Demo.
+  await pUnsyncedZh.locator('#dev-top-alert [data-ha-act="health-check"]').click();
+  await pUnsyncedZh.locator("#dev-top-alert").waitFor({ state: "hidden" });
+  const unsyncedZhAfter = await pUnsyncedZh.evaluate(() => ({
+    synced: window.__duomuDemoHA?.warm_standbys?.[0]?.synced,
+    subline: document.querySelector("#ha-warm-row .ha-subline")?.textContent || "",
+  }));
+  assert.equal(unsyncedZhAfter.synced, true, "ZH unsynced catchup must set synced=true");
+  assert.match(unsyncedZhAfter.subline, /同步 1s 前/, `ZH unsynced subline must show synced after catchup: ${unsyncedZhAfter.subline}`);
+  assert.equal(/尚未同步/.test(unsyncedZhAfter.subline), false, `ZH unsynced subline must clear after catchup: ${unsyncedZhAfter.subline}`);
+
+  const pUnsyncedEn = await open(t, { width: 960, height: 900, lang: "en", theme: "dark" }, "?ha=unsynced&clean#/devices/connect");
+  await pUnsyncedEn.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const unsyncedEn = await pUnsyncedEn.evaluate(() => ({
+    title: document.querySelector("#dev-top-alert .ha-ta-title")?.textContent || "",
+    reasonCount: document.querySelectorAll("#dev-top-alert .ha-ta-reason").length,
+    alertText: document.querySelector("#dev-top-alert")?.textContent || "",
+    cardText: document.querySelector("#ha-connect-card")?.textContent || "",
+  }));
+  assert.match(unsyncedEn.title, /not synced yet/i);
+  assert.equal(unsyncedEn.reasonCount, 0, `EN unsynced banner must not render threshold reason: ${unsyncedEn.alertText}`);
+  assert.equal(/180s|threshold|-1s/i.test(unsyncedEn.alertText), false, `EN unsynced banner falsely claimed threshold or -1s: ${unsyncedEn.alertText}`);
+  assert.equal(/-1s/.test(unsyncedEn.cardText), false, `EN unsynced card leaked -1s: ${unsyncedEn.cardText}`);
+  assert.match(unsyncedEn.cardText, /Not synced yet/);
+  assert.equal(/[\u4e00-\u9fff]/.test(unsyncedEn.alertText + unsyncedEn.cardText), false, "EN unsynced view must have 0 CJK chars");
+  await pUnsyncedEn.locator('#dev-top-alert [data-ha-act="health-check"]').click();
+  await pUnsyncedEn.locator("#dev-top-alert").waitFor({ state: "hidden" });
+  const unsyncedEnAfter = await pUnsyncedEn.evaluate(() => ({
+    synced: window.__duomuDemoHA?.warm_standbys?.[0]?.synced,
+    subline: document.querySelector("#ha-warm-row .ha-subline")?.textContent || "",
+  }));
+  assert.equal(unsyncedEnAfter.synced, true, "EN unsynced catchup must set synced=true");
+  assert.match(unsyncedEnAfter.subline, /Synced 1s ago/, `EN unsynced subline must show synced after catchup: ${unsyncedEnAfter.subline}`);
+  assert.equal(/Not synced yet/i.test(unsyncedEnAfter.subline), false, `EN unsynced subline must clear after catchup: ${unsyncedEnAfter.subline}`);
+
+  // 3. Unreachable (?ha=unreachable): shows unreachable title + probe-failed reason, no threshold claim; catchup returns healthy.
+  const pUnreachZh = await open(t, { width: 1440, height: 900, lang: "zh", theme: "light" }, "?ha=unreachable&clean#/devices/connect");
+  await pUnreachZh.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const unreachZh = await pUnreachZh.evaluate(() => ({
+    title: document.querySelector("#dev-top-alert .ha-ta-title")?.textContent || "",
+    reason: document.querySelector("#dev-top-alert .ha-ta-reason")?.textContent || "",
+  }));
+  assert.match(unreachZh.title, /不可达/);
+  assert.match(unreachZh.reason, /探测失败/);
+  assert.equal(/180s|阈值/.test(unreachZh.reason), false);
+  await pUnreachZh.locator('#dev-top-alert [data-ha-act="health-check"]').click();
+  await pUnreachZh.locator("#dev-top-alert").waitFor({ state: "hidden" });
+  const unreachZhAfter = await pUnreachZh.evaluate(() => ({
+    reachable: window.__duomuDemoHA?.warm_standbys?.[0]?.reachable,
+    synced: window.__duomuDemoHA?.warm_standbys?.[0]?.synced,
+    subline: document.querySelector("#ha-warm-row .ha-subline")?.textContent || "",
+  }));
+  assert.equal(unreachZhAfter.reachable, true);
+  assert.equal(unreachZhAfter.synced, true);
+  assert.match(unreachZhAfter.subline, /同步 1s 前/, `ZH unreachable subline must show synced after catchup: ${unreachZhAfter.subline}`);
+  assert.equal(/不可达|尚未同步/.test(unreachZhAfter.subline), false, `ZH unreachable subline must clear after catchup: ${unreachZhAfter.subline}`);
+
+  const pUnreachEn = await open(t, { width: 1440, height: 900, lang: "en", theme: "dark" }, "?ha=unreachable&clean#/devices/connect");
+  await pUnreachEn.locator("#dev-top-alert:not([hidden])").waitFor({ state: "visible" });
+  const unreachEn = await pUnreachEn.evaluate(() => ({
+    title: document.querySelector("#dev-top-alert .ha-ta-title")?.textContent || "",
+    reason: document.querySelector("#dev-top-alert .ha-ta-reason")?.textContent || "",
+  }));
+  assert.match(unreachEn.title, /unreachable/i);
+  assert.match(unreachEn.reason, /probe failed/i);
+  assert.equal(/180s|threshold/i.test(unreachEn.reason), false);
+  assert.equal(/[\u4e00-\u9fff]/.test(unreachEn.title + unreachEn.reason), false, "EN unreachable banner must have 0 CJK chars");
+  await pUnreachEn.locator('#dev-top-alert [data-ha-act="health-check"]').click();
+  await pUnreachEn.locator("#dev-top-alert").waitFor({ state: "hidden" });
+  const unreachEnAfter = await pUnreachEn.evaluate(() => ({
+    reachable: window.__duomuDemoHA?.warm_standbys?.[0]?.reachable,
+    synced: window.__duomuDemoHA?.warm_standbys?.[0]?.synced,
+    subline: document.querySelector("#ha-warm-row .ha-subline")?.textContent || "",
+  }));
+  assert.equal(unreachEnAfter.reachable, true);
+  assert.equal(unreachEnAfter.synced, true);
+  assert.match(unreachEnAfter.subline, /Synced 1s ago/, `EN unreachable subline must show synced after catchup: ${unreachEnAfter.subline}`);
+  assert.equal(/Unreachable|Not synced yet/i.test(unreachEnAfter.subline), false, `EN unreachable subline must clear after catchup: ${unreachEnAfter.subline}`);
+});

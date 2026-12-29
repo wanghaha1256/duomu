@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,7 +70,8 @@ const serveUsageHeader = "usage: duomu [serve] [flags]          run the hub\n" +
 	"       duomu reply|say|spawn|send|report|subscribe|stop|answer|show|context|list|search|task|timer|watch|thread|hook|ext|wb|kb|worktree|command-family|ledger|help …\n" +
 	"       duomu topic ls|mv|set …                 list, merge, or reclassify topics (use duomu topic --help)\n" +
 	"       duomu command-family ls|rm <lark-cli:<family>>  list/revoke granted lark-cli command families\n" +
-	"       duomu outbox-gc --instance ID --legacy-writers-stopped  reclaim an ended worker's empty outbox offline\n\n"
+	"       duomu outbox-gc --instance ID --legacy-writers-stopped  reclaim an ended worker's empty outbox offline\n" +
+	"       duomu uploads-gc [--dry-run | --apply] [--grace 24h] [--max-bytes 2GiB] [--local] [--json]  estimate or reclaim unreferenced/over-cap hub uploads\n\n"
 
 func serve() {
 	home, _ := os.UserHomeDir()
@@ -78,6 +80,11 @@ func serve() {
 	token := flag.String("token", duomuEnv("TOKEN"), "access token (default: generated and stored in ~/.duomu/token)")
 	publicURL := flag.String("url", duomuEnv("URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	wbDomain := flag.String("wb-domain", duomuEnv("WB_DOMAIN"), "workbench modules kept by the hub open at <proxy host>.<this domain>, e.g. wb.example.com (same site as Duomu; default: off)")
+	standby := flag.Bool("standby", duomuEnv("STANDBY") == "1", "run this hub in warm standby mode (stays passive until promoted)")
+	primaryURL := flag.String("primary", duomuEnv("PRIMARY"), "primary hub URL to replicate from when running with --standby")
+	advertiseURL := flag.String("advertise", duomuEnv("ADVERTISE"), "public URL advertised by this standby hub")
+	haToken := flag.String("ha-token", duomuEnv("HA_TOKEN"), "dedicated HA peer token (separate from master access token; default: ~/.duomu/ha_token)")
+	leaseURL := flag.String("lease-url", duomuEnv("HA_LEASE_URL"), "optional exclusive HA lease arbiter URL for split-brain-safe automatic failover")
 	ephemeral := flag.Bool("ephemeral", duomuEnv("EPHEMERAL") == "1" || ephemeralHome(collieDir()),
 		"close the Router and workers this hub started when it exits (default: on when DUOMU_HOME is under the temp dir; a production hub keeps them across restarts)")
 	flag.Usage = func() {
@@ -120,6 +127,7 @@ func serve() {
 	if err != nil {
 		log.Fatalf("open %s: %v", dir, err)
 	}
+	defer sup.releaseHubLiveLock()
 	srv.setSuper(sup)
 	srv.startSessionSearchIndexer()
 	srv.ext = newExtHost(srv, sup, dir)
@@ -127,6 +135,19 @@ func serve() {
 	sup.wb.refreshIndex()
 	srv.auths = newAuth(sup.db, *token)
 	srv.auths.onRevoke = srv.revokeDevice
+	srv.dataDir = dir
+	if *haToken == "" {
+		*haToken = loadOrCreateToken(filepath.Join(dir, "ha_token"), "")
+	} else {
+		_ = os.WriteFile(filepath.Join(dir, "ha_token"), []byte(strings.TrimSpace(*haToken)+"\n"), 0o600)
+	}
+	srv.ha = newHAManager(srv, sup.db, dir, HAOptions{
+		Standby:      *standby,
+		PrimaryURL:   *primaryURL,
+		AdvertiseURL: *advertiseURL,
+		PeerToken:    strings.TrimSpace(*haToken),
+		LeaseURL:     strings.TrimSpace(*leaseURL),
+	})
 	srv.kbPlacement, err = newKBPlacement(srv, dir)
 	if err != nil {
 		log.Fatalf("knowledge-base placement: %v", err)
@@ -150,11 +171,32 @@ func serve() {
 	defer stop()
 	go maintainCodexCache(ctx)
 	go runReportOutboxWith(ctx, sup.isolatedWorkerLiveness)
-	go sup.Run(ctx)
-	go srv.kbPlacement.run(ctx)
-	go srv.ext.Run(ctx)
-	go srv.watchEndings(ctx)
-	go srv.watchAutoArchive(ctx)
+	go srv.ha.Run(ctx)
+	srv.setHARuntimeFactory(ctx, func(rctx context.Context) {
+		var wg sync.WaitGroup
+		launch := func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fn()
+			}()
+		}
+		if sp := srv.sup; sp != nil {
+			launch(func() { sp.Run(rctx) })
+		}
+		if srv.kbPlacement != nil {
+			launch(func() { srv.kbPlacement.run(rctx) })
+		}
+		if srv.ext != nil {
+			launch(func() { srv.ext.Run(rctx) })
+		}
+		launch(func() { srv.watchEndings(rctx) })
+		launch(func() { srv.watchAutoArchive(rctx) })
+		wg.Wait()
+	})
+	if srv.ha.ShouldRunActiveRuntime() {
+		srv.startActiveRuntime()
+	}
 	srv.sysmon = startSysmon(ctx, home)
 	srv.sysmon.enableMemSnapshots(dir, "hub")
 	if mh, err := startMetricsHub(ctx, srv, dir); err != nil {

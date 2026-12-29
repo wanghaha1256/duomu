@@ -140,6 +140,11 @@ func (sp *Super) deliveryPromptWithNonce(target, bin string, list []*Trigger, la
 }
 
 func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lark larkDelivery, fresh bool, words int, nonce string, tail coldDeliveryTail) string {
+	text, _ := sp.buildDeliveryPromptWithTail(target, bin, list, lark, fresh, words, nonce, tail)
+	return text
+}
+
+func (sp *Super) buildDeliveryPromptWithTail(target, bin string, list []*Trigger, lark larkDelivery, fresh bool, words int, nonce string, tail coldDeliveryTail) (string, *AutoRecallMeta) {
 	bin = shellQuote(bin)
 	topics := sp.deliveryTopics(target, list)
 	var b strings.Builder
@@ -247,6 +252,20 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 	if coalescedWatch {
 		fmt.Fprintf(&b, "\n以上 %d 条事件来自同一会话与同一规则，请合并为一条回复或草稿，并统一使用 `--re %s`（本轮共享一次回复上限，不得逐条分别回复）。\n", len(list), anchorID)
 	}
+	var recallMeta *AutoRecallMeta
+	if target == routerName && lark.mode == "" && !hasNonLarkExtTrigger(list) {
+		if resolved, queryText, conflicted, ok := sp.deliveryResolvedScopeContext(list, topics); ok {
+			if instBlock := formatProjectInstructionsBlockResolved(resolved); instBlock != "" {
+				b.WriteByte('\n')
+				b.WriteString(instBlock)
+			}
+			var recallBlock string
+			if recallBlock, recallMeta = sp.buildAutoRecallBlockResolved(resolved, queryText, conflicted); recallBlock != "" {
+				b.WriteByte('\n')
+				b.WriteString(recallBlock)
+			}
+		}
+	}
 	if target == routerName {
 		if coalescedWatch {
 			fmt.Fprintf(&b, "\n%s Reply once for this coalesced watch turn using the single `--re %s` command above. In ordinary Duomu chat, use `%s reply` only for an answer, verified result or decision the human needs. Usually ≤%d characters.", routerReplyGuidance, anchorID, bin, words)
@@ -255,7 +274,7 @@ func (sp *Super) deliveryPromptWithTail(target, bin string, list []*Trigger, lar
 		}
 	}
 
-	return b.String()
+	return b.String(), recallMeta
 }
 
 const (
@@ -557,6 +576,7 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 		}
 	}
 	var text string
+	var pendingRecall *AutoRecallMeta
 	var ok bool
 	if private {
 		text, _, ok = sp.prepareWBAskDelivery(pane, list[0])
@@ -606,12 +626,22 @@ func (sp *Super) deliverWithCompact(ctx context.Context, target string, list []*
 				}
 			}
 		}
-		text = sp.deliveryPromptWithTail(target, sp.promptBin(machine), list, lark, fresh, words, nonce, tail)
+		text, pendingRecall = sp.buildDeliveryPromptWithTail(target, sp.promptBin(machine), list, lark, fresh, words, nonce, tail)
 		if lark.mode == "" && machine != "" && hasNonLarkExtTrigger(list) {
 			text = sp.s.localizeUploadsFrom(ctx, "", machine, text)
 		}
 		if !sp.recheckWatchDeliveryBeforePrompt(target, list) {
 			return
+		}
+		if target == routerName {
+			sp.mu.Lock()
+			attemptAt := list[0].Deliveries[routerName].At
+			if !sp.stageRouterRecallLocked(list, pane, attemptAt, pendingRecall) {
+				sp.finishDeliveryUnreachedLocked(target, list)
+				sp.mu.Unlock()
+				return
+			}
+			sp.mu.Unlock()
 		}
 	}
 	if workerRetry {

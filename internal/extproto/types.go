@@ -32,9 +32,10 @@ const (
 	MLogout         = "connector.logout"
 	MArchiveChanges = "connector.archive.changes"
 	MActionsDo      = "connector.actions.do"
-	MHeaderStatus   = "connector.header_status"
-	MChannelSend    = "channel.send"
-	MInboxRecent    = "connector.inbox.recent"
+	MHeaderStatus      = "connector.header_status"
+	MChannelSend       = "channel.send"
+	MChannelSendStatus = "channel.send_status"
+	MInboxRecent       = "connector.inbox.recent"
 	MInboxMedia     = "connector.inbox.media"
 	MInboxAction    = "connector.inbox.action"
 )
@@ -259,6 +260,9 @@ type Message struct {
 	// ChatTags: what the chat is besides its kind, for the 收件箱 rules
 	// (x-hide "tag:<tag>"), e.g. a group a project tool opened for one issue.
 	ChatTags []string `json:"chat_tags,omitempty"`
+	// ChatLink: a whitelisted project/issue link from the group's description
+	// (e.g. a Meego story or issue URL), carried as read-only request material.
+	ChatLink string `json:"chat_link,omitempty"`
 	// ChatAvatar: the chat's picture, an https address on one of the
 	// manifest's permissions.network hosts; Duomu fetches and keeps it.
 	ChatAvatar string `json:"chat_avatar,omitempty"`
@@ -475,6 +479,22 @@ type SendResult struct {
 	Deferred  bool   `json:"deferred,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 }
+
+// SendStatusRequest queries an extension's persisted receipt for Ref without
+// claiming the ref or performing any outbound send.
+type SendStatusRequest struct {
+	Contribution string `json:"contribution,omitempty"`
+	Ref          string `json:"ref"`
+}
+
+// SendStatusResult is channel.send_status's strictly read-only answer.
+type SendStatusResult struct {
+	State     string `json:"state"` // sent | pending | uncertain | not_found
+	MessageID string `json:"message_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+const SendStatusNotFound = "not_found"
 
 // Delivery is the channel.delivery receipt: what became of a send.
 type Delivery struct {

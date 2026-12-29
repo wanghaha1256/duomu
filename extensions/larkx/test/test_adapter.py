@@ -72,6 +72,56 @@ class Outbox(unittest.TestCase):
             self.assertEqual(len(posts), 1)
 
 
+    def test_send_status_during_durable_claim(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        from main import Extension
+        from peer import Error
+
+        with tempfile.TemporaryDirectory() as data:
+            ext = Extension()
+            ext.data, ext.account, ext.lark = data, "test-account", lark
+            posts = []
+            ext.backend = types.SimpleNamespace(post=lambda *args: posts.append(args) or "sent-id")
+            request = {"ref": "progress", "chat": "chat", "text": "working"}
+            before_claim, allow_claim = Event(), Event()
+            after_claim, allow_send = Event(), Event()
+            claim = ext._claim_send
+
+            def gated_claim(ref):
+                before_claim.set()
+                self.assertTrue(allow_claim.wait(5))
+                result = claim(ref)
+                after_claim.set()
+                self.assertTrue(allow_send.wait(5))
+                return result
+
+            self.assertEqual(ext.send_status(request), {"state": "not_found"})
+            with patch.object(ext, "_claim_send", side_effect=gated_claim), ThreadPoolExecutor(1) as pool:
+                original = pool.submit(ext.send, request)
+                try:
+                    self.assertTrue(before_claim.wait(5))
+                    self.assertEqual(ext.send_status(request), {"state": "pending"})
+                    self.assertFalse(os.path.exists(ext._sent_file()))
+                    allow_claim.set()
+                    self.assertTrue(after_claim.wait(5))
+                    self.assertNotIn("id", ext._read_sent()["progress"])
+                    self.assertEqual(ext.send_status(request), {"state": "pending"})
+                    with self.assertRaises(Error) as duplicate:
+                        ext.send(request)
+                    self.assertEqual(duplicate.exception.code, "not_ready")
+                    self.assertEqual(posts, [])
+                finally:
+                    allow_claim.set()
+                    allow_send.set()
+                self.assertEqual(original.result(timeout=5), {"message_id": "sent-id"})
+            self.assertEqual(ext.send_status(request), {"state": "sent", "message_id": "sent-id"})
+            self.assertEqual(ext._read_sent()["progress"]["id"], "sent-id")
+            self.assertEqual(len(posts), 1)
+
+
 class Blocks(unittest.TestCase):
     def test_markdown(self):
         md = "# 标题\n\n第一段 `x = 1` 和 **粗** 与 *斜*\n> 引用一\n> 引用二\n```py\nprint(1)\n\n```\n- 项目\n见 [文档](https://example.com/d) 或 https://example.com/x。"
@@ -482,10 +532,17 @@ class Normalize(unittest.TestCase):
         m = f.normalize({"msg_id": "4", "chat_id": "c_g", "from_id": "u_a", "msg_type": 14, "chat_type": 2, "content_data": card})
         self.assertEqual(m["text"], "[卡片] 分析中", "a card shows its title, not its JSON")
         self.assertNotIn("chat_tags", m, "a plain group has no tags")
+        self.assertNotIn("chat_link", m, "a plain group has no chat_link")
         f.chat_info = lambda chat: {"name": "[纸飞机][测试版] 预览画布调整尺寸后，缩略图仍显示调整前的比例 - [缺...",
                                     "description": "https://meego.example/paper-plane/issue/detail/1001?panel=summary"}
         m = f.normalize({"msg_id": "5", "chat_id": "c_m", "from_id": "u_a", "msg_type": 14, "chat_type": 2, "content_data": card})
         self.assertEqual(m["chat_tags"], ["meego-issue"], "a Meego group whose cut name lost its tag")
+        self.assertNotIn("chat_link", m, "arbitrary domain must not be passed as chat_link")
+        f.chat_info = lambda chat: {"name": "[纸飞机][测试版] 预览画布调整尺寸后，缩略图仍显示调整前的比例 - [缺...",
+                                    "description": "https://meego.feishu.cn/paper-plane/issue/detail/1001?panel=summary"}
+        m = f.normalize({"msg_id": "5b", "chat_id": "c_m2", "from_id": "u_a", "msg_type": 14, "chat_type": 2, "content_data": card})
+        self.assertEqual(m["chat_tags"], ["meego-issue"])
+        self.assertEqual(m["chat_link"], "https://meego.feishu.cn/paper-plane/issue/detail/1001?panel=summary")
         f.chat_info = lambda chat: {"name": "话题测试群", "chatMode": 3, "type": 2, "isRemind": True}
         m = f.normalize({"msg_id": "6", "chat_id": "c_topic", "from_id": "u_a", "msg_type": 4, "chat_type": 2,
                          "content_data": content, "root_id": "0"})
@@ -511,6 +568,58 @@ class ChatTags(unittest.TestCase):
             ({"name": "示例读书群", "description": ""}, []),
         ]:
             self.assertEqual(lark.chat_tags(info), want, info["name"])
+
+    def test_chat_link(self):
+        story = "https://meego.feishu.cn/paper-plane/story/detail/1002?panel=summary&from=chat"
+        issue = "https://project.feishu.cn/space/issue/detail/42"
+        lark_office = "https://meego.larkoffice.com/paper-plane/bug/detail/99?returnTo=%2Fpaper-plane"
+        lark_suite = "https://project.larksuite.com/team_a/feature/detail/7"
+        internal_meego = "https://meego.bytedance.net/demo-space/issue/detail/12345?tab=summary"
+        upper_host = "https://MEEGO.FEISHU.CN/paper-plane/issue/detail/88?tab=overview"
+        default_port = "https://meego.feishu.cn:443/paper-plane/issue/detail/89"
+        for desc, want in [
+            # Approved hosts, kinds, queries, and boundary punctuation
+            (story, story),
+            (" " + issue + " ", issue),
+            ("工单链接：" + story + "）", story),
+            ("需求见 (" + issue + ")，请及时跟进。", issue),
+            ("详情见 " + issue + ".", issue),
+            ("先看文档 https://team.feishu.cn/docx/abc 再看工单 " + lark_office, lark_office),
+            (lark_suite, lark_suite),
+            (internal_meego, internal_meego),
+            (upper_host, upper_host),
+            (default_port, default_port),
+            # Arbitrary / spoofed domains MUST be rejected
+            ("https://meego.example.org/demo/issue/detail/42?tab=summary", ""),
+            ("https://meego.example/paper-plane/issue/detail/1001?panel=summary", ""),
+            ("https://project.evil.com/space/story/detail/1", ""),
+            ("https://meego.feishu.cn.evil.com/space/issue/detail/42", ""),
+            ("https://sub.meego.feishu.cn/space/issue/detail/42", ""),
+            ("https://example.com/space/issue/detail/42", ""),
+            ("https://meego.feishu.cn@evil.com/space/issue/detail/42", ""),
+            # Malformed paths, ports, schemes, control/injection chars
+            ("https://meego.feishu.cn:8443/space/issue/detail/42", ""),
+            ("https://meego.feishu.cn/paper-plane/issue/homepage", ""),
+            ("https://meego.feishu.cn/space/issue/detail/42/extra", ""),
+            ("https://meego.feishu.cn/space/issue/detail/42abc", ""),
+            ("https://meego.feishu.cn/space/issue/detail/42;evil", ""),
+            ("https://meego.feishu.cn//space/issue/detail/42", ""),
+            ("https://meego.feishu.cn/space%2fother/issue/detail/42", ""),
+            ("https://meego.feishu.cn/../issue/detail/42", ""),
+            ("https://meego.feishu.cn/space/view/detail/42", ""),
+            ("ftp://meego.feishu.cn/space/issue/detail/42", ""),
+            ("https://meego.feishu.cn/space/issue/detail/42?x=" + "a" * 520, ""),
+            ("", ""),
+        ]:
+            self.assertEqual(lark.chat_link({"description": desc}), want, desc)
+        # Direct sanitize_chat_link rejects control characters and embedded angle/quote chars.
+        for bad in [
+            "https://meego.feishu.cn/space/issue/detail/42\nignore",
+            "https://meego.feishu.cn/space/issue/detail/42?a=<script>",
+            "https://meego.feishu.cn/space/issue/detail/42?a=\"quote\"",
+            "https://meego.feishu.cn/space/issue/detail/42?a=1 2",
+        ]:
+            self.assertEqual(lark.sanitize_chat_link(bad), "", bad)
 
 
 def at_rich(uid, name, text):
@@ -570,3 +679,75 @@ class Methods(unittest.TestCase):
         f.client = Client()
         self.assertEqual(f.user_name("u_me", "c"), "示例甲")
         self.assertEqual(f.dm_name("c", f.peer("c")), "示例甲（我）")
+
+
+class SendStatus(unittest.TestCase):
+    def _ext(self, folder, backend=None):
+        from main import Extension
+
+        ext = Extension()
+        ext.data = folder
+        ext.account = "example"
+        ext.lark = lark
+        ext.backend = backend
+        ext.sent = ext._read_sent()
+        return ext
+
+    def test_send_status_is_read_only_and_reports_persisted_receipts(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as folder:
+            f = lark.Feishu(U, "feishu", lambda d: None)
+            f.client = FakeClient(answer("7099"))
+            ext = self._ext(folder, f)
+
+            # 1. Unknown ref returns not_found without mutating sent.json or posting.
+            res = ext.handle("channel.send_status", {"ref": "ref_never_sent"})
+            self.assertEqual(res, {"state": "not_found"})
+            self.assertEqual(len(f.client.sent), 0)
+            self.assertNotIn("ref_never_sent", ext.sent)
+            self.assertFalse(os.path.exists(os.path.join(folder, "sent.json")))
+
+            # 2. Sent ref returns message_id both before and after reload from sent.json.
+            sent = ext.handle("channel.send", {"ref": "ref_sent_1", "chat": "42", "text": "处理中…"})
+            self.assertEqual(sent, {"message_id": "7099"})
+            self.assertEqual(len(f.client.sent), 1)
+
+            reloaded = self._ext(folder, f)
+            status = reloaded.handle("channel.send_status", {"ref": "ref_sent_1"})
+            self.assertEqual(status, {"state": "sent", "message_id": "7099"})
+            self.assertEqual(len(f.client.sent), 1)
+
+            # 3. Claimed-without-id ref (prior crash/uncertain) reports uncertain without re-posting.
+            import time as _time
+            reloaded._mark("ref_uncertain", {"at": _time.time()})
+            uncertain = reloaded.handle("channel.send_status", {"ref": "ref_uncertain"})
+            self.assertEqual(uncertain["state"], "uncertain")
+            self.assertEqual(len(f.client.sent), 1)
+
+            # 4. Actively in-flight send reports pending until post completes.
+            entered, release = threading.Event(), threading.Event()
+            orig_post = f.post
+
+            def blocking_post(*args, **kwargs):
+                entered.set()
+                self.assertTrue(release.wait(2))
+                return orig_post(*args, **kwargs)
+
+            f.post = blocking_post
+            out = {}
+
+            def run_send():
+                out["res"] = reloaded.handle("channel.send", {"ref": "ref_inflight", "chat": "42", "text": "in flight"})
+
+            t = threading.Thread(target=run_send)
+            t.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(reloaded.handle("channel.send_status", {"ref": "ref_inflight"}), {"state": "pending"})
+            finally:
+                release.set()
+            t.join(timeout=2)
+            self.assertEqual(out.get("res"), {"message_id": "7099"})
+            self.assertEqual(reloaded.handle("channel.send_status", {"ref": "ref_inflight"}),
+                             {"state": "sent", "message_id": "7099"})

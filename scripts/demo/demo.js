@@ -251,7 +251,21 @@
     entry("collie", "结论：分页重复源于同一秒内记录的排序不稳定。\n用订单 ID 作为第二排序键后，200 轮基线测试通过。", { at: ago(8) }),
     entry("event", "release-notes 回报：CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项。", { tone: "done", ref: "release-notes", at: ago(6), report_source: { title: "整理 v1.4 发布说明", agent: "Claude Code", machine: "macbook", worker: "release-notes", created_at: ago(14), pane_id: "w6:p1@macbook" } }),
     entry("collie", "发布说明写好了：6 条改动，其中 **配置项改名** 和 **Node 22 起步** 需要在升级说明里提醒。要我直接开 PR 吗？升级指南放在团队文档（https://docs.example.com/shop-web/upgrade-guide-v1-4#node-22，第 2 节）。详见 ~/code/shop-web/CHANGELOG.md\n\n顺带附上首页明暗主题验收宽截图与架构图：~/code/shop-web/docs/preview-dark.png 、~/code/shop-web/docs/preview-light.png 、~/code/shop-web/docs/architecture.svg\n\n分页测试那边还在跑，初步看是按 `created_at` 排序时同一秒内的订单顺序不稳定。首屏慢的事等它跑完我再派人看。", { at: ago(5.5), re: { worker: "release-notes", who: "release-notes", text: "根据 v1.3..main 的提交写 v1.4 发布说明" }, options: ["直接开 PR", "我先看一眼改动", "先不用"] }),
-    entry("collie", "**fix-flaky-test** 找到根因了：同一秒创建的订单只按 `created_at` 排序，顺序不稳定。已在 `~/code/shop-api/internal/orders/list.go:362-385` 补上 `id DESC` 作为第二排序键：\n\n```go\nconst listSQL = `\n\tSELECT id, user_id, status, total_cents, created_at\n\tFROM orders\n\tWHERE user_id = $1\n\tORDER BY created_at DESC, id DESC\n\tLIMIT $2 OFFSET $3`\n```\n\n200 轮压测对比图表：`~/code/shop-api/bench-pagination.html`，全接口压测与索引复盘长报告已整理到 `~/code/shop-api/docs/perf-audit-v1.4.md`（含 8 列宽表，支持顶栏下载、复制原文或新标签宽屏阅读），压测看板见 `https://metrics.example.com/shop-api/run-1020`，暗色首屏基准图见 `~/code/shop-web/docs/preview-dark.png`。\n\n另外冷备归档路径 `hdfs://warehouse.example/demo/shop_orders/dt=2026-11-20`、`/api/orders` 路由签名与本地复现命令 `go test -count=1 ./...` 均保持不变；顺带扫到已取消（`cancelled`）的订单目前仍计入列表页眉的 `total_count`，不确定前端是不是故意这样展示的，你空了看一眼。", { at: ago(2.5), check: true }),
+    entry("collie", "**fix-flaky-test** 找到根因了：同一秒创建的订单只按 `created_at` 排序，顺序不稳定。已在 `~/code/shop-api/internal/orders/list.go:362-385` 补上 `id DESC` 作为第二排序键：\n\n```go\nconst listSQL = `\n\tSELECT id, user_id, status, total_cents, created_at\n\tFROM orders\n\tWHERE user_id = $1\n\tORDER BY created_at DESC, id DESC\n\tLIMIT $2 OFFSET $3`\n```\n\n200 轮压测对比图表：`~/code/shop-api/bench-pagination.html`，全接口压测与索引复盘长报告已整理到 `~/code/shop-api/docs/perf-audit-v1.4.md`（含 8 列宽表，支持顶栏下载、复制原文或新标签宽屏阅读），压测看板见 `https://metrics.example.com/shop-api/run-1020`，暗色首屏基准图见 `~/code/shop-web/docs/preview-dark.png`。\n\n另外冷备归档路径 `hdfs://warehouse.example/demo/shop_orders/dt=2026-11-20`、`/api/orders` 路由签名与本地复现命令 `go test -count=1 ./...` 均保持不变；顺带扫到已取消（`cancelled`）的订单目前仍计入列表页眉的 `total_count`，不确定前端是不是故意这样展示的，你空了看一眼。", {
+      at: ago(2.5),
+      check: true,
+      auto_recall: {
+        project: "shop-api",
+        scope: "topic:订单分页与发布",
+        strict: true,
+        mode: "direct",
+        cite_label: "小档案 · shop-api",
+        excerpt: "订单分页固定使用 created_at DESC, id DESC 双键排序；提交前运行 go test -count=1 ./...。",
+        hits: [
+          { path: "notes/shop-api.md", title: "shop-api", kind: "direct", project: "shop-api", snippet: "订单分页固定使用 created_at DESC, id DESC 双键排序；提交前运行 go test -count=1 ./...。" },
+        ],
+      },
+    }),
     entry("collie", "v1.4.1 已上线，修复移动端文件预览。\n灰度与全量验收已通过，升级说明已同步。<oai-mem-citation>[memory:notes/release-checklist.md#L42-L56]</oai-mem-citation>\n\n<oai-mem-citation>\n<citation_entries>\nnotes/shop-api.md:2-3|note=[订单接口沿用稳定排序约定；回归时使用既有测试数据库流程。]\n</citation_entries>\n<rollout_ids>\n019c6e27-e55b-73d1-87d8-4e01f1f75043\n</rollout_ids>\n</oai-mem-citation>", { at: ago(1) }),
   ];
   // ?auto-pick adds stable scheduled + fired examples for screenshots and the
@@ -569,11 +583,119 @@
       return { ...topic, state: pendingIDs.length ? "pending" : "doing", pending_ids: pendingIDs };
     });
   };
+  const demoProjectScopes = new Map([
+    ["project:shop-api", {
+      key: "project:shop-api", kind: "project", name: "shop-api", project: "shop-api",
+      cwd: "~/code/shop-api",
+      instructions: "订单分页必须使用 created_at DESC, id DESC 稳定排序；提交前运行 go test -race ./...。",
+      strict_project_scope: true,
+      updated_at: ago(30),
+    }],
+    ["project:shop-web", {
+      key: "project:shop-web", kind: "project", name: "shop-web", project: "shop-web",
+      cwd: "~/code/shop-web",
+      instructions: "样式统一使用 CSS design token；变更前检查明暗主题对比度。",
+      strict_project_scope: false,
+      updated_at: ago(50),
+    }],
+    ["topic:订单分页与发布", {
+      key: "topic:订单分页与发布", kind: "topic", name: "订单分页与发布", project: "shop-api",
+      cwd: "",
+      instructions: "优先验证 200 轮分页稳定性，再起草发布说明。",
+      strict_project_scope: null,
+      updated_at: ago(12),
+    }],
+    ["topic:首页性能优化", {
+      key: "topic:首页性能优化", kind: "topic", name: "首页性能优化", project: "shop-web",
+      cwd: "",
+      instructions: "",
+      strict_project_scope: null,
+      updated_at: ago(20),
+    }],
+  ]);
+  const demoProjectNotes = new Map([
+    ["shop-api", "# shop-api\n- 订单分页固定使用 created_at DESC, id DESC 双键排序。\n- 迁移脚本需支持空库一路升到最新。\n- 本地回归命令：go test -count=1 ./...\n"],
+    ["shop-web", "# shop-web\n- 前端要求 Node 22 起步，首页优先优化 LCP 与首屏字体加载。\n"],
+  ]);
+  const demoStrictProjects = () => [...demoProjectScopes.values()]
+    .filter((c) => c.kind === "project" && c.strict_project_scope === true)
+    .map((c) => c.name);
+  const demoEntryProject = (e) => {
+    if (e?.topic) {
+      const tc = demoProjectScopes.get("topic:" + String(e.topic).toLowerCase());
+      if (tc?.project) return tc.project;
+    }
+    const txt = String(e?.text || "");
+    if (txt.includes("shop-api") || txt.includes("订单")) return "shop-api";
+    if (txt.includes("shop-web") || txt.includes("首页")) return "shop-web";
+    return "";
+  };
+  const demoWorkerProject = (w) => {
+    const cwd = String(w?.cwd || "");
+    if (cwd.includes("shop-api")) return "shop-api";
+    if (cwd.includes("shop-web")) return "shop-web";
+    if (w?.name === "fix-flaky-test") return "shop-api";
+    if (w?.name === "release-notes") return "shop-web";
+    return "";
+  };
+  const demoProjectScopesPayload = () => {
+    const knownProjects = new Map([["shop-api", "~/code/shop-api"], ["shop-web", "~/code/shop-web"]]);
+    for (const c of demoProjectScopes.values()) {
+      if (c.kind === "project") knownProjects.set(c.name, c.cwd || knownProjects.get(c.name) || "");
+      else if (c.project && !knownProjects.has(c.project)) knownProjects.set(c.project, "");
+    }
+    const projects = [...knownProjects.entries()].map(([name, dfltCwd]) => {
+      const key = "project:" + name.toLowerCase();
+      const cfg = demoProjectScopes.get(key) || null;
+      const noteText = demoProjectNotes.get(name) || "";
+      const noteBytes = new TextEncoder().encode(noteText).length;
+      const mode = !noteBytes ? "missing" : noteBytes <= 1536 ? "direct" : noteBytes <= 2048 ? "direct_truncated" : "fts_only";
+      return {
+        key, kind: "project", name, project: name, cwd: cfg?.cwd || dfltCwd,
+        config: cfg,
+        effective: {
+          key, kind: "project", name, project: name,
+          cwd: cfg?.cwd || dfltCwd,
+          instructions: cfg?.instructions || "",
+          instructions_source: cfg?.instructions ? "project" : "",
+          strict_project_scope: !!cfg?.strict_project_scope,
+          strict_source: cfg?.strict_project_scope != null ? "project" : "",
+          has_own_config: !!cfg,
+        },
+        note: {
+          project: name, path: `notes/${name}.md`, exists: noteBytes > 0, size_bytes: noteBytes, mode,
+          preview: noteText ? noteText.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 2).join(" ") : "",
+        },
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    const topics = demoTopics.map((tv) => {
+      const key = "topic:" + tv.name.toLowerCase();
+      const cfg = demoProjectScopes.get(key) || null;
+      const proj = cfg?.project || "";
+      const pcfg = proj ? demoProjectScopes.get("project:" + proj.toLowerCase()) : null;
+      const inst = cfg?.instructions || pcfg?.instructions || "";
+      const strict = cfg?.strict_project_scope != null ? !!cfg.strict_project_scope : !!pcfg?.strict_project_scope;
+      return {
+        key, kind: "topic", name: tv.name, project: proj, cwd: cfg?.cwd || pcfg?.cwd || "", closed: tv.state === "done",
+        config: cfg,
+        effective: {
+          key, kind: "topic", name: tv.name, project: proj, cwd: cfg?.cwd || pcfg?.cwd || "",
+          instructions: inst,
+          instructions_source: cfg?.instructions ? "topic" : (pcfg?.instructions ? "project" : ""),
+          strict_project_scope: strict,
+          strict_source: cfg?.strict_project_scope != null ? "topic" : (pcfg?.strict_project_scope != null ? "project" : ""),
+          has_own_config: !!cfg,
+        },
+      };
+    });
+    return { max_instructions_bytes: 2048, direct_note_max_bytes: 2048, auto_recall_budget_bytes: 1536, projects, topics };
+  };
+
   const sup = () => ({
     router: { alive: true, status: routerStatus, human_turn: routerStatus === "working", pane_id: "w1:p1", kind: "claude", context: 23, used: 230000, window: 1000000, effort: "medium", rotate_at: 70, machine: "macbook", alias: "ccl5", ...demoFailoverView() },
     entries, read: readPosition(), pending: computePending(), other_pending: failoverDemo ? [] : computePending(false, false),
     inbox_pending: failoverDemo ? [] : computeInboxPending(), pinned: failoverDemo ? [] : computePinned(),
-    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title,
+    workers: failoverDemo ? [] : workers, topics: failoverDemo ? [] : topicViews(), strict_projects: demoStrictProjects(), queued: 0, queued_router: 0, paused: false, earlier: !failoverDemo, worker_title: settings.settings.worker_title,
     worker_default: { kind: settings.settings.worker_kind || "claude", machine: settings.settings.worker_machine || "", alias: settings.settings.worker_alias || "", model: settings.settings.worker_model || "" },
     conv_dispatch: {
       larkx: { kind: settings.settings.worker_kind || "claude", machine: "", alias: settings.settings.worker_alias || "", model: settings.settings.worker_model || "" },
@@ -606,9 +728,78 @@
       tool("Read", "internal/orders/list.go", "112 lines"),
       tool("Read", "internal/orders/list_test.go", "86 lines"),
       { kind: "assistant", text: "找到了：`offset` 用的是 `page * size`，但 `page` 从 1 开始，最后一页会和前一页重叠一条。改成 `(page-1) * size`，再加一个跨页不重复的测试。\n\n```go\nfunc ListOrders(page, size int) []Order {\n\treturn db.Order(\"created_at DESC\").Offset((page - 1) * size).Limit(size).FindAll()\n}\n```\n\n| 场景 | page | size | offset |\n| --- | --- | --- | --- |\n| 首页 | 1 | 20 | 0 |\n| 第二页 | 2 | 20 | 20 |\n| 末页 | 5 | 20 | 80 |" },
-      tool("Edit", "internal/orders/list.go", "+3 −1"),
-      tool("Edit", "internal/orders/list_test.go", "+24"),
-      { kind: "assistant", text: "改好了，跑一下测试确认。" },
+      { ...tool("Edit", "internal/orders/list.go", "+3 −1"), tool_files: [{
+        path: "internal/orders/list.go", added: 18, removed: 4,
+        lines: [
+          "@@ -28,16 +28,30 @@ func ListOrders(db *sql.DB, page, size int) ([]Order, error) {",
+          " \tif page < 1 {",
+          " \t\tpage = 1",
+          " \t}",
+          " \tif size <= 0 || size > 100 {",
+          " \t\tsize = 20",
+          " \t}",
+          "-\toffset := page * size",
+          "-\trows, err := db.Query(",
+          "-\t\t`SELECT id, number, status, total_cents, created_at FROM orders ORDER BY created_at DESC LIMIT ? OFFSET ?`,",
+          "-\t\tsize, offset,",
+          "+\toffset := (page - 1) * size",
+          "+\tquery := `",
+          "+\t\tSELECT id, number, status, total_cents, created_at",
+          "+\t\tFROM orders",
+          "+\t\tORDER BY created_at DESC, id DESC",
+          "+\t\tLIMIT ? OFFSET ?",
+          "+\t`",
+          "+\trows, err := db.Query(query, size, offset)",
+          " \tif err != nil {",
+          " \t\treturn nil, fmt.Errorf(\"list orders page=%d size=%d: %w\", page, size, err)",
+          " \t}",
+          " \tdefer rows.Close()",
+          "+",
+          "+\torders := make([]Order, 0, size)",
+          "+\tfor rows.Next() {",
+          "+\t\tvar o Order",
+          "+\t\tif err := rows.Scan(&o.ID, &o.Number, &o.Status, &o.TotalCents, &o.CreatedAt); err != nil {",
+          "+\t\t\treturn nil, err",
+          "+\t\t}",
+          "+\t\torders = append(orders, o)",
+          "+\t}",
+          "+\tif err := rows.Err(); err != nil {",
+          "+\t\treturn nil, err",
+          "+\t}",
+          "+\treturn orders, nil",
+          " }",
+        ],
+      }] },
+      { ...tool("Edit", "internal/orders/list_test.go", "+24"), tool_files: [{
+        path: "internal/orders/list_test.go", added: 24, removed: 0,
+        lines: [
+          "@@ -62,4 +62,28 @@ func TestListOrdersFirstPage(t *testing.T) {",
+          " \tassertOrderCount(t, got, 20)",
+          " }",
+          "+",
+          "+func TestListOrdersNoOverlapAcrossPages(t *testing.T) {",
+          "+\tdb := openTestDB(t)",
+          "+\tseedOrders(t, db, 45)",
+          "+\tseen := make(map[int64]bool)",
+          "+\tfor page := 1; page <= 3; page++ {",
+          "+\t\titems, err := ListOrders(db, page, 20)",
+          "+\t\tif err != nil {",
+          "+\t\t\tt.Fatalf(\"page %d: %v\", page, err)",
+          "+\t\t}",
+          "+\t\tfor _, item := range items {",
+          "+\t\t\tif seen[item.ID] {",
+          "+\t\t\t\tt.Fatalf(\"duplicate order id %d on page %d\", item.ID, page)",
+          "+\t\t\t}",
+          "+\t\t\tseen[item.ID] = true",
+          "+\t\t}",
+          "+\t}",
+          "+\tif len(seen) != 45 {",
+          "+\t\tt.Fatalf(\"got %d unique orders, want 45\", len(seen))",
+          "+\t}",
+          "+}",
+        ],
+      }] },
+      { kind: "assistant", text: "改好了，跑一下测试确认。", turn_done: true },
     ],
     "w4:p1": [
       { kind: "user", text: "migrations/ 里有不少重复和废弃的脚本，整理一下，保证从空库能一路升到最新。" },
@@ -639,7 +830,98 @@
     "w6:p1@macbook": [
       { kind: "user", text: "[collie] 根据 v1.3..main 的提交写 v1.4 发布说明。完成后 duomu report。", at: ago(13) },
       tool("Bash", "git log --oneline v1.3..main", "27 commits"),
-      tool("Edit", "CHANGELOG.md", "+38"),
+      { ...tool("Edit", "CHANGELOG.md", "+38"), tool_files: [
+        {
+          path: "CHANGELOG.md", added: 38, removed: 2,
+          lines: [
+            "@@ -1,6 +1,42 @@",
+            " # Changelog",
+            " ",
+            "-## Unreleased",
+            "-",
+            "+## v1.4.0",
+            "+",
+            "+### Highlights",
+            "+- Stable pagination ordering for `/orders` across concurrent timestamps",
+            "+- Consolidated database migrations from 41 scripts to 33 clean steps",
+            "+- Added system-aware dark theme tokens with manual toggle persistence",
+            "+- Improved checkout accessibility labels and contrast ratios",
+            "+- Reduced cold-start bundle parse overhead on narrow viewports",
+            "+- Added structured retry telemetry for background workers",
+            "+",
+            "+### Upgrade Notes",
+            "+- Config key `api_url` has been renamed to `api_base` (legacy key logs a warning)",
+            "+- Minimum supported Node.js runtime is now Node 22 LTS",
+            "+",
+            "+### Bug Fixes",
+            "+- Fix duplicate tail item when requesting the final page of `/orders`",
+            "+- Fix Redis connection leak on canceled checkout requests",
+            "+- Preserve draft focus after switching UI language",
+            "+- Prevent empty cart store flash during initial hydration",
+            "+- Ensure graceful shutdown drains in-flight webhook deliveries",
+            "+- Normalize timezone offset formatting in exported CSV summaries",
+            "+- Guard against missing coupon scope metadata during discount calculation",
+            "+- Keep keyboard focus trapped inside modal diff dialogs",
+            "+",
+            "+### Internal",
+            "+- Refresh schema fixtures and migration verification targets",
+            "+- Expand cross-viewport layout regression coverage",
+            "+",
+            " ## v1.3.0",
+            " ",
+            " - Initial order pagination and webhook retry queue",
+          ],
+        },
+        {
+          path: "docs/upgrade-v1.4.md", added: 16, removed: 0,
+          lines: [
+            "@@ -0,0 +1,16 @@",
+            "+# Upgrading to v1.4",
+            "+",
+            "+## Configuration",
+            "+Replace `api_url` with `api_base` in `config.yaml`:",
+            "+",
+            "+```yaml",
+            "+api_base: https://api.example.com",
+            "+```",
+            "+",
+            "+## Runtime",
+            "+Ensure Node.js 22+ is installed before running frontend asset checks:",
+            "+",
+            "+```sh",
+            "+node --version",
+            "+```",
+          ],
+        },
+        {
+          path: "config/defaults.yaml", added: 3, removed: 2,
+          lines: [
+            "@@ -4,6 +4,7 @@ server:",
+            "   listen: 127.0.0.1:8080",
+            "-  api_url: https://api.example.com",
+            "+  api_base: https://api.example.com",
+            "   timeout_ms: 15000",
+            "-  node_min: 20",
+            "+  node_min: 22",
+            "+  strict_pagination: true",
+          ],
+        },
+        {
+          path: "package.json", added: 2, removed: 2,
+          lines: [
+            "@@ -1,8 +1,8 @@",
+            " {",
+            "   \"name\": \"shop-web\",",
+            "-  \"version\": \"1.3.0\",",
+            "+  \"version\": \"1.4.0\",",
+            "   \"engines\": {",
+            "-    \"node\": \">=20.0.0\"",
+            "+    \"node\": \">=22.0.0\"",
+            "   }",
+            " }",
+          ],
+        },
+      ] },
       { kind: "assistant", text: "CHANGELOG 已更新：6 条改动，2 条需要注意的升级事项（配置项 `api_url` 改名为 `api_base`；最低 Node 版本升到 22）。", at: ago(6) },
       { kind: "ask", name: "wrap_up", text: "接下来怎么做？", options: ["再检查一遍", "准备发布"], turn_ms: 420000 },
     ],
@@ -756,7 +1038,52 @@
     x1: [{ kind: "user", text: "根据这周的 commit 帮我写周报，分成已完成、进行中、下周计划。", at: ago(25) }, { kind: "assistant", text: "**已完成**\n- 订单列表分页修复\n- 迁移脚本整理（41 → 33）\n\n关键修复：\n\n```go\nquery.Offset((page - 1) * size)\n```\n\n**进行中**\n- 首页暗色模式\n\n**下周计划**\n- v1.4 发布", at: ago(20) }],
     x3: [{ kind: "user", text: "排查 Redis 连接泄漏，确认根因后修复并跑回归。", at: ago(5) }, { kind: "assistant", text: "已定位到连接池归还路径，正在对照失败请求检查连接生命周期。", at: ago(1) }],
     "cx-7": [{ kind: "user", text: "检查结算页有哪些无障碍问题。", at: ago(75) }, { kind: "assistant", text: "找到 4 处：两个按钮缺少可读名称，金额颜色对比度不够，错误提示没有关联到输入框。", at: ago(70) }],
-    "cd-2": [{ kind: "user", text: "购物车的状态现在分散在三个 context 里，合并成一个 store。", at: ago(60) }, { kind: "assistant", text: "合并完成，三个 context 换成了一个 `useCart` store，组件改动 9 处，测试全部通过。", at: ago(55) }],
+    "cd-2": [
+      { kind: "user", text: "购物车的状态现在分散在三个 context 里，合并成一个 store。", at: ago(60) },
+      { ...tool("Edit", "src/store/useCart.ts", "+28 −11"), tool_files: [
+        {
+          path: "src/store/useCart.ts", added: 28, removed: 11,
+          lines: [
+            "@@ -1,8 +1,24 @@",
+            "-import { CartItemsContext } from './CartItemsContext';",
+            "-import { CartCouponContext } from './CartCouponContext';",
+            "-import { CartShippingContext } from './CartShippingContext';",
+            "+import { create } from 'zustand';",
+            "+",
+            "+export interface CartState {",
+            "+  items: CartItem[];",
+            "+  couponCode: string | null;",
+            "+  shippingMethod: string;",
+            "+  addItem: (item: CartItem) => void;",
+            "+  applyCoupon: (code: string | null) => void;",
+            "+  setShipping: (method: string) => void;",
+            "+}",
+            "+",
+            "+export const useCart = create<CartState>((set) => ({",
+            "+  items: [],",
+            "+  couponCode: null,",
+            "+  shippingMethod: 'standard',",
+            "+  addItem: (item) => set((s) => ({ items: [...s.items, item] })),",
+            "+  applyCoupon: (couponCode) => set({ couponCode }),",
+            "+  setShipping: (shippingMethod) => set({ shippingMethod }),",
+            "+}));",
+          ],
+        },
+        {
+          path: "src/components/CartSummary.tsx", added: 6, removed: 14,
+          lines: [
+            "@@ -10,9 +10,5 @@ export function CartSummary() {",
+            "-  const { items } = useContext(CartItemsContext);",
+            "-  const { coupon } = useContext(CartCouponContext);",
+            "-  const { shipping } = useContext(CartShippingContext);",
+            "+  const { items, couponCode, shippingMethod } = useCart();",
+            "   return <SummaryCard items={items} coupon={couponCode} shipping={shippingMethod} />;",
+            " }",
+          ],
+        },
+      ] },
+      { kind: "assistant", text: "合并完成，三个 context 换成了一个 `useCart` store，组件改动 9 处，测试全部通过。", at: ago(55), turn_done: true },
+    ],
   };
   const railCurrent = (id) => Array.from({ length: 4 }, (_, i) => [
     { kind: "user", text: `${id} 当前提问 ${i + 1}：核对分页、筛选和滚动定位是否保持一致。` },
@@ -904,18 +1231,36 @@
     key: "fixture:panel", route_id: "ext-2ff096fb3c3cf23b9328dd8253e1", id: "panel",
     title: "示例面板", name: "示例扩展", group: "fav", state: "ready", capabilities: ["render", "read", "action"],
   };
+  const wbDemoReading = {
+    key: "demo:reading", route_id: "ext-11a0b2c3d4e5f60718293a4b5c6d", id: "reading",
+    title: "阅读书单", name: "阅读扩展", group: "fav", state: "ready", capabilities: ["render", "read", "action"],
+  };
+  const wbDemoMilestones = {
+    key: "demo:milestones", route_id: "ext-22b1c3d4e5f60718293a4b5c6d7e", id: "milestones",
+    title: "项目里程碑", name: "项目扩展", group: "fav", state: "ready", capabilities: ["render", "read", "action"],
+  };
+  const wbDemoWorkout = {
+    key: "demo:workout", route_id: "ext-33c2d4e5f60718293a4b5c6d7e8f", id: "workout",
+    title: "运动打卡", name: "健康扩展", group: "life", state: "ready", capabilities: ["render", "read", "action"],
+  };
+  const wbExtMap = new Map([wbFixture, wbDemoReading, wbDemoMilestones, wbDemoWorkout].map((x) => [x.key, x]));
   let wbFixtureValue = "初始", wbFixtureTicket = "", wbFixtureSequence = 0;
+  let wbReadingDone = false, wbWorkoutDone = false, wbDemoActionTicket = "", wbDemoActionKind = "";
   const wbAsks = new Map();
   let wbAskSequence = 0;
   const demoBookAnswer = "这周读完了 **2 本**，还有 **1 本**在读。摘要没有列出书名。\n\n建议先读完手头这本，再从想读清单里挑下一本。";
   const wb = {
-    extensions: [wbFixture],
-    groups: [{ id: "fav", title: "收藏" }, { id: "life", title: "生活" }, { id: "collie", title: "Duomu" }],
+    extensions: [wbFixture, wbDemoReading, wbDemoMilestones, wbDemoWorkout],
+    groups: [{ id: "fav", title: "收藏" }, { id: "life", title: "生活" }, { id: "collie", title: "工作" }],
     modules: [
-      { id: "books", title: "读书", icon: "📚", group: "life", kind: "web", url: "https://example.com/books", embed: "tab", feed: "https://example.com/agent.md", share: "keep", has_token: true, snap_at: later(-600) },
-      { id: "ledger", title: "账本", icon: "📒", group: "life", kind: "web", url: "https://example.com/ledger", embed: "tab", feed: "https://example.com/ledger.md", share: "read", sensitive: true, has_token: true },
-      { id: "router", title: "路由代理", icon: "🛜", group: "fav", kind: "web", url: "https://example.com/router", embed: "tab", share: "off" },
+      { id: wbDemoReading.route_id, title: "阅读书单", group: "fav", kind: "extension", extension: wbDemoReading.key, share: "keep", ext_view: wbDemoReading },
+      { id: wbDemoMilestones.route_id, title: "项目里程碑", group: "fav", kind: "extension", extension: wbDemoMilestones.key, share: "read", ext_view: wbDemoMilestones },
+      { id: "books", title: "灵感速记", icon: "💡", group: "fav", kind: "web", url: "https://example.com/notes", embed: "tab", feed: "https://example.com/notes.md", share: "keep", has_token: true, snap_at: later(-180) },
+      { id: wbDemoWorkout.route_id, title: "运动打卡", group: "life", kind: "extension", extension: wbDemoWorkout.key, share: "read", ext_view: wbDemoWorkout },
+      { id: "ledger", title: "账本", icon: "📒", group: "life", kind: "web", url: "https://example.com/ledger", embed: "tab", feed: "https://example.com/ledger.md", share: "read", sensitive: true, has_token: true, snap_at: later(-420) },
+      { id: "router", title: "路由代理", icon: "🌐", group: "fav", kind: "web", url: "https://example.com/router", embed: "tab", share: "off" },
       { id: "inbox", title: "收件箱", icon: "📥", group: "collie", kind: "link", url: "auto:inbox", share: "off" },
+      { id: "timers", title: "定时", icon: "⏰", group: "collie", kind: "link", url: "auto:timers", share: "off" },
       { id: "memory", title: "记忆", icon: "🧠", group: "collie", kind: "link", url: "auto:memory", share: "off" },
       { id: "machines", title: "电脑", icon: "🖥", group: "collie", kind: "link", url: "devices:machines", share: "off" },
     ],
@@ -2360,7 +2705,17 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ ok: true, pinned: !!body.pinned });
     }
     if (p === "/api/super/bookmarks") {
-      const sortBm = () => [...demoBookmarks].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.created_at - a.created_at));
+      const bmProject = (b) => {
+        if (b?.project) return b.project;
+        if (b?.source_topic) {
+          const tc = demoProjectScopes.get("topic:" + String(b.source_topic).toLowerCase());
+          if (tc?.project) return tc.project;
+        }
+        return "";
+      };
+      const sortBm = () => [...demoBookmarks]
+        .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.created_at - a.created_at))
+        .map((b) => ({ ...b, project: bmProject(b) }));
       if (method === "GET") return json({ items: sortBm() });
       const content = String(body.content || "").trim();
       if (!content) return json({ error: "content is required" }, 400);
@@ -2442,10 +2797,55 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       return json({ entries: page, more: older.length > olderLimit, newer: newer.length > newerLimit,
         before: page[0]?.id, after: page.at(-1)?.id });
     }
+    if (p === "/api/super/project-scopes") {
+      if (method === "GET") return json(demoProjectScopesPayload());
+      if (method === "POST") {
+        const kind = body.kind === "topic" ? "topic" : "project";
+        const name = String(body.name || "").trim();
+        const key = String(body.key || `${kind}:${name.toLowerCase()}`).toLowerCase();
+        const inst = String(body.instructions || "");
+        if (new TextEncoder().encode(inst).length > 2048) return json({ error: "standing instructions exceed 2048 bytes" }, 400);
+        const saved = {
+          key, kind, name: name || key.slice(key.indexOf(":") + 1),
+          project: kind === "project" ? (name || key.slice(key.indexOf(":") + 1)) : String(body.project || "").trim(),
+          cwd: String(body.cwd || "").trim(),
+          instructions: inst,
+          strict_project_scope: typeof body.strict_project_scope === "boolean" ? body.strict_project_scope : null,
+          updated_at: new Date().toISOString(),
+        };
+        demoProjectScopes.set(key, saved);
+        pushAll();
+        return json({ ok: true, config: saved });
+      }
+    }
+    if (p === "/api/super/project-scopes/delete" && method === "POST") {
+      const key = String(body.key || "").toLowerCase();
+      const deleted = demoProjectScopes.delete(key);
+      pushAll();
+      return json({ ok: true, deleted });
+    }
+    if (p === "/api/super/project-scopes/note") {
+      if (method === "GET") {
+        const proj = String(q.get("project") || "").trim();
+        const text = demoProjectNotes.get(proj) || "";
+        return json({ text, note: { project: proj, path: `notes/${proj}.md`, exists: !!text, size_bytes: new TextEncoder().encode(text).length } });
+      }
+      if (method === "POST") {
+        const proj = String(body.project || "").trim();
+        const text = String(body.text || "").trim() || `# ${proj}\n\n- 关键约定与背景写在这里（≤ 2 KB 可直接注入对话）。\n`;
+        demoProjectNotes.set(proj, text);
+        return json({ ok: true, note: { project: proj, path: `notes/${proj}.md`, exists: true, size_bytes: new TextEncoder().encode(text).length, mode: "direct" } });
+      }
+    }
     if (p === "/api/super/search") {
       const rawQ = (q.get("q") || "").trim();
       const withWorkers = q.get("workers") === "1";
       const browse = q.get("browse") === "1";
+      const strictFlag = q.get("strict_project_scope") === "1" || q.get("strict_project_scope") === "true";
+      const strictProj = strictFlag ? String(q.get("project") || "").trim().toLowerCase() : "";
+      if (strictFlag && (!strictProj || strictProj.includes("/") || strictProj.includes("\\") || strictProj === "." || strictProj === "..")) {
+        return json({ error: "strict project scope requires a valid project name" }, 400);
+      }
       const taskQ = (q.has("task_q") ? q.get("task_q") : rawQ).trim();
       const legacyOnly = !browse && !rawQ && !q.has("task_q");
       const lim = Math.min(50, Math.max(1, parseInt(q.get("limit") || "30", 10) || 30));
@@ -2453,7 +2853,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (!rawQ && !browse && !withWorkers) return json({ query: "", results: [], total: 0, has_more: false });
       const terms = [...new Set(rawQ.toLowerCase().split(/\s+/).filter(Boolean))];
       const taskTerms = [...new Set(taskQ.toLowerCase().split(/\s+/).filter(Boolean))];
-      const all = [...earlierEntries, ...entries].filter((e) => e.role === "user" || e.role === "collie");
+      const all = [...earlierEntries, ...entries].filter((e) => (e.role === "user" || e.role === "collie") && (!strictProj || demoEntryProject(e).toLowerCase() === strictProj));
       const cleanOne = (e, withLinks) => {
         let t = String(e.text || "").replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, " ").replace(/```[^\n`]*\n?([\s\S]*?)(?:```|$)/g, " $1 ");
         if (!withLinks) t = t.replace(/\[image:[^\]]+\]/g, " ").replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1");
@@ -2506,6 +2906,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       };
       const rawTasks = !withWorkers ? [] : workers.flatMap((w) => {
         if (w.conv || (w.thread && w.thread !== "chat:main")) return [];
+        if (strictProj && demoWorkerProject(w).toLowerCase() !== strictProj) return [];
         if (legacyOnly && !w.ended) return [];
         const live = !w.ended && agents.find((a) => a.pane_id === w.pane_id);
         const ended = w.ended && history.find((h) => h.name === w.name && h.session === w.session);
@@ -2819,9 +3220,21 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       if (pos && !cs.some((c) => c.last_at === pos.last_at && (c.unread || 0) === pos.unread && (c.app_unread || 0) === pos.app_unread)) {
         return json({ error: "会话有新的未读状态，请重试" }, 409);
       }
-      for (const c of cs) if (c.kind === "doc") docsDemo.inboxRead(c.id, docReadBack());
-      else { c.unread = 0; c.at_me = false; }
-      return json({ read: cs.length });
+      const byId = body.if_current_by_id;
+      let read = 0, skipped = 0;
+      for (const c of cs) {
+        if (byId && byId[c.id]) {
+          const want = byId[c.id];
+          if (c.last_at !== want.last_at || (c.unread || 0) !== (want.unread || 0) || (c.app_unread || 0) !== (want.app_unread || 0)) {
+            skipped++;
+            continue;
+          }
+        }
+        if (c.kind === "doc") docsDemo.inboxRead(c.id, docReadBack());
+        else { c.unread = 0; c.at_me = false; }
+        read++;
+      }
+      return json(skipped > 0 ? { read, skipped } : { read });
     }
     if (p === "/api/inbox/conv" && method === "POST") {
       const c = inboxConvs.find((x) => x.id === body.id);
@@ -3214,27 +3627,191 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         wb.groups = body.groups;
         wb.modules = body.modules.map((m) => {
           const next = { ...wb.modules.find((x) => x.id === m.id), ...m };
-          return m.extension === wbFixture.key ? { ...next, title_override: m.title, title: m.title || wbFixture.title, ext_view: wbFixture } : next;
+          const ext = wbExtMap.get(m.extension);
+          return ext ? { ...next, title_override: m.title, title: m.title || ext.title, ext_view: ext } : next;
         });
       }
-      return json(wb);
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      if (!isEn) return json(wb);
+      const enGroups = { fav: ["收藏", "Favorites"], life: ["生活", "Life"], collie: ["工作", "Work"] };
+      const enTitles = {
+        [wbDemoReading.route_id]: ["阅读书单", "Reading List"],
+        [wbDemoMilestones.route_id]: ["项目里程碑", "Milestones"],
+        books: ["灵感速记", "Quick Notes"],
+        [wbDemoWorkout.route_id]: ["运动打卡", "Workout Log"],
+        ledger: ["账本", "Ledger"],
+        router: ["路由代理", "Router Proxy"],
+      };
+      return json({
+        ...wb,
+        groups: wb.groups.map((g) => {
+          const map = enGroups[g.id];
+          return map && g.title === map[0] ? { ...g, title: map[1] } : g;
+        }),
+        modules: wb.modules.map((m) => {
+          const map = enTitles[m.id];
+          return map && m.title === map[0] ? { ...m, title: map[1] } : m;
+        }),
+      });
     }
-    if (p === `/api/wb/${wbFixture.route_id}/render`) return json({
-      state: "ready", view: { version: 1, status: "示意数据", summary: "样例项可更新，近期指标为 5。", sections: [
-        { title: "状态", rows: [{ kind: "text", label: "样例项", value: wbFixtureValue,
-          tone: wbFixtureValue === "已更新" ? "ok" : "", action: { id: "update", label: "更新" } }] },
-        { title: "指标", rows: [{ kind: "metric", label: "样例指标", value: "5", trend: [1, 3, 2, 5] }] },
-      ] },
-    });
+    if (p === `/api/wb/${wbDemoReading.route_id}/render`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      const count = wbReadingDone ? (isEn ? "4 / 5 books" : "4 / 5 本") : (isEn ? "3 / 5 books" : "3 / 5 本");
+      return json({
+        state: "ready",
+        view: {
+          version: 1,
+          status: isEn ? "Demo data" : "示意数据",
+          updated_at: ago(12),
+          summary: isEn
+            ? "2 books in progress, 4.5 hours logged this week."
+            : "本月在读 2 本，本周累计阅读 4.5 小时。",
+          sections: [
+            {
+              title: isEn ? "In progress" : "进行中",
+              rows: [
+                {
+                  kind: "metric",
+                  label: isEn ? "The Shape of Islands" : "岛屿的形状",
+                  detail: isEn ? "Ch. 4 · 64% read" : "第 4 章 · 进度 64%",
+                  value: count,
+                  tone: "ok",
+                  trend: [2, 3, 2, 4, 5, 4, 6],
+                  action: wbReadingDone ? undefined : { id: "mark-read", label: isEn ? "Mark read" : "标记读完" },
+                },
+                {
+                  kind: "text",
+                  label: isEn ? "Letters to Trees" : "写给树的信",
+                  detail: isEn ? "Queued · est. 3h" : "待开始 · 预计 3 小时",
+                  value: isEn ? "Up next" : "待读",
+                },
+                {
+                  kind: "metric",
+                  label: isEn ? "This week" : "本周累计",
+                  detail: isEn ? "6-day streak" : "连续 6 天有记录",
+                  value: "4.5 h",
+                  tone: "ok",
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    if (p === `/api/wb/${wbDemoReading.route_id}/prepare`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      wbDemoActionTicket = "demo-act-" + ++wbFixtureSequence;
+      wbDemoActionKind = "reading";
+      return json({
+        ticket: wbDemoActionTicket,
+        title: isEn ? "Mark chapter read?" : "确认标记读完？",
+        detail: isEn ? "Updates reading progress to 4 / 5 books." : "确认后将本月阅读进度更新为 4 / 5 本。",
+      });
+    }
+    if (p === `/api/wb/${wbDemoReading.route_id}/execute`) {
+      if (!wbDemoActionTicket || body.ticket !== wbDemoActionTicket || wbDemoActionKind !== "reading") return json({ error: "操作已失效" }, 409);
+      wbDemoActionTicket = "";
+      wbReadingDone = true;
+      return json({ message: window.DuomuI18n?.isEn?.() ? "Marked as read (4 / 5)" : "已标记读完（4 / 5 本）" });
+    }
+    if (p === `/api/wb/${wbDemoMilestones.route_id}/render`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      return json({
+        state: "ready",
+        view: {
+          version: 1,
+          status: isEn ? "Demo data" : "示意数据",
+          updated_at: ago(25),
+          summary: isEn ? "API boundary review pending confirmation." : "接口边界评审待确认。",
+          sections: [
+            {
+              title: isEn ? "Sprint" : "当前迭代",
+              rows: [
+                { kind: "metric", label: isEn ? "Completion" : "完成度", detail: isEn ? "1 review pending" : "1 项待评审", value: isEn ? "68% · 1 review" : "68% · 1 待评审", tone: "warn" },
+                { kind: "text", label: isEn ? "Release checklist" : "发布核对清单", value: isEn ? "Ready" : "已就绪", tone: "ok" },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    if (p === `/api/wb/${wbDemoWorkout.route_id}/render`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      const val = wbWorkoutDone ? (isEn ? "5 / 5 days" : "5 / 5 天") : (isEn ? "4 / 5 days" : "4 / 5 天");
+      return json({
+        state: "ready",
+        view: {
+          version: 1,
+          status: isEn ? "Demo data" : "示意数据",
+          updated_at: ago(45),
+          summary: isEn ? "18.4 km logged this week." : "本周累计 18.4 km。",
+          sections: [
+            {
+              title: isEn ? "Weekly target" : "本周目标",
+              rows: [
+                {
+                  kind: "metric",
+                  label: isEn ? "Check-ins" : "本周打卡",
+                  detail: isEn ? "18.4 km running" : "累计 18.4 km",
+                  value: val,
+                  tone: "ok",
+                  trend: [3, 5, 4, 6, 4],
+                  action: wbWorkoutDone ? undefined : { id: "log-today", label: isEn ? "Log today" : "今日打卡" },
+                },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    if (p === `/api/wb/${wbDemoWorkout.route_id}/prepare`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      wbDemoActionTicket = "demo-act-" + ++wbFixtureSequence;
+      wbDemoActionKind = "workout";
+      return json({
+        ticket: wbDemoActionTicket,
+        title: isEn ? "Log today's workout?" : "记录今日运动打卡？",
+        detail: isEn ? "Updates weekly streak to 5 / 5 days." : "确认后将本周运动进度更新为 5 / 5 天。",
+      });
+    }
+    if (p === `/api/wb/${wbDemoWorkout.route_id}/execute`) {
+      if (!wbDemoActionTicket || body.ticket !== wbDemoActionTicket || wbDemoActionKind !== "workout") return json({ error: "操作已失效" }, 409);
+      wbDemoActionTicket = "";
+      wbWorkoutDone = true;
+      return json({ message: window.DuomuI18n?.isEn?.() ? "Workout logged (5 / 5)" : "已记录今日运动（5 / 5 天）" });
+    }
+    if (p === `/api/wb/${wbFixture.route_id}/render`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
+      const updated = wbFixtureValue === "已更新";
+      return json({
+        state: "ready",
+        view: {
+          version: 1,
+          status: isEn ? "Demo data" : "示意数据",
+          summary: isEn ? "Sample item can be updated; recent metric is 5." : "样例项可更新，近期指标为 5。",
+          sections: [
+            { title: isEn ? "Status" : "状态", rows: [{ kind: "text", label: isEn ? "Sample item" : "样例项",
+              value: isEn ? (updated ? "Updated" : "Ready") : wbFixtureValue,
+              tone: updated ? "ok" : "", action: { id: "update", label: isEn ? "Update" : "更新" } }] },
+            { title: isEn ? "Metrics" : "指标", rows: [{ kind: "metric", label: isEn ? "Sample metric" : "样例指标", value: "5", trend: [1, 3, 2, 5] }] },
+          ],
+        },
+      });
+    }
     if (p === `/api/wb/${wbFixture.route_id}/prepare`) {
+      const isEn = !!window.DuomuI18n?.isEn?.();
       wbFixtureTicket = "fixture-" + ++wbFixtureSequence;
-      return json({ ticket: wbFixtureTicket, title: "确认更新样例项", detail: "确认后将示例值设为已更新。" });
+      return json({
+        ticket: wbFixtureTicket,
+        title: isEn ? "Update sample item?" : "确认更新样例项",
+        detail: isEn ? "Sets the sample value to Updated." : "确认后将示例值设为已更新。",
+      });
     }
     if (p === `/api/wb/${wbFixture.route_id}/execute`) {
       if (!wbFixtureTicket || body.ticket !== wbFixtureTicket) return json({ error: "操作已失效" }, 409);
       wbFixtureTicket = "";
       wbFixtureValue = "已更新";
-      return json({ message: "样例项已更新" });
+      return json({ message: window.DuomuI18n?.isEn?.() ? "Sample item updated" : "样例项已更新" });
     }
     if (p === "/api/wb/token") { const m = wb.modules.find((x) => x.id === body.id); if (m) m.has_token = !!body.token; return json({ ok: true }); }
     if (p === "/api/wb/probe") return json({ embed: "tab", reason: "演示里不检测网站" });
@@ -3435,6 +4012,191 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (/^\/api\/sessions\/[^/]+\/(rename|archive|unarchive)$/.test(p)) return json({ ok: true });
     if (p === "/api/hubs") return json({ hubs: [] });
+    if (p.startsWith("/api/ha/")) {
+      const haModeParam = new URLSearchParams(location.search).get("ha") || "";
+      if (!window.__duomuDemoHA) {
+        const isSingle = haModeParam === "single";
+        const isLagging = haModeParam === "lagging";
+        const isUnsynced = haModeParam === "unsynced";
+        const isUnreachable = haModeParam === "unreachable";
+        const isStandby = haModeParam === "standby";
+        const isOverdue = haModeParam === "overdue";
+        const latestVer = haModeParam === "update" ? "v0.2.42" : "v0.2.41";
+        window.__duomuDemoHA = {
+          role: isStandby ? "fenced" : "primary",
+          primary: { name: "hub-primary", url: "https://hub.example.com", host: "hub.example.com", online: !isStandby, latency_ms: 48, version: "v0.2.41", latest: latestVer },
+          warm_standbys: isSingle ? [] : [
+            { id: "ws-east", name: "standby-east", url: "https://standby-east.example.com", reachable: !isUnreachable, synced: !isUnsynced && !isUnreachable, latency_ms: isUnreachable ? 0 : 55, sync_lag_sec: isUnsynced || isUnreachable ? -1 : isLagging ? 210 : 2, last_sync_at: isUnsynced || isUnreachable ? "" : ago(isLagging ? 3.5 : 0.03), last_probe_at: ago(0) },
+            { id: "ws-west", name: "standby-west", url: "https://standby-west.example.com", reachable: true, synced: true, latency_ms: 68, sync_lag_sec: 4, last_sync_at: ago(0.07), last_probe_at: ago(0) },
+          ],
+          active_warm_id: isSingle ? "" : "ws-east",
+          grace_min: 10,
+          lease: isStandby
+            ? { epoch: 15, holder: "standby-east", holder_id: "ws-east", holder_url: "https://standby-east.example.com" }
+            : { epoch: 14, holder: "hub-primary", holder_id: "primary", holder_url: "https://hub.example.com" },
+          failover: isStandby ? { state: "standby", action: "drill", step: 4 } : { state: "idle" },
+          cold_machine_id: isSingle ? "" : (isOverdue ? "studio" : "macbook"),
+          cold_schedule: "daily",
+          cold_history: {
+            macbook: { last_ok_at: new Date(Date.now() - 4 * 3600_000).toISOString(), size_bytes: 241 * 1024 * 1024, path: "~/.duomu-cold-backup/herd.db" },
+            studio: { last_ok_at: new Date(Date.now() - 72 * 3600_000).toISOString(), size_bytes: 241 * 1024 * 1024, path: "~/.duomu-cold-backup/herd.db" },
+          },
+          machines: [
+            { id: "macbook", name: "macbook", os: "darwin/arm64", online: true, latency_ms: 28, free_gb: 186, version: "v0.2.41" },
+            { id: "studio", name: "studio", os: "darwin/arm64", online: false, latency_ms: 0, free_gb: 412, version: "v0.2.41" },
+          ],
+        };
+      }
+      const ha = window.__duomuDemoHA;
+      const haStatus = () => {
+        const warm = ha.warm_standbys.find((w) => w.id === ha.active_warm_id) || null;
+        const coldM = ha.machines.find((x) => x.id === ha.cold_machine_id) || null;
+        const rec = ha.cold_machine_id ? ha.cold_history[ha.cold_machine_id] : null;
+        const winMs = ha.cold_schedule === "weekly" ? 7 * 86_400_000 : 86_400_000;
+        const overdue = !!(rec?.last_ok_at && (Date.now() - new Date(rec.last_ok_at).getTime() > winMs));
+        const hasAny = !!(warm || coldM);
+        const sys = !hasAny ? "single"
+          : ha.failover.state === "switching" ? "switching"
+          : ha.lease.holder_id !== "primary" ? "standby"
+          : warm && (!warm.reachable || warm.synced === false || warm.sync_lag_sec < 0 || warm.sync_lag_sec > 180) ? "lagging" : "healthy";
+        return {
+          mode: hasAny ? "ha" : "single",
+          sys,
+          role: ha.role,
+          lag_threshold_sec: 180,
+          primary: ha.primary,
+          warm_standbys: ha.warm_standbys,
+          active_warm_id: ha.active_warm_id,
+          grace_min: ha.grace_min,
+          lease: ha.lease,
+          failover: ha.failover,
+          cold: {
+            machine_id: ha.cold_machine_id,
+            machine_name: coldM?.name || "",
+            schedule: ha.cold_schedule,
+            online: !!coldM?.online,
+            latency_ms: coldM?.latency_ms || 0,
+            free_gb: coldM?.free_gb || 0,
+            last_ok_at: rec?.last_ok_at || null,
+            size_bytes: rec?.size_bytes || 0,
+            path: rec?.path || "",
+            overdue,
+            backup_dir: "~/.duomu-cold-backup",
+            history: ha.cold_history,
+          },
+          machines: ha.machines,
+          command_template: "duomu --standby --primary https://hub.example.com --advertise https://standby.example.com --ha-token <HA_PEER_TOKEN>",
+          outage_promote_token: "demo-outage-promote-token",
+          standby_url: warm?.url || "",
+          has_arbiter: haModeParam === "outage-arbiter",
+          cold_recovery: {
+            primary_name: ha.primary.name,
+            primary_host: ha.primary.host,
+            standby_name: warm?.name || "",
+            standby_host: warm ? new URL(warm.url).host : "",
+            cold_machine: coldM?.name || "",
+            backup_dir: "~/.duomu-cold-backup",
+            last_ok_at: rec?.last_ok_at || null,
+            overdue,
+          },
+        };
+      };
+      if (p === "/api/ha/status") return json(haStatus());
+      if (p === "/api/ha/outage-promote" && method === "POST") {
+        const w = ha.warm_standbys.find((x) => x.id === ha.active_warm_id);
+        if (!w) return json({ error: "no active warm standby" }, 400);
+        window.__duomuLastOutagePromoteURL = typeof input === "string" ? input : input.url;
+        window.__duomuLastOutagePromoteBody = body || {};
+        const hasArb = haModeParam === "outage-arbiter";
+        if (!hasArb && !body?.out_of_band_fenced) {
+          return json({
+            error: "out-of-band isolation confirmation is required when no exclusive lease arbiter is configured",
+            code: "out_of_band_isolation_required",
+          }, 409);
+        }
+        ha.lease = { epoch: ha.lease.epoch + 1, holder: w.name, holder_id: w.id, holder_url: w.url };
+        ha.failover = { state: "standby", action: "promote", step: 4 };
+        return json({ ok: true, role: "primary", lease: ha.lease, standby_url: w.url });
+      }
+      if (p === "/api/ha/warm/probe") {
+        const u = String(body.url || "").trim();
+        if (/slow-probe/i.test(u)) {
+          await new Promise((resolve, reject) => {
+            const tm = setTimeout(resolve, 400);
+            if (init?.signal) {
+              if (init.signal.aborted) { clearTimeout(tm); reject(new DOMException("Aborted", "AbortError")); return; }
+              init.signal.addEventListener("abort", () => { clearTimeout(tm); reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+            }
+          });
+        }
+        const bad = /unreachable|fail|invalid|127\.0\.0\.2/i.test(u);
+        return json(bad
+          ? { ok: false, reachable: false, url: u, latency_ms: 120, error: "probe unreachable" }
+          : { ok: true, reachable: true, url: u, latency_ms: 77, sync_lag_sec: 1, role: "standby", epoch: ha.lease.epoch });
+      }
+      if (p === "/api/ha/warm" && method === "POST") {
+        const u = String(body.url || "").trim();
+        if (/unreachable|fail|invalid|127\.0\.0\.2/i.test(u)) return json({ error: "standby probe unreachable", reachable: false }, 422);
+        const ws = { id: "ws-" + Math.random().toString(36).slice(2, 8), name: String(body.name || "").trim(), url: u, reachable: true, latency_ms: 77, sync_lag_sec: 1, last_sync_at: new Date().toISOString(), last_probe_at: new Date().toISOString() };
+        ha.warm_standbys.push(ws);
+        if (body.enable !== false) ha.active_warm_id = ws.id;
+        return json({ ok: true, standby: ws, status: haStatus() });
+      }
+      if (p === "/api/ha/warm/active" && method === "PUT") {
+        if (ha.lease.holder_id !== "primary") return json({ error: "standby holds active lease" }, 409);
+        ha.active_warm_id = String(body.id || "");
+        return json({ ok: true, status: haStatus() });
+      }
+      if ((m = /^\/api\/ha\/warm\/([^/]+)$/.exec(p))) {
+        const id = decodeURIComponent(m[1]);
+        if (ha.lease.holder_id !== "primary" && ha.active_warm_id === id) return json({ error: "standby holds active lease" }, 409);
+        const idx = ha.warm_standbys.findIndex((w) => w.id === id);
+        if (idx < 0) return json({ error: "warm standby not found" }, 404);
+        if (method === "DELETE") {
+          ha.warm_standbys.splice(idx, 1);
+          if (ha.active_warm_id === id) ha.active_warm_id = "";
+          return json({ ok: true, status: haStatus() });
+        }
+        const u = String(body.url || "").trim();
+        if (u !== ha.warm_standbys[idx].url && /unreachable|fail|invalid|127\.0\.0\.2/i.test(u)) {
+          return json({ error: "standby probe unreachable", reachable: false }, 422);
+        }
+        ha.warm_standbys[idx] = { ...ha.warm_standbys[idx], name: String(body.name || "").trim(), url: u };
+        return json({ ok: true, standby: ha.warm_standbys[idx], status: haStatus() });
+      }
+      if (p === "/api/ha/grace" && method === "PUT") {
+        ha.grace_min = Number(body.grace_min);
+        return json({ ok: true, status: haStatus() });
+      }
+      if (p === "/api/ha/health-check" && method === "POST") {
+        const w = ha.warm_standbys.find((x) => x.id === ha.active_warm_id);
+        if (w) { w.reachable = true; w.synced = true; w.sync_lag_sec = 1; w.latency_ms = 55; w.last_sync_at = new Date().toISOString(); }
+        return json({ ok: true, status: haStatus() });
+      }
+      if (p === "/api/ha/failover" && method === "POST") {
+        const w = ha.warm_standbys.find((x) => x.id === ha.active_warm_id);
+        if (!w) return json({ error: "no active warm standby" }, 400);
+        if (body.action === "failback") {
+          ha.lease = { epoch: ha.lease.epoch + 1, holder: ha.primary.name, holder_id: "primary", holder_url: ha.primary.url };
+          ha.failover = { state: "idle", action: "failback", step: 4 };
+        } else {
+          ha.lease = { epoch: ha.lease.epoch + 1, holder: w.name, holder_id: w.id, holder_url: w.url };
+          ha.failover = { state: "standby", action: body.action || "drill", step: 4 };
+        }
+        return json({ ok: true, status: haStatus() });
+      }
+      if (p === "/api/ha/cold" && method === "PUT") {
+        ha.cold_machine_id = String(body.machine_id || "");
+        if (body.schedule) ha.cold_schedule = body.schedule;
+        return json({ ok: true, status: haStatus() });
+      }
+      if (p === "/api/ha/cold/snapshot" && method === "POST") {
+        const coldM = ha.machines.find((x) => x.id === ha.cold_machine_id);
+        if (!coldM || !coldM.online) return json({ error: "cold backup machine is offline" }, 503);
+        ha.cold_history[coldM.id] = { last_ok_at: new Date().toISOString(), size_bytes: 241 * 1024 * 1024, path: "~/.duomu-cold-backup/herd.db" };
+        return json({ ok: true, status: haStatus() });
+      }
+    }
     if (p === "/api/releases") {
       const page = Math.max(1, Number(q.get("page")) || 1), size = 4;
       const start = (page - 1) * size;
@@ -3684,7 +4446,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         { id: "iphone", kind: "browser", name: "iPhone · Safari", current: false, created_at: ago(60 * 24 * 3), last_seen: ago(12) },
         { id: "chrome", kind: "browser", name: "Mac · Chrome", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
       ],
-      hub: { name: "devbox", home: "/home/alex", herdr: true, version: "v0.2.41", agents: ["claude", "codex", "agy"], cores: 16, workers_running: 5, workers_limit: 32, guard: "ok" }, addresses: ["http://192.168.1.20:7788"], latest: "v0.2.41",
+      hub: { name: "hub-primary", home: "/home/alex", herdr: true, version: "v0.2.41", agents: ["claude", "codex", "agy"], cores: 16, workers_running: 5, workers_limit: 32, guard: "ok" }, addresses: ["https://hub.example.com"], latest: new URLSearchParams(location.search).get("ha") === "update" ? "v0.2.42" : "v0.2.41",
     });
     if (p === "/api/pair/new") return json({ code: "DEMO2026", expires: new Date(Date.now() + 600000).toISOString(), kind: body.kind });
     if ((m = /^\/api\/panes\/([^/]+)\/ask$/.exec(p))) {
@@ -3851,10 +4613,19 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const warning = typeof window !== "undefined" && typeof window.__demoHandoverWarning === "string" ? window.__demoHandoverWarning : "";
       return json({ pane_id: pane, workspace_id: pane.split(":")[0], ...(warning ? { warning } : {}) });
     }
-    if (p === "/api/agents" && method === "POST") {
-      const n = agents.length + 10, pane = `w${n}:p1${body.machine ? "@" + body.machine : ""}`;
+    if ((p === "/api/agents" || p === "/api/agents/launch") && method === "POST") {
+      const n = agents.length + shells.length + 10;
+      const machine = body.machine || "";
+      const pane = `w${n}:p1${machine ? "@" + machine : ""}`;
+      const cwd = (body.cwd || "~/code").replace(/^~/, machine ? "/Users/alex" : "/home/alex");
+      if (body.kind === "shell") {
+        const baseName = cwd.split("/").filter(Boolean).pop() || "shell";
+        shells.push({ pane_id: pane, workspace_id: pane.split(":")[0], workspace_label: `${baseName}-shell`, name: `${baseName}-shell`, kind: "", status: "shell", cwd, title: "", is_agent: false, machine });
+        pushAll();
+        return json({ pane_id: pane, workspace_id: pane.split(":")[0] });
+      }
       const kind = body.kind === "antigravity" ? "agy" : body.kind;
-      agents.push(agent({ pane_id: pane, workspace_id: pane.split(":")[0], name: body.name || `${kind}-${n}`, kind, status: body.prompt ? "working" : "idle", cwd: (body.cwd || "~/code").replace(/^~/, body.machine ? "/Users/alex" : "/home/alex"), run: [body.model || "", body.effort || ""] }));
+      agents.push(agent({ pane_id: pane, workspace_id: pane.split(":")[0], machine, name: body.name || `${kind}-${n}`, kind, status: body.prompt ? "working" : "idle", cwd, run: [body.model || "", body.effort || ""] }));
       chats[pane] = [];
       if (body.prompt) promptPane(pane, body.prompt); else pushAll();
       return json({ pane_id: pane, workspace_id: pane.split(":")[0] });
@@ -3868,6 +4639,13 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
 
   // A demo has nothing to notify about: never ask for the permission.
   try { if (window.Notification) Object.defineProperty(Notification, "permission", { get: () => "denied" }); Notification.requestPermission = async () => "denied"; } catch {}
+
+  const haParamInit = new URLSearchParams(location.search).get("ha") || "";
+  if (haParamInit === "outage" || haParamInit === "outage-arbiter") {
+    addEventListener("DOMContentLoaded", () => {
+      setTimeout(() => window.dispatchEvent(new CustomEvent("duomu:ha-outage", { detail: { active: true } })), 250);
+    });
+  }
 
   // ───────────────────────────── a quiet badge: this is a demo
   if (!failoverDemo && !/[?&]clean\b/.test(location.search)) {

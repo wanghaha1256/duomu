@@ -78,6 +78,8 @@ type extHost struct {
 	deciding         sync.Map // cards whose terminal submission is in progress
 	sending          sync.Map // refs claimed by trySend, including preparation
 	sendAttempts     sync.Map // ref -> time the active connector send RPC started
+	progressEdits     sync.Map // msgID -> true while an in-place progress edit RPC is running
+	progressRecalling sync.Map // conv\x00msgID -> true while a progress recall RPC is in flight
 	starting         sync.Map // conversation IDs with a dedicated worker launch in flight (key -> uint64 token)
 	startingSeq      atomic.Uint64
 	mu               sync.Mutex
@@ -91,6 +93,9 @@ type extHost struct {
 	inboxOutages     map[string]*channelOutage
 	inboxItems       map[string]*inboxItemSnapshot // guarded by mu
 	inboxList        inboxListCache
+
+	// Serializes receipt sweeps across reconnect and outbox events.
+	progressReceipts sync.Mutex
 
 	avatarBytes []byte
 	avatarType  string
@@ -200,6 +205,70 @@ func newExtHost(s *Server, sp *Super, home string) *extHost {
 	h.loadWechatAvatarLocked()
 	h.smallModel = newSmallModelHost(h)
 	return h
+}
+
+// reloadFromDB stops all active extension runs and reloads extension settings
+// and DB-derived state from a freshly loaded Super/SQLite instance after HA
+// snapshot installation (standby promotion or primary failback).
+func (h *extHost) reloadFromDB(sp *Super) {
+	if h == nil || sp == nil {
+		return
+	}
+	h.mu.Lock()
+	oldRuns := make([]*extRun, 0, len(h.runs))
+	for _, r := range h.runs {
+		oldRuns = append(oldRuns, r)
+	}
+	h.runs = map[string]*extRun{}
+	h.sp = sp
+	if h.store != nil {
+		h.store.db = sp.db
+	}
+	h.mu.Unlock()
+
+	for _, r := range oldRuns {
+		r.stop(false)
+	}
+
+	h.mu.Lock()
+	h.sets = map[string]ExtSetting{}
+	var sets []ExtSetting
+	if h.store != nil {
+		if raw := h.store.kv("ext_settings"); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &sets); err != nil {
+				log.Printf("ext: reload settings: %v", err)
+			}
+		}
+	}
+	cleaned := false
+	for _, x := range sets {
+		if x.ID == larkxID && x.Config != nil {
+			if _, ok := x.Config["rule_reaction"]; ok {
+				delete(x.Config, "rule_reaction")
+				cleaned = true
+			}
+		}
+		h.sets[x.ID] = x
+	}
+	if sp.kb != nil {
+		set, exists := h.sets[featureKB]
+		enabled := sp.kb.currentSettings().Enabled
+		if !exists || set.Enabled != enabled {
+			set.ID, set.Enabled = featureKB, enabled
+			h.sets[featureKB], cleaned = set, true
+		}
+	}
+	if cleaned && h.store != nil {
+		h.saveSetsLocked()
+	}
+	h.refreshLarkPendingLocked()
+	h.loadWechatAvatarLocked()
+	h.mu.Unlock()
+
+	h.loadMarketInstalled()
+	h.loadLarkBotViews()
+	h.loadBotAgents()
+	h.loadGitHubWebhook()
 }
 
 // Run starts the enabled extensions and keeps their housekeeping going.

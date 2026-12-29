@@ -1,0 +1,659 @@
+package duomu
+
+import (
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+)
+
+func (s *Server) haRoutes(mux *http.ServeMux) {
+	read := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
+	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.haAdminAuth(h)) }
+	peer := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.haPeerAuth(h)) }
+
+	// Public credential-free probe & CORS-enabled direct outage promotion endpoint
+	mux.HandleFunc("GET /api/ha/probe", s.haPublicProbe)
+	mux.HandleFunc("OPTIONS /api/ha/probe", s.haCORSOptions)
+	mux.HandleFunc("POST /api/ha/outage-promote", s.haOutagePromote)
+	mux.HandleFunc("OPTIONS /api/ha/outage-promote", s.haCORSOptions)
+
+	// User/UI HA control plane (read allowed for authenticated users; mutations
+	// restricted to master or paired browser — rejects machine node tokens).
+	read("GET /api/ha/status", s.getHAStatus)
+	admin("POST /api/ha/warm/probe", s.probeHAWarm)
+	admin("POST /api/ha/warm", s.addHAWarm)
+	admin("PUT /api/ha/warm/active", s.setHAWarmActive)
+	admin("PUT /api/ha/warm/{id}", s.updateHAWarm)
+	admin("DELETE /api/ha/warm/{id}", s.deleteHAWarm)
+	admin("PUT /api/ha/grace", s.setHAGrace)
+	admin("POST /api/ha/health-check", s.haHealthCheck)
+	admin("POST /api/ha/failover", s.haFailover)
+	admin("PUT /api/ha/cold", s.setHACold)
+	admin("POST /api/ha/cold/snapshot", s.triggerHAColdSnapshot)
+
+	// Hub-to-Hub standby replication & control endpoints (dedicated scoped HA peer token ONLY)
+	peer("GET "+haUploadsPath, s.haPeerUploads)
+	peer("GET /api/ha/health", s.haPeerHealth)
+	peer("GET /api/ha/sync/snapshot", s.haPeerSyncSnapshot)
+	peer("POST /api/ha/sync/push", s.haPeerSyncPush)
+	peer("POST /api/ha/promote", s.haPeerPromote)
+	peer("POST /api/ha/demote", s.haPeerDemote)
+	peer("POST /api/ha/policy", s.haPeerPolicy)
+}
+
+// haAdminAuth restricts HA mutating control-plane routes to the Hub master or a
+// paired browser session, explicitly rejecting worker machine node tokens.
+func (s *Server) haAdminAuth(h http.HandlerFunc) http.Handler {
+	return s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		master, d := s.identity(r)
+		if !master && (d == nil || d.Kind != "browser") {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "HA administration requires browser or hub master authorization"})
+			return
+		}
+		h(w, r)
+	}))
+}
+
+// haPeerAuth enforces strict dedicated HA peer token authentication on Hub-to-Hub
+// replication and failover endpoints. Master tokens, browser cookies, and node
+// tokens are NOT accepted here.
+func (s *Server) haPeerAuth(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ha := s.ensureHA()
+		tok := strings.TrimSpace(r.Header.Get(haPeerTokenHeader))
+		if tok == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+				tok = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			}
+		}
+		if !ha.VerifyPeerToken(tok) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or missing HA peer token"})
+			return
+		}
+		h(w, r)
+	})
+}
+
+func setHACORS(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Duomu-Outage-Token")
+	w.Header().Set("Access-Control-Max-Age", "600")
+}
+
+func (s *Server) haCORSOptions(w http.ResponseWriter, r *http.Request) {
+	setHACORS(w, r)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) ensureHA() *haManager {
+	if s.ha != nil {
+		return s.ha
+	}
+	dir := s.dataDir
+	if dir == "" && s.sup != nil {
+		dir = s.sup.dir
+	}
+	s.ha = newHAManager(s, s.supDB(), dir, HAOptions{})
+	return s.ha
+}
+
+func writeHAError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errHALeaseLocked), errors.Is(err, errHANeedCatchup), errors.Is(err, errHASwitchBusy),
+		errors.Is(err, errHAStaleConfig), errors.Is(err, errHAUncertainState), errors.Is(err, errHANoVerifiedSnap),
+		errors.Is(err, errHALeaseHeld), errors.Is(err, errHAOutOfBandReq), errors.Is(err, errHASnapMismatch):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+	case errors.Is(err, errHAProbeFailed):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "reachable": false})
+	case errors.Is(err, errHAColdOffline), errors.Is(err, errHALeaseUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	}
+}
+
+func (s *Server) getHAStatus(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	if r.URL.Query().Get("refresh") == "1" {
+		ha.RefreshNodeLatencies(r.Context())
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, ha.Status())
+}
+
+func (s *Server) probeHAWarm(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL string `json:"url"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	res, err := ha.ProbeStandby(r.Context(), body.URL)
+	if err != nil {
+		if r.Context().Err() != nil {
+			writeJSON(w, 499, map[string]any{"error": "probe cancelled", "cancelled": true})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) addHAWarm(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name      string `json:"name"`
+		URL       string `json:"url"`
+		PeerToken string `json:"peer_token"`
+		Enable    *bool  `json:"enable"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	enable := true
+	if body.Enable != nil {
+		enable = *body.Enable
+	}
+	ha := s.ensureHA()
+	ws, err := ha.AddWarmStandby(r.Context(), body.Name, body.URL, body.PeerToken, enable)
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "standby": ws, "status": ha.Status()})
+}
+
+func (s *Server) updateHAWarm(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Name      string `json:"name"`
+		URL       string `json:"url"`
+		PeerToken string `json:"peer_token"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	ws, err := ha.UpdateWarmStandby(r.Context(), id, body.Name, body.URL, body.PeerToken)
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "standby": ws, "status": ha.Status()})
+}
+
+func (s *Server) deleteHAWarm(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ha := s.ensureHA()
+	if err := ha.DeleteWarmStandby(id); err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": ha.Status()})
+}
+
+func (s *Server) setHAWarmActive(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	if err := ha.SetActiveWarmStandby(r.Context(), body.ID); err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": ha.Status()})
+}
+
+func (s *Server) setHAGrace(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		GraceMin int `json:"grace_min"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	if err := ha.SetGraceMin(body.GraceMin); err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": ha.Status()})
+}
+
+func (s *Server) haHealthCheck(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	st, err := ha.HealthCheck(r.Context())
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (s *Server) haFailover(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string `json:"action"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	st, err := ha.TriggerFailover(r.Context(), body.Action)
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (s *Server) setHACold(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MachineID string `json:"machine_id"`
+		Schedule  string `json:"schedule"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	st, err := ha.ConfigureColdBackup(body.MachineID, body.Schedule)
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (s *Server) triggerHAColdSnapshot(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	st, err := ha.TriggerColdSnapshot(r.Context())
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+// ---------------------------------------------------------------- public probe & outage promote
+
+// haPublicProbe returns minimal health metadata without requiring or accepting
+// credentials, so primary reachability probing never leaks tokens.
+func (s *Server) haPublicProbe(w http.ResponseWriter, r *http.Request) {
+	setHACORS(w, r)
+	ha := s.ensureHA()
+	ha.mu.RLock()
+	role := ha.role
+	ha.mu.RUnlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"ready":       true,
+		"role":        role,
+		"version":     version,
+		"protocol":    haProtocolVersion,
+		"has_arbiter": strings.TrimSpace(ha.opts.LeaseURL) != "",
+	})
+}
+
+// haOutagePromote allows an authenticated browser (holding the scoped
+// outage_promote_token from its last HA status snapshot) to request promotion
+// directly on the standby Hub when the primary Hub is unreachable.
+// Split-brain guard:
+//   - Always rejects when the configured primary is still reachable as primary.
+//   - When an exclusive lease arbiter (--lease-url) is configured, promotion
+//     MUST acquire the exclusive lease (failing with 409 if primary still holds it).
+//   - Without an exclusive lease arbiter, promotion REQUIRES explicit operator
+//     out-of-band isolation attestation (out_of_band_fenced: true).
+func (s *Server) haOutagePromote(w http.ResponseWriter, r *http.Request) {
+	setHACORS(w, r)
+	ha := s.ensureHA()
+	tok := strings.TrimSpace(r.Header.Get("X-Duomu-Outage-Token"))
+	if !ha.VerifyOutagePromoteToken(tok) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized outage promotion request"})
+		return
+	}
+	var body struct {
+		Action          string `json:"action"`
+		OutOfBandFenced bool   `json:"out_of_band_fenced"`
+	}
+	_ = decodeOptional(w, r, &body)
+
+	// Confirm configured primary is actually unreachable before promoting to prevent split-brain.
+	if primaryURL := strings.TrimSpace(ha.opts.PrimaryURL); primaryURL != "" {
+		if probe, err := ha.ProbeStandby(r.Context(), primaryURL); err == nil && probe.Reachable && probe.Role == "primary" {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": "primary hub is still reachable as primary; use normal failover from primary",
+				"code":  "primary_still_alive",
+			})
+			return
+		}
+	}
+	if strings.TrimSpace(ha.opts.LeaseURL) == "" && !body.OutOfBandFenced {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": errHAOutOfBandReq.Error(),
+			"code":  "out_of_band_isolation_required",
+		})
+		return
+	}
+	ha.mu.RLock()
+	nextEpoch := ha.cfg.Lease.Epoch + 1
+	adv := ha.opts.AdvertiseURL
+	ha.mu.RUnlock()
+	lease, err := ha.PromoteLocalWithExpect(nextEpoch, "outage-promote", ha.primaryName(), adv, "", 0)
+	if err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"role":        "primary",
+		"lease":       lease,
+		"standby_url": adv,
+	})
+}
+
+// ---------------------------------------------------------------- peer HA handlers
+
+func (s *Server) haPeerHealth(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	ha.mu.RLock()
+	role := ha.role
+	epoch := ha.cfg.Lease.Epoch
+	holder := ha.cfg.Lease.Holder
+	lastSync := ha.standbySyncAt
+	uploads := ha.uploadStatus
+	syncBytes := ha.standbySyncBytes
+	snapSHA := ha.standbySnapSHA
+	snapSeq := ha.standbySyncSeq
+	snapEpoch := ha.standbySnapEpoch
+	autoEligible := ha.autoEligible
+	graceMin := ha.cfg.GraceMin
+	policyVer := ha.policyVersion
+	ha.mu.RUnlock()
+
+	synced := !lastSync.IsZero() && snapSHA != "" && (epoch == 0 || snapEpoch >= epoch)
+	lagSec := -1
+	if synced {
+		lagSec = max(0, int(ha.now().Sub(lastSync).Seconds()))
+	} else if role == "primary" {
+		synced = true
+		lagSec = 0
+	}
+	connectedNodes := 0
+	if s.herdr != nil {
+		connectedNodes = s.herdr.OnlineRemoteCount()
+	}
+	totalNodes := 0
+	if s.auths != nil {
+		totalNodes = s.auths.machineCount()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"name":            ha.primaryName(),
+		"role":            role,
+		"version":         version,
+		"epoch":           epoch,
+		"lease_holder":    holder,
+		"synced":          synced,
+		"sync_lag_sec":    lagSec,
+		"last_sync_at":    lastSync,
+		"snap_sha256":     snapSHA,
+		"snap_seq":        snapSeq,
+		"uploads":         uploads,
+		"db_bytes":        syncBytes,
+		"connected_nodes": connectedNodes,
+		"total_nodes":     totalNodes,
+		"auto_eligible":   autoEligible,
+		"grace_min":       graceMin,
+		"policy_version":  policyVer,
+		"ready":           true,
+	})
+}
+
+func (s *Server) haPeerSyncSnapshot(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	haveEpoch, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-Duomu-HA-Have-Epoch")), 10, 64)
+	snap, notModified, err := ha.buildVersionedDBSnapshotFile(r.Context(), r.Header.Get("If-None-Match"), haveEpoch)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if snap.cleanup != nil {
+		defer snap.cleanup()
+	}
+	// A periodic pull must not overtake a fenced primary's final push.
+	// Failback still needs the DB from the demoted peer.
+	if ha.Role() == "fenced" {
+		w.Header().Set("X-Duomu-HA-Fenced", "1")
+	}
+	pVer, eligible, grace := ha.standbyPolicyForRequest(
+		r.Header.Get("X-Duomu-HA-Standby-URL"),
+		r.Header.Get("X-Duomu-HA-Standby-Name"),
+	)
+	w.Header().Set("ETag", `"`+snap.sha256+`"`)
+	w.Header().Set("X-Duomu-HA-Epoch", strconv.FormatUint(snap.epoch, 10))
+	w.Header().Set("X-Duomu-HA-Seq", strconv.FormatUint(snap.seq, 10))
+	w.Header().Set("X-Duomu-HA-SHA256", snap.sha256)
+	w.Header().Set("X-Duomu-HA-Policy-Ver", strconv.FormatUint(pVer, 10))
+	if eligible {
+		w.Header().Set("X-Duomu-HA-Auto-Eligible", "1")
+	} else {
+		w.Header().Set("X-Duomu-HA-Auto-Eligible", "0")
+	}
+	w.Header().Set("X-Duomu-HA-Grace-Min", strconv.Itoa(grace))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Vary", "Accept-Encoding")
+	if notModified {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	f, err := os.Open(snap.path)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if acceptsGzipEncoding(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err != nil {
+			log.Printf("ha: init gzip snapshot writer: %v", err)
+			return
+		}
+		if _, err := io.Copy(gz, f); err != nil {
+			log.Printf("ha: stream gzip snapshot failed: %v", err)
+			return
+		}
+		if err := gz.Close(); err != nil {
+			log.Printf("ha: finalize gzip snapshot failed: %v", err)
+		}
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(snap.size, 10))
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, f); err != nil {
+		log.Printf("ha: stream raw snapshot failed: %v", err)
+	}
+}
+
+func (s *Server) haPeerSyncPush(w http.ResponseWriter, r *http.Request) {
+	ha := s.ensureHA()
+	w.Header().Set("Accept-Encoding", "gzip")
+	ep, _ := strconv.ParseUint(r.Header.Get("X-Duomu-HA-Epoch"), 10, 64)
+	seq, _ := strconv.ParseUint(r.Header.Get("X-Duomu-HA-Seq"), 10, 64)
+	wantSHA := r.Header.Get("X-Duomu-HA-SHA256")
+
+	var (
+		src       io.Reader = http.MaxBytesReader(w, r.Body, haMaxSnapshotBytes+1)
+		closeSrc  func() error
+		gzrClosed bool
+	)
+	ce := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	switch ce {
+	case "", "identity":
+	case "gzip":
+		gzr, err := gzip.NewReader(src)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("invalid gzip snapshot: %v", err)})
+			return
+		}
+		defer func() {
+			if !gzrClosed {
+				_ = gzr.Close()
+			}
+		}()
+		src = gzr
+		closeSrc = func() error {
+			gzrClosed = true
+			return gzr.Close()
+		}
+	default:
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": fmt.Sprintf("unsupported Content-Encoding %q", ce)})
+		return
+	}
+
+	n, err := ha.receiveSyncSnapshotStream(r.Context(), ep, seq, wantSHA, src, closeSrc)
+	if err != nil {
+		status := http.StatusConflict
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	if r.Header.Get("X-Duomu-HA-Final") == "1" {
+		primary, err := ha.normalizeRemoteHAURL(ha.opts.PrimaryURL)
+		if err == nil {
+			ha.mu.RLock()
+			snap := ha.standbySnapPath
+			ha.mu.RUnlock()
+			err = ha.pullUploads(r.Context(), primary, ha.PeerToken(), snap)
+		}
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("X-Duomu-HA-Uploads", "verified")
+	}
+	if rawVer := strings.TrimSpace(r.Header.Get("X-Duomu-HA-Policy-Ver")); rawVer != "" {
+		pVer, _ := strconv.ParseUint(rawVer, 10, 64)
+		elig := strings.TrimSpace(r.Header.Get("X-Duomu-HA-Auto-Eligible")) == "1"
+		grace, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Duomu-HA-Grace-Min")))
+		_ = ha.ApplyStandbyPolicy(pVer, elig, grace)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size_bytes": n, "sync_lag_sec": 0})
+}
+
+func (s *Server) haPeerPromote(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Epoch           uint64 `json:"epoch"`
+		Action          string `json:"action"`
+		Holder          string `json:"holder"`
+		HolderURL       string `json:"holder_url"`
+		ExpectedSnapSHA string `json:"expected_snap_sha"`
+		ExpectedSnapSeq uint64 `json:"expected_snap_seq"`
+	}
+	_ = decode(w, r, &body)
+	ha := s.ensureHA()
+	lease, err := ha.PromoteLocalWithExpect(body.Epoch, body.Action, body.Holder, body.HolderURL, body.ExpectedSnapSHA, body.ExpectedSnapSeq)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": "primary", "lease": lease})
+}
+
+func (s *Server) haPeerPolicy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PolicyVersion uint64 `json:"policy_version"`
+		AutoEligible  bool   `json:"auto_eligible"`
+		GraceMin      int    `json:"grace_min"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	ha := s.ensureHA()
+	if err := ha.ApplyStandbyPolicy(body.PolicyVersion, body.AutoEligible, body.GraceMin); err != nil {
+		writeHAError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) haPeerDemote(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Epoch  uint64 `json:"epoch"`
+		Action string `json:"action"`
+		Holder string `json:"holder"`
+	}
+	_ = decode(w, r, &body)
+	ha := s.ensureHA()
+	lease, err := ha.DemoteLocal(body.Epoch, body.Action, body.Holder)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": "standby", "lease": lease})
+}
+
+// ---------------------------------------------------------------- node HA handlers
+
+func (s *Server) nodePing(w http.ResponseWriter, r *http.Request) {
+	home := s.home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"free_gb": diskFreeGB(home),
+	})
+}
+
+func (s *Server) nodeHAColdSnapshot(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512<<20))
+	if err != nil || len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid snapshot body"})
+		return
+	}
+	home := s.home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	format := strings.TrimSpace(r.Header.Get("X-Duomu-HA-Format"))
+	wantSHA := strings.TrimSpace(r.Header.Get("X-Duomu-HA-SHA256"))
+	primaryName := strings.TrimSpace(r.Header.Get("X-Duomu-HA-Primary"))
+	manifest, dbPath, err := s.commitColdBackupOnNode(r.Context(), home, format, wantSHA, primaryName, data)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"generation":     manifest.Generation,
+		"path":           dbPath,
+		"size_bytes":     manifest.BundleBytes,
+		"file_count":     len(manifest.Files),
+		"files":          coldFileSummaryWithSizes(manifest.Files, manifest.fileSizes),
+		"free_gb":        diskFreeGB(home),
+		"mirror_warning": manifest.MirrorWarning,
+	})
+}

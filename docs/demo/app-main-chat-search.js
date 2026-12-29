@@ -93,12 +93,18 @@ duomuApp.register(function* (shared) {
     return hit.status || "";
   }
 
-  const localTaskMatches = (q) => {
+  const localTaskMatches = (q, strictProject = "") => {
     const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const wantProj = String(strictProject || "").toLowerCase();
     return shared.sup.workers.flatMap((w) => {
       if (!w.searchable || w.conv) return [];
       const live = (0, shared.liveWorkerPane)(w);
       if (!live) return [];
+      if (wantProj) {
+        const cwd = live.cwd || w.cwd || "";
+        const proj = cwd ? String(shared.base?.(shared.repoOf?.(cwd) || cwd) || "").toLowerCase() : "";
+        if (proj !== wantProj) return [];
+      }
       const label = live.topic || w.name;
       const text = (label + " " + w.name).toLowerCase();
       return words.every((word) => text.includes(word))
@@ -189,12 +195,22 @@ duomuApp.register(function* (shared) {
     };
   }
 
-  async function searchMainChat(q, scope, signal, pageState = "") {
+  function bookmarkMatchesStrictProject(bm, strictProject) {
+    if (!strictProject) return true;
+    const want = String(strictProject).trim().toLowerCase();
+    if (!want) return false;
+    // Consume only authoritative backend-resolved project attribution so
+    // server-side conflicts and missing/removed sources stay excluded.
+    return typeof bm?.project === "string" && bm.project.trim().toLowerCase() === want;
+  }
+
+  async function searchMainChat(q, scope, signal, pageState = "", scopeOpts = null) {
+    const strictProject = scopeOpts?.strict && scopeOpts?.project ? String(scopeOpts.project) : "";
     const bookmarkQuery = shared.parseBookmarkSearchQuery(q);
     const onlyBookmarks = scope === "bookmarks" || bookmarkQuery.onlyBookmark;
     const parsed = taskQuery.parse(onlyBookmarks ? "" : q);
     if (onlyBookmarks) {
-      const bookmarks = shared.matchBookmarksForSearch(q);
+      const bookmarks = shared.matchBookmarksForSearch(q).filter((bm) => bookmarkMatchesStrictProject(bm, strictProject));
       const group = !q ? "search.groupAllBookmarks" : "";
       const bookmarkHits = bookmarks.map((bookmark) => ({ bookmark, key: "bookmark:" + bookmark.id, group }));
       return { hits: bookmarkHits, total: bookmarkHits.length };
@@ -216,6 +232,10 @@ duomuApp.register(function* (shared) {
       const params = new URLSearchParams({ q: textQ, limit: String(pageSize) });
       if (browse) params.set("browse", "1");
       if (pageState.chatCursor) params.set("cursor", pageState.chatCursor);
+      if (strictProject) {
+        params.set("project", strictProject);
+        params.set("strict_project_scope", "1");
+      }
       let data;
       try {
         data = await (0, shared.api)(`/api/super/search?${params}`, { signal });
@@ -264,6 +284,10 @@ duomuApp.register(function* (shared) {
       params.set("task_q", parsed.textQuery);
       params.set("task_status", parsed.status);
     }
+    if (strictProject) {
+      params.set("project", strictProject);
+      params.set("strict_project_scope", "1");
+    }
     if (typeof pageState === "string" && pageState) params.set("cursor", pageState);
     let data, error;
     try {
@@ -272,12 +296,14 @@ duomuApp.register(function* (shared) {
       if (signal.aborted) throw err;
       error = true;
     }
-    const localTasks = localTaskMatches(parsed.textQuery);
+    const localTasks = localTaskMatches(parsed.textQuery, strictProject);
     const allTasks = taskHits([...(data?.workers || []), ...localTasks], parsed)
       .map((task) => ({ ...task, key: "task:" + task.href }));
     const bookmarkHits = pureStatusFilter
       ? []
-      : shared.matchBookmarksForSearch(q).map((bookmark) => ({ bookmark, key: "bookmark:" + bookmark.id }));
+      : shared.matchBookmarksForSearch(q)
+        .filter((bm) => bookmarkMatchesStrictProject(bm, strictProject))
+        .map((bookmark) => ({ bookmark, key: "bookmark:" + bookmark.id }));
     const seenKeys = new Set();
     const messages = [];
     for (const msg of (data?.results || [])) {
@@ -386,7 +412,7 @@ duomuApp.register(function* (shared) {
     (0, shared.setReply)({ who, text });
   }
 
-  async function jumpMainSearchHit(hit) {
+  async function jumpMainSearchHit(hit, highlightQuery = "") {
     if (hit.href) { (0, shared.followHash)(hit.href); return; }
     if (hit.bookmark) {
       if (shared.view !== "collie") {
@@ -396,7 +422,7 @@ duomuApp.register(function* (shared) {
       if (shared.view === "collie") await shared.jumpToBookmark(hit.bookmark);
       return;
     }
-    if (shared.view === "collie") await shared.jumpToEntry(hit.id);
+    if (shared.view === "collie") await shared.jumpToEntry(hit.id, highlightQuery ? { highlightQuery } : undefined);
     else (0, shared.followHash)("#/collie?entry=" + encodeURIComponent(hit.id));
   }
 });

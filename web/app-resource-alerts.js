@@ -1,6 +1,11 @@
 duomuApp.register(function* (shared) {
   "use strict";
-  yield { get renderResourceAlerts() { return renderResourceAlerts; } };
+  yield {
+    get renderResourceAlerts() { return renderResourceAlerts; },
+    get allAlertItems() { return lastItems; },
+    get activeAlertItems() { return lastVisibleItems; },
+    get hasComputedAlerts() { return hasComputedAlerts; },
+  };
 
   const tx = (key, zh, vars) => (0, shared.tx)(key, zh, vars);
   const esc = (value) => (0, shared.esc)(value);
@@ -21,7 +26,9 @@ duomuApp.register(function* (shared) {
 
   let lastSignature = "";
   let lastItems = [];
+  let lastVisibleItems = [];
   let lastSnoozed = [];
+  let hasComputedAlerts = false;
   let inlineSnoozeId = null;
   let expiryTimer = null;
   const seenActiveIds = new Set();
@@ -329,7 +336,7 @@ duomuApp.register(function* (shared) {
     expiryTimer?.unref?.();
   }
 
-  function renderResourceAlerts() {
+  function renderResourceAlerts({ readOnlySnooze = false } = {}) {
     const bar = (0, shared.$)("#resource-alert-bar");
     if (!bar) return;
     const M = model();
@@ -354,10 +361,10 @@ duomuApp.register(function* (shared) {
       })
       : [];
 
-    const isLiveAlerts = !sseUnstable && (
+    const isLiveAlerts = !readOnlySnooze && !sseUnstable && (
       typeof shared.sup?.liveAlerts === "boolean" ? shared.sup.liveAlerts : shared.sup?.live === true
     );
-    const isLiveFallback = !sseUnstable && (
+    const isLiveFallback = !readOnlySnooze && !sseUnstable && (
       typeof shared.sup?.liveFallback === "boolean"
         ? shared.sup.liveFallback
         : (shared.sup?.live === true && (
@@ -365,22 +372,27 @@ duomuApp.register(function* (shared) {
         ))
     );
     const reconciled = M
-      ? M.reconcileLiveState({
-        items,
-        snoozedMap: M.readSnoozed(),
-        seenActiveIds,
-        isLiveAlerts,
-        isLiveFallback,
-        hasFailover: Boolean(failoverView),
-        sseDown,
-        nowMs,
-      })
+      ? (readOnlySnooze
+        ? M.reconcileSnoozed(items, M.readSnoozed(), nowMs, { pruneMissing: false })
+        : M.reconcileLiveState({
+          items,
+          snoozedMap: M.readSnoozed(),
+          seenActiveIds,
+          isLiveAlerts,
+          isLiveFallback,
+          hasFailover: Boolean(failoverView),
+          sseDown,
+          nowMs,
+        }))
       : { visible: items, snoozed: [], nextMap: {}, changed: false, nextExpiryMs: null };
-    if (M && reconciled.changed) M.writeSnoozed(reconciled.nextMap);
+    if (M && !readOnlySnooze && reconciled.changed) M.writeSnoozed(reconciled.nextMap);
     scheduleExpiry(reconciled.nextExpiryMs, nowMs);
 
     lastItems = items;
+    lastVisibleItems = reconciled.visible;
     lastSnoozed = reconciled.snoozed;
+    hasComputedAlerts = true;
+    if (typeof shared.syncDockBadge === "function") shared.syncDockBadge();
 
     if (inlineSnoozeId && !reconciled.visible.some((i) => i.id === inlineSnoozeId)) {
       inlineSnoozeId = null;
@@ -498,5 +510,15 @@ duomuApp.register(function* (shared) {
     inlineSnoozeId = null;
     lastSignature = "";
     renderResourceAlerts();
+  });
+
+  globalThis.addEventListener?.("storage", (event) => {
+    const key = model()?.STORAGE_KEY;
+    if (!key) return;
+    if (event.key !== null && event.key !== key) return;
+    closePop(false);
+    inlineSnoozeId = null;
+    lastSignature = "";
+    renderResourceAlerts({ readOnlySnooze: true });
   });
 });

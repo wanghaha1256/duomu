@@ -121,7 +121,7 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	if _, ok := sp.workerMatchesGenerationLocked(name, w, createdAt); !ok || w.Stopped || w.stopping {
 		return
 	}
-	sp.failWorkerDocTurnLocked(w, docWorkerExited)
+	sp.failWorkerConvTurnLocked(w, docWorkerExited)
 	sp.settleTimerRunForWorkerLocked(w.Name, "", timerRunStatusFailed, w.Name+" 的 CLI 已退出", orStr(tail, w.Kind+" is no longer running in its pane"), sp.now())
 	if w.CompletionSeq > 0 || !w.ReportAt.IsZero() {
 		t := sp.ingestWorkerEventLocked(w.Thread, w.Name, fmt.Sprintf(
@@ -170,10 +170,11 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool) {
 		}
 		sp.mu.Unlock()
 		keepTrigger := false
+		answerQueued := false
 		if trigger != "" {
 			defer func() {
 				if !keepTrigger {
-					sp.clearConvTrigger(w, trigger)
+					sp.clearConvTriggerWithCleanup(w, trigger, !answerQueued)
 				}
 			}()
 		}
@@ -300,6 +301,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked bool) {
 				sp.notifyConvErrorForTrigger(w, trigger, fmt.Sprintf("专属助手 %s 的回答未加入发送队列，请在 Duomu 中查看原会话。", w.Name))
 			}
 		} else {
+			answerQueued = true
 			sp.settleTimerRunForWorker(snapshot.Name, trigger, timerRunStatusOK, text, "")
 			sp.clearWorkerRecovery(w)
 		}
@@ -376,17 +378,21 @@ func (sp *Super) failWorkerConvTurnLocked(w *Worker, reason string) {
 	if w.ConvTrigger == "" {
 		return
 	}
+	trigID := w.ConvTrigger
 	if isDocWorker(w) {
-		request, err := sp.deliveryTriggerLocked(w.ConvTrigger)
+		request, err := sp.deliveryTriggerLocked(trigID)
 		if err != nil {
 			log.Printf("worker %s: read interrupted document turn: %v", w.Name, err)
 		} else if sp.s.ext != nil {
 			sp.s.ext.failDocTurn(request, reason)
 		}
 	}
+	_, convID, _ := channelOf(w.Thread)
+	progressRef, progressMsgID := w.ConvProgressRef, w.ConvProgressMsgID
 	w.ConvTrigger = ""
-	w.ConvStartedAt, w.ConvProgressAt = time.Time{}, time.Time{}
+	w.clearConvProgressState()
 	sp.changed()
+	sp.cleanupConvProgressAsync(convID, trigID, progressRef, progressMsgID)
 }
 
 func (sp *Super) failWorkerDocTurnLocked(w *Worker, reason string) {
@@ -553,16 +559,29 @@ func (sp *Super) workerDialogCurrentLocked(w *Worker, pane string) bool {
 }
 
 func (sp *Super) clearConvTrigger(w *Worker, trigger string) {
+	sp.clearConvTriggerWithCleanup(w, trigger, true)
+}
+
+func (sp *Super) clearConvTriggerWithCleanup(w *Worker, trigger string, recallProgress bool) {
+	var convID, progressRef, progressMsgID string
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	if sp.st.Workers[w.Name] != w || w.ConvTrigger != trigger {
+		sp.mu.Unlock()
 		return
 	}
+	if recallProgress {
+		_, convID, _ = channelOf(w.Thread)
+		progressRef, progressMsgID = w.ConvProgressRef, w.ConvProgressMsgID
+	}
 	w.ConvTrigger = ""
-	w.ConvStartedAt, w.ConvProgressAt = time.Time{}, time.Time{}
+	w.clearConvProgressState()
 	sp.changed()
 	if err := sp.flushLocked(); err != nil {
 		log.Printf("worker %s: save completed conversation turn: %v", w.Name, err)
+	}
+	sp.mu.Unlock()
+	if recallProgress {
+		sp.cleanupConvProgressAsync(convID, trigger, progressRef, progressMsgID)
 	}
 }
 

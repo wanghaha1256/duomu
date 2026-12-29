@@ -2,6 +2,7 @@ package duomu
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -30,15 +31,16 @@ type Server struct {
 	web             fs.FS
 	webBuildCache   webBuildCache
 	sup             *Super
+	ha              *haManager // hub only: warm/cold HA failover & latency aggregation
 	kbOwnerEngine   *kbEngine
 	kbSourceHost    *Server
 	kbRemoteSources *kbRemoteSources
 	kbRuntimeNode   *kbOwnerRuntime
 	kbPlacement     *kbPlacement
 	kbResourceHop   func(http.ResponseWriter, *http.Request, http.HandlerFunc, bool)
-	ext             *extHost // hub only: extensions and their conversations
-	auths           *Auth    // hub only: paired devices and computers
-	node            bool     // serving the node API inside a tunnel (no auth, no super)
+	ext             *extHost   // hub only: extensions and their conversations
+	auths           *Auth      // hub only: paired devices and computers
+	node            bool       // serving the node API inside a tunnel (no auth, no super)
 	routerFilesMu   sync.Mutex // node only: serializes /api/router/files snapshots and updates
 
 	port       int      // hub only: listening port, for addresses
@@ -132,6 +134,17 @@ type Server struct {
 
 	promptButtonsMu    sync.Mutex
 	promptButtonsCache *promptButtonsState
+
+	haAttachMu       sync.Mutex
+	haWriteMu        sync.RWMutex
+	haRuntimeMu      sync.Mutex
+	haRuntimeCancel  context.CancelFunc
+	haRuntimeDone    <-chan struct{}
+	haRuntimeFactory func() (context.CancelFunc, <-chan struct{})
+	coldCommitMu     sync.Mutex
+	nodeHubsMu       sync.RWMutex
+	nodeHubs         []string
+	nodeConfigDir    string
 }
 
 func (s *Server) Routes() http.Handler {
@@ -162,7 +175,8 @@ func (s *Server) Routes() http.Handler {
 	}
 	s.pushRoutes(mux)
 	s.hubRoutes(mux)
-	h := securityHeaders(compress(cors(mux)))
+	s.haRoutes(mux)
+	h := securityHeaders(compress(cors(s.haLeaseGate(mux))))
 	preview := securityHeaders(compress(http.HandlerFunc(s.servePreview)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A module's own host is its site, through the hub: none of Duomu's routes.
@@ -283,6 +297,11 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("POST "+nodeSessionSearchPath, s.nodeSearchSessions)
 	mux.HandleFunc("POST "+nodeSessionSearchDeletePath, s.nodeSearchSessionsDelete)
 	mux.Handle("POST "+nodeDiskScanPath, compress(http.HandlerFunc(s.nodeDiskScan)))
+	mux.HandleFunc("GET "+nodePingPath, s.nodePing)
+	mux.HandleFunc("GET "+nodeColdUploadsPath, s.nodeColdUploads)
+	mux.HandleFunc("PUT "+nodeColdUploadsPath, s.nodeColdUploads)
+	mux.HandleFunc("POST "+nodeHAColdSnapshotPath, s.nodeHAColdSnapshot)
+	mux.HandleFunc("POST "+nodeHAHubsPath, s.nodeHAHubs)
 	if s.kbRuntimeNode != nil {
 		mux.HandleFunc(kbOwnerPath, s.kbRuntimeNode.serveNode)
 	}
@@ -402,6 +421,7 @@ func isRouterControlPlaneRoute(r *http.Request) bool {
 		p == "/api/super/stop" ||
 		p == "/api/super/settings" ||
 		p == "/api/super/dream" ||
+		p == "/api/super/uploads/gc" ||
 		p == threadDeletePath ||
 		strings.HasPrefix(p, "/api/super/router/") ||
 		strings.HasPrefix(p, "/api/super/watches"):
@@ -618,6 +638,10 @@ func crossSite(r *http.Request) bool {
 func cors(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if crossSite(r) && strings.HasPrefix(r.URL.Path, "/api/") {
+			if r.Method == http.MethodOptions && (r.URL.Path == "/api/ha/outage-promote" || r.URL.Path == "/api/ha/probe") {
+				h.ServeHTTP(w, r)
+				return
+			}
 			hd := w.Header()
 			hd.Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
 			hd.Add("Vary", "Origin")

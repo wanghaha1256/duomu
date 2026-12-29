@@ -38,6 +38,9 @@ type OutboxItem struct {
 	DocReply           *larkDocReplyRoute    `json:"doc_reply,omitempty"`
 	Personal           *larkBotPersonalRoute `json:"personal,omitempty"`
 	ManualHuman        bool                  `json:"manual_human,omitempty"`
+	AutoProgress       bool                  `json:"auto_progress,omitempty"`
+	ProgressRecalled   bool                  `json:"progress_recalled,omitempty"`
+	LegacyDupProgress  bool                  `json:"legacy_dup_progress,omitempty"`
 	WatchRuleID        string                `json:"watch_rule_id,omitempty"`
 	WatchMsgKey        string                `json:"watch_msg_key,omitempty"`
 	WatchReplyKind     string                `json:"watch_reply_kind,omitempty"`
@@ -78,7 +81,19 @@ func (st *extStore) putOutIf(o *OutboxItem, from ...string) error {
 }
 
 func (st *extStore) putOutIfChanged(o *OutboxItem, from ...string) (bool, error) {
-	return putOutIfChangedExec(st.db, o, from...)
+	tx, err := st.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	changed, err := putOutIfChangedExec(tx, o, from...)
+	if err != nil || !changed {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func putOutIfChangedExec(w inboxWriter, o *OutboxItem, from ...string) (bool, error) {
@@ -103,6 +118,10 @@ func putOutIfChangedExec(w inboxWriter, o *OutboxItem, from ...string) (bool, er
 			log.Printf("ext: record trigger answer: %v", err)
 			return false, err
 		}
+		if err := enqueueProgressRecallsExec(w, o); err != nil {
+			log.Printf("ext: enqueue progress recalls: %v", err)
+			return false, err
+		}
 	}
 	return n > 0, nil
 }
@@ -120,6 +139,655 @@ func toAny(ss []string) []any {
 }
 
 func (st *extStore) putOut(o *OutboxItem) error { return putOut(st.db, o) }
+
+type progressRecallTodo struct {
+	Conv      string
+	MsgID     string
+	Ref       string
+	TriggerID string
+	State     string // recall | verify | exhausted
+	Checks    int
+}
+
+type progressReceiptTodo struct {
+	Ref       string
+	Conv      string
+	TriggerID string
+}
+
+const (
+	progressRecallStateRecall    = "recall"
+	progressRecallStateVerify    = "verify"
+	progressRecallStateExhausted = "exhausted"
+	progressRecallVerifyMax      = 5
+
+	autoProgressPartialIndexWhere = `json_extract(data, '$.auto_progress') = 1 AND json_extract(data, '$.kind') = 'progress' AND COALESCE(json_extract(data, '$.trigger'), '') != ''`
+	autoProgressLookupWhere       = `conv = ? AND json_extract(data, '$.trigger') = ? AND ` + autoProgressPartialIndexWhere
+	sentAutoProgressLookupWhere   = autoProgressLookupWhere + ` AND state = ? AND COALESCE(json_extract(data, '$.message_id'), '') != '' AND COALESCE(json_extract(data, '$.progress_recalled'), 0) = 0`
+)
+
+func isOutboxTerminalState(state string) bool {
+	switch state {
+	case extproto.DeliverySent, extproto.DeliveryFailed, extproto.DeliveryExpired, extproto.DeliveryUncertain:
+		return true
+	default:
+		return false
+	}
+}
+
+func enqueueProgressRecallsExec(w inboxWriter, o *OutboxItem) error {
+	if o == nil || !strings.HasPrefix(o.Conv, larkxID+":") {
+		return nil
+	}
+	nowUnix := time.Now().Unix()
+	if (o.AutoProgress || o.LegacyDupProgress) && o.Kind == extproto.KindProgress && o.State == extproto.DeliveryExpired && o.MessageID == "" && o.Ref != "" {
+		if err := enqueueProgressReceiptExec(w, o, nowUnix); err != nil {
+			return err
+		}
+	}
+	if o.Trigger == "" {
+		return nil
+	}
+	if (o.Kind == extproto.KindAnswer || o.Kind == extproto.KindResult) && isOutboxTerminalState(o.State) {
+		_, err := w.Exec(`
+			INSERT OR IGNORE INTO ext_progress_recalls(conv, msg_id, ref, trigger_id, created_at, state, checks)
+			SELECT conv, json_extract(data, '$.message_id'), ref, json_extract(data, '$.trigger'), ?, ?, 0
+			FROM ext_outbox
+			WHERE `+sentAutoProgressLookupWhere,
+			nowUnix, progressRecallStateRecall, o.Conv, o.Trigger, extproto.DeliverySent,
+		)
+		return err
+	}
+	if o.AutoProgress && o.Kind == extproto.KindProgress && o.State == extproto.DeliverySent && o.MessageID != "" {
+		_, err := w.Exec(`
+			INSERT OR IGNORE INTO ext_progress_recalls(conv, msg_id, ref, trigger_id, created_at, state, checks)
+			SELECT ?, ?, ?, ?, ?, ?, 0
+			WHERE EXISTS (
+				SELECT 1 FROM ext_trigger_answers
+				WHERE conv = ? AND trigger_id = ?
+				UNION ALL
+				SELECT 1 FROM ext_outbox
+				WHERE conv = ?
+				  AND state IN (?, ?, ?, ?)
+				  AND json_extract(data, '$.trigger') = ?
+				  AND json_extract(data, '$.kind') IN (?, ?)
+			)`,
+			o.Conv, o.MessageID, o.Ref, o.Trigger, nowUnix, progressRecallStateRecall,
+			o.Conv, o.Trigger,
+			o.Conv, extproto.DeliverySent, extproto.DeliveryFailed, extproto.DeliveryExpired, extproto.DeliveryUncertain,
+			o.Trigger, extproto.KindAnswer, extproto.KindResult,
+		)
+		return err
+	}
+	return nil
+}
+
+func (st *extStore) enqueueProgressRecall(conv, msgID, ref, triggerID string, at time.Time) {
+	if st == nil || conv == "" || msgID == "" {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if _, err := st.db.Exec(
+		`INSERT OR IGNORE INTO ext_progress_recalls(conv, msg_id, ref, trigger_id, created_at, state, checks) VALUES(?,?,?,?,?,?,0)`,
+		conv, msgID, ref, triggerID, at.Unix(), progressRecallStateRecall,
+	); err != nil {
+		log.Printf("ext: enqueue progress recall %s/%s: %v", conv, msgID, err)
+	}
+}
+
+func (st *extStore) progressRecallTodo(conv, msgID string) (*progressRecallTodo, error) {
+	var t progressRecallTodo
+	err := st.db.QueryRow(
+		`SELECT conv, msg_id, ref, trigger_id, state, checks FROM ext_progress_recalls WHERE conv = ? AND msg_id = ?`,
+		conv, msgID,
+	).Scan(&t.Conv, &t.MsgID, &t.Ref, &t.TriggerID, &t.State, &t.Checks)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &t, err
+}
+
+// beginProgressRecall records the verify-only state before the write RPC can leave the hub.
+func (st *extStore) beginProgressRecall(conv, msgID string) (bool, error) {
+	res, err := st.db.Exec(`UPDATE ext_progress_recalls SET state = ? WHERE conv = ? AND msg_id = ? AND state = ?`,
+		progressRecallStateVerify, conv, msgID, progressRecallStateRecall)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// requeueUnstartedProgressRecall is safe only after a definite pre-write refusal.
+func (st *extStore) requeueUnstartedProgressRecall(conv, msgID string) error {
+	_, err := st.db.Exec(`UPDATE ext_progress_recalls SET state = ? WHERE conv = ? AND msg_id = ? AND state = ? AND checks = 0`,
+		progressRecallStateRecall, conv, msgID, progressRecallStateVerify)
+	return err
+}
+
+// beginProgressRecallCheck charges each read-only RPC, even if it fails or the hub exits.
+// The exhausted row keeps later enqueue attempts from starting another write.
+func (st *extStore) beginProgressRecallCheck(conv, msgID string) (bool, error) {
+	res, err := st.db.Exec(`UPDATE ext_progress_recalls SET checks = checks + 1,
+		state = CASE WHEN checks + 1 >= ? THEN ? ELSE state END
+		WHERE conv = ? AND msg_id = ? AND state = ? AND checks < ?`,
+		progressRecallVerifyMax, progressRecallStateExhausted, conv, msgID, progressRecallStateVerify, progressRecallVerifyMax)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func (st *extStore) hasProgressRecall(conv, msgID string) bool {
+	if st == nil || conv == "" || msgID == "" {
+		return false
+	}
+	var hit int
+	err := st.db.QueryRow(`SELECT 1 FROM ext_progress_recalls WHERE conv = ? AND msg_id = ? LIMIT 1`, conv, msgID).Scan(&hit)
+	return err == nil
+}
+
+func (st *extStore) hasTerminalFinalReply(conv, trigger string) bool {
+	if st == nil || conv == "" || trigger == "" {
+		return false
+	}
+	var hit int
+	err := st.db.QueryRow(`
+		SELECT 1 FROM ext_trigger_answers
+		WHERE conv = ? AND trigger_id = ?
+		UNION ALL
+		SELECT 1 FROM ext_outbox
+		WHERE conv = ?
+		  AND state IN (?, ?, ?, ?)
+		  AND json_extract(data, '$.trigger') = ?
+		  AND json_extract(data, '$.kind') IN (?, ?)
+		LIMIT 1`,
+		conv, trigger,
+		conv, extproto.DeliverySent, extproto.DeliveryFailed, extproto.DeliveryExpired, extproto.DeliveryUncertain,
+		trigger, extproto.KindAnswer, extproto.KindResult,
+	).Scan(&hit)
+	return err == nil
+}
+
+func (st *extStore) pendingProgressRecalls() []progressRecallTodo {
+	if st == nil {
+		return nil
+	}
+	rows, err := st.db.Query(`SELECT conv, msg_id, ref, trigger_id, state, checks FROM ext_progress_recalls WHERE state != ? ORDER BY created_at, conv, msg_id`, progressRecallStateExhausted)
+	if err != nil {
+		log.Printf("ext: list progress recalls: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []progressRecallTodo
+	for rows.Next() {
+		var t progressRecallTodo
+		if rows.Scan(&t.Conv, &t.MsgID, &t.Ref, &t.TriggerID, &t.State, &t.Checks) == nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (st *extStore) pendingProgressRecallsForTrigger(conv, trigger string) []progressRecallTodo {
+	if st == nil || conv == "" || trigger == "" {
+		return nil
+	}
+	rows, err := st.db.Query(`SELECT conv, msg_id, ref, trigger_id, state, checks FROM ext_progress_recalls WHERE conv = ? AND trigger_id = ? AND state != ? ORDER BY created_at, msg_id`, conv, trigger, progressRecallStateExhausted)
+	if err != nil {
+		log.Printf("ext: list progress recalls for trigger: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []progressRecallTodo
+	for rows.Next() {
+		var t progressRecallTodo
+		if rows.Scan(&t.Conv, &t.MsgID, &t.Ref, &t.TriggerID, &t.State, &t.Checks) == nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (st *extStore) completeProgressRecall(conv, msgID, ref string) error {
+	tx, err := st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE ext_outbox SET data = json_set(data, '$.progress_recalled', json('true')) WHERE ref = ?`, ref)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		if _, err := tx.Exec(`DELETE FROM ext_progress_recalls WHERE conv = ? AND msg_id = ?`, conv, msgID); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec(`UPDATE ext_progress_recalls SET state = ? WHERE conv = ? AND msg_id = ?`,
+		progressRecallStateExhausted, conv, msgID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (st *extStore) trimProgressRecalls(before time.Time) {
+	if st == nil {
+		return
+	}
+	// Keep attempted recalls until their outbox history has been trimmed.
+	if _, err := st.db.Exec(`DELETE FROM ext_progress_recalls WHERE created_at < ?
+		AND (state = ? OR (created_at < ? AND NOT EXISTS (
+			SELECT 1 FROM ext_outbox WHERE ref = ext_progress_recalls.ref
+		)))`, before.Unix(), progressRecallStateRecall,
+		before.Add(outboxGiveUp-outboxKeep).Unix()); err != nil {
+		log.Printf("ext: trim progress recalls: %v", err)
+	}
+}
+
+func enqueueProgressReceiptExec(w inboxWriter, o *OutboxItem, at int64) error {
+	_, err := w.Exec(`INSERT OR IGNORE INTO ext_progress_receipts(ref, conv, trigger_id, created_at) VALUES(?,?,?,?)`,
+		o.Ref, o.Conv, o.Trigger, at)
+	return err
+}
+
+func (st *extStore) pendingProgressReceipts() []progressReceiptTodo {
+	if st == nil {
+		return nil
+	}
+	rows, err := st.db.Query(`SELECT ref, conv, trigger_id FROM ext_progress_receipts ORDER BY created_at, ref`)
+	if err != nil {
+		log.Printf("ext: list progress receipts: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []progressReceiptTodo
+	for rows.Next() {
+		var t progressReceiptTodo
+		if rows.Scan(&t.Ref, &t.Conv, &t.TriggerID) == nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (st *extStore) deleteProgressReceipt(ref string) {
+	if st == nil || ref == "" {
+		return
+	}
+	if _, err := st.db.Exec(`DELETE FROM ext_progress_receipts WHERE ref = ?`, ref); err != nil {
+		log.Printf("ext: delete progress receipt %s: %v", ref, err)
+	}
+}
+
+func (st *extStore) trimProgressReceipts(before time.Time) {
+	if st == nil {
+		return
+	}
+	if _, err := st.db.Exec(`DELETE FROM ext_progress_receipts WHERE created_at < ?`, before.Unix()); err != nil {
+		log.Printf("ext: trim progress receipts: %v", err)
+	}
+}
+
+// resolveProgressReceiptSent records a recovered message ID for a previously
+// migrated or expired progress ref, atomically enqueuing a durable recall todo
+// and removing the receipt check row.
+func (st *extStore) resolveProgressReceiptSent(ref, msgID string, at time.Time) (*OutboxItem, bool, error) {
+	if st == nil || ref == "" || msgID == "" {
+		return nil, false, nil
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	var raw string
+	err = tx.QueryRow(`SELECT data FROM ext_outbox WHERE ref = ?`, ref).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, derr := tx.Exec(`DELETE FROM ext_progress_receipts WHERE ref = ?`, ref); derr != nil {
+			return nil, false, derr
+		}
+		return nil, false, tx.Commit()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var o OutboxItem
+	if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		return nil, false, err
+	}
+	o.State = extproto.DeliverySent
+	o.MessageID = msgID
+	o.Reason = ""
+	if o.DoneAt.IsZero() {
+		o.DoneAt = at
+	}
+	b, err := json.Marshal(&o)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(`UPDATE ext_outbox SET state = ?, data = ? WHERE ref = ?`, o.State, string(b), o.Ref); err != nil {
+		return nil, false, err
+	}
+	queued := false
+	if strings.HasPrefix(o.Conv, larkxID+":") && !o.ProgressRecalled {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO ext_progress_recalls(conv, msg_id, ref, trigger_id, created_at, state, checks) VALUES(?,?,?,?,?,?,0)`,
+			o.Conv, msgID, o.Ref, o.Trigger, at.Unix(), progressRecallStateRecall,
+		); err != nil {
+			return nil, false, err
+		}
+		queued = true
+	}
+	if _, err := tx.Exec(`DELETE FROM ext_progress_receipts WHERE ref = ?`, ref); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &o, queued, nil
+}
+
+func (st *extStore) resolveProgressReceiptUncertain(ref, reason string, at time.Time) error {
+	if st == nil || ref == "" {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var raw string
+	err = tx.QueryRow(`SELECT data FROM ext_outbox WHERE ref = ?`, ref).Scan(&raw)
+	if err == nil {
+		var o OutboxItem
+		if json.Unmarshal([]byte(raw), &o) == nil && o.State != extproto.DeliverySent {
+			o.State = extproto.DeliveryUncertain
+			if reason != "" {
+				o.Reason = reason
+			}
+			if o.DoneAt.IsZero() {
+				o.DoneAt = at
+			}
+			if b, merr := json.Marshal(&o); merr == nil {
+				if _, uerr := tx.Exec(`UPDATE ext_outbox SET state = ?, data = ? WHERE ref = ?`, o.State, string(b), o.Ref); uerr != nil {
+					return uerr
+				}
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM ext_progress_receipts WHERE ref = ?`, ref); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// stopPendingProgress atomically stops replay and hands the ref to receipt recovery.
+func (st *extStore) stopPendingProgress(o *OutboxItem) error {
+	tx, err := st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	changed, err := putOutIfChangedTx(tx, o, outPending)
+	if err != nil || !changed {
+		return err
+	}
+	if err := enqueueProgressReceiptExec(tx, o, o.DoneAt.Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateExtOutboxAutoProgress upgrades ext_progress_recalls columns and
+// deduplicates any legacy (conv, trigger) automatic progress rows inside a
+// transaction before creating the partial unique index. Demoted pending or
+// deferred duplicates are stopped from re-sending while preserving history and
+// queued into ext_progress_receipts for read-only receipt verification; extra
+// delivered duplicates are queued directly into ext_progress_recalls.
+func migrateExtOutboxAutoProgress(db *sql.DB) error {
+	if err := migrateExtProgressRecallColumns(db); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	type dupKey struct{ conv, trigger string }
+	rows, err := tx.Query(`
+		SELECT conv, json_extract(data, '$.trigger')
+		FROM ext_outbox
+		WHERE ` + autoProgressPartialIndexWhere + `
+		GROUP BY conv, json_extract(data, '$.trigger')
+		HAVING COUNT(*) > 1`)
+	if err != nil {
+		return err
+	}
+	var keys []dupKey
+	for rows.Next() {
+		var k dupKey
+		if err := rows.Scan(&k.conv, &k.trigger); err != nil {
+			rows.Close()
+			return err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	now := time.Now()
+	nowUnix := now.Unix()
+	for _, k := range keys {
+		r, err := tx.Query(`
+			SELECT ref, data FROM ext_outbox
+			WHERE `+autoProgressLookupWhere+`
+			ORDER BY
+				CASE
+					WHEN state = ? AND COALESCE(json_extract(data, '$.message_id'), '') != '' AND COALESCE(json_extract(data, '$.progress_recalled'), 0) = 0 THEN 0
+					WHEN state = ? AND COALESCE(json_extract(data, '$.message_id'), '') != '' THEN 1
+					WHEN state IN (?, ?) THEN 2
+					ELSE 3
+				END,
+				at ASC,
+				ref ASC`,
+			k.conv, k.trigger,
+			extproto.DeliverySent, extproto.DeliverySent, outPending, extproto.DeliveryDeferred,
+		)
+		if err != nil {
+			return err
+		}
+		type dupRow struct {
+			ref  string
+			item OutboxItem
+		}
+		var group []dupRow
+		for r.Next() {
+			var ref, raw string
+			if err := r.Scan(&ref, &raw); err != nil {
+				r.Close()
+				return err
+			}
+			var o OutboxItem
+			if err := json.Unmarshal([]byte(raw), &o); err != nil {
+				r.Close()
+				return err
+			}
+			group = append(group, dupRow{ref: ref, item: o})
+		}
+		if err := r.Err(); err != nil {
+			r.Close()
+			return err
+		}
+		r.Close()
+
+		// Keep index 0 as the sole auto_progress key; demote duplicates while
+		// preserving history, preventing pending/deferred rows from ever being
+		// resent, and queueing possible on-wire refs for read-only receipt check.
+		for i := 1; i < len(group); i++ {
+			dup := group[i].item
+			origState := dup.State
+			dup.AutoProgress = false
+			dup.LegacyDupProgress = true
+			if origState == outPending || origState == extproto.DeliveryDeferred {
+				dup.State = extproto.DeliveryFailed
+				dup.Reason = "旧版本重复进度占位，已停发"
+				if dup.DoneAt.IsZero() {
+					dup.DoneAt = now
+				}
+			}
+			b, err := json.Marshal(&dup)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE ext_outbox SET state = ?, data = ? WHERE ref = ?`, dup.State, string(b), group[i].ref); err != nil {
+				return err
+			}
+			if strings.HasPrefix(dup.Conv, larkxID+":") && dup.State == extproto.DeliverySent && dup.MessageID != "" && !dup.ProgressRecalled {
+				if _, err := tx.Exec(
+					`INSERT OR IGNORE INTO ext_progress_recalls(conv, msg_id, ref, trigger_id, created_at, state, checks) VALUES(?,?,?,?,?,?,0)`,
+					dup.Conv, dup.MessageID, dup.Ref, dup.Trigger, nowUnix, progressRecallStateRecall,
+				); err != nil {
+					return err
+				}
+			} else if strings.HasPrefix(dup.Conv, larkxID+":") && dup.MessageID == "" && (origState == outPending || origState == extproto.DeliveryDeferred || origState == extproto.DeliveryUncertain) {
+				if _, err := tx.Exec(
+					`INSERT OR IGNORE INTO ext_progress_receipts(ref, conv, trigger_id, created_at) VALUES(?,?,?,?)`,
+					dup.Ref, dup.Conv, dup.Trigger, nowUnix,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ext_outbox_auto_progress ON ext_outbox(conv, json_extract(data, '$.trigger')) WHERE ` + autoProgressPartialIndexWhere); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateExtProgressRecallColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(ext_progress_recalls)`)
+	if err != nil {
+		return err
+	}
+	hasState, hasChecks := false, false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		switch name {
+		case "state":
+			hasState = true
+		case "checks":
+			hasChecks = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasState {
+		if _, err := db.Exec(`ALTER TABLE ext_progress_recalls ADD COLUMN state TEXT NOT NULL DEFAULT 'recall'`); err != nil {
+			return err
+		}
+	}
+	if !hasChecks {
+		if _, err := db.Exec(`ALTER TABLE ext_progress_recalls ADD COLUMN checks INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (st *extStore) autoProgressOut(conv, trigger string) *OutboxItem {
+	if st == nil || conv == "" || trigger == "" {
+		return nil
+	}
+	o, err := autoProgressOutExec(st.db, conv, trigger)
+	if err != nil {
+		log.Printf("ext: read auto progress outbox: %v", err)
+		return nil
+	}
+	return o
+}
+
+func autoProgressOutExec(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, conv, trigger string) (*OutboxItem, error) {
+	if conv == "" || trigger == "" {
+		return nil, nil
+	}
+	var raw string
+	err := q.QueryRow(`
+		SELECT data FROM ext_outbox
+		WHERE `+autoProgressLookupWhere+`
+		LIMIT 1`,
+		conv, trigger,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var o OutboxItem
+	if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (st *extStore) sentAutoProgressOuts(conv, trigger string) []*OutboxItem {
+	if st == nil || conv == "" || trigger == "" {
+		return nil
+	}
+	return st.outs(sentAutoProgressLookupWhere, conv, trigger, extproto.DeliverySent)
+}
+
+func (st *extStore) markAutoProgressRecalled(ref string) {
+	if st == nil || ref == "" {
+		return
+	}
+	o := st.out(ref)
+	if o == nil || o.ProgressRecalled {
+		return
+	}
+	o.ProgressRecalled = true
+	b, err := json.Marshal(o)
+	if err != nil {
+		log.Printf("ext: marshal recalled progress %s: %v", ref, err)
+		return
+	}
+	if _, err := st.db.Exec(`UPDATE ext_outbox SET data = ? WHERE ref = ?`, string(b), ref); err != nil {
+		log.Printf("ext: mark recalled progress %s: %v", ref, err)
+	}
+}
 
 type outboxCommitError struct{ err error }
 
@@ -201,31 +869,66 @@ func (sp *Super) needsTriggerAnswerDedupLocked(o *OutboxItem) bool {
 	return false
 }
 
+func (sp *Super) putAutoProgressOutLocked(o *OutboxItem) (*OutboxItem, bool, error) {
+	tx, err := sp.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	existing, err := autoProgressOutExec(tx, o.Conv, o.Trigger)
+	if err != nil {
+		return nil, false, err
+	}
+	if existing != nil {
+		return existing, true, nil
+	}
+	if err := putOut(tx, o); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return o, false, nil
+}
+
 // Recheck the anchor under the scheduler lock before publishing a send.
 func (h *extHost) saveThreadReply(o *OutboxItem, thread string, anchored bool) error {
+	_, _, err := h.saveThreadReplyOrReuse(o, thread, anchored)
+	return err
+}
+
+func (h *extHost) saveThreadReplyOrReuse(o *OutboxItem, thread string, anchored bool) (*OutboxItem, bool, error) {
+	needAutoProgressDedup := o.AutoProgress && o.Kind == extproto.KindProgress && o.Trigger != ""
 	needTriggerDedup := o.WatchRuleID == "" && o.Trigger != "" && o.Kind == extproto.KindAnswer
-	if !anchored && o.WatchRuleID == "" && !needTriggerDedup {
-		return h.store.putOut(o)
+	if !anchored && o.WatchRuleID == "" && !needTriggerDedup && !needAutoProgressDedup {
+		return o, false, h.store.putOut(o)
 	}
 	h.sp.mu.Lock()
 	defer h.sp.mu.Unlock()
 	if anchored {
 		t, err := h.sp.deliveryTriggerLocked(o.Trigger)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if t == nil || t.effectiveExtThread() != thread {
-			return fmt.Errorf("request %s is outside this conversation", o.Trigger)
+			return nil, false, fmt.Errorf("request %s is outside this conversation", o.Trigger)
 		}
 	}
-	return h.sp.putWatchReplyOutLocked(o)
+	if needAutoProgressDedup {
+		return h.sp.putAutoProgressOutLocked(o)
+	}
+	if err := h.sp.putWatchReplyOutLocked(o); err != nil {
+		return nil, false, err
+	}
+	return o, false, nil
 }
 
 // saveThreadReplyWithWake commits the outbox row and optional wake-on timer in
 // a single SQLite transaction before publishing the timer or starting async send.
-func (h *extHost) saveThreadReplyWithWake(o *OutboxItem, thread string, anchored bool, wakePlan *replyWakePlan, wakeOwner string) (*Timer, error) {
+func (h *extHost) saveThreadReplyWithWake(o *OutboxItem, thread string, anchored bool, wakePlan *replyWakePlan, wakeOwner string) (*OutboxItem, bool, *Timer, error) {
 	if wakePlan == nil {
-		return nil, h.saveThreadReply(o, thread, anchored)
+		saved, reused, err := h.saveThreadReplyOrReuse(o, thread, anchored)
+		return saved, reused, nil, err
 	}
 	sp := h.sp
 	sp.mu.Lock()
@@ -233,15 +936,15 @@ func (h *extHost) saveThreadReplyWithWake(o *OutboxItem, thread string, anchored
 	if anchored {
 		t, err := sp.deliveryTriggerLocked(o.Trigger)
 		if err != nil {
-			return nil, err
+			return nil, false, nil, err
 		}
 		if t == nil || t.effectiveExtThread() != thread {
-			return nil, fmt.Errorf("request %s is outside this conversation", o.Trigger)
+			return nil, false, nil, fmt.Errorf("request %s is outside this conversation", o.Trigger)
 		}
 	}
 	batch, err := sp.watchReplyBatchLocked(o)
 	if err != nil {
-		return nil, err
+		return nil, false, nil, err
 	}
 	now := sp.now()
 	prevSeq := sp.st.Seq
@@ -267,44 +970,44 @@ func (h *extHost) saveThreadReplyWithWake(o *OutboxItem, thread string, anchored
 	tx, err := sp.db.Begin()
 	if err != nil {
 		sp.st.Seq = prevSeq
-		return nil, outboxCommitError{err}
+		return nil, false, nil, outboxCommitError{err}
 	}
 	defer tx.Rollback()
 	if err := sp.checkWatchReplyTx(tx, o, batch); err != nil {
 		sp.st.Seq = prevSeq
-		return nil, commitWatchReplyRefusal(tx, err)
+		return nil, false, nil, commitWatchReplyRefusal(tx, err)
 	}
 	if sp.needsTriggerAnswerDedupLocked(o) {
 		if dup, err := hasActiveTriggerAnswerExec(tx, o.Conv, o.Trigger); err != nil {
 			sp.st.Seq = prevSeq
-			return nil, outboxCommitError{err}
+			return nil, false, nil, outboxCommitError{err}
 		} else if dup {
 			sp.st.Seq = prevSeq
-			return nil, errDuplicateTriggerReply
+			return nil, false, nil, errDuplicateTriggerReply
 		}
 	}
 	if err := putOut(tx, o); err != nil {
 		sp.st.Seq = prevSeq
-		return nil, outboxCommitError{err}
+		return nil, false, nil, outboxCommitError{err}
 	}
 	if err := writeStateSeq(tx, sp.st.Seq); err != nil {
 		sp.st.Seq = prevSeq
-		return nil, outboxCommitError{err}
+		return nil, false, nil, outboxCommitError{err}
 	}
 	if err := writeTimerRow(tx, tm); err != nil {
 		sp.st.Seq = prevSeq
-		return nil, outboxCommitError{err}
+		return nil, false, nil, outboxCommitError{err}
 	}
 	if err := tx.Commit(); err != nil {
 		sp.st.Seq = prevSeq
-		return nil, outboxCommitError{err}
+		return nil, false, nil, outboxCommitError{err}
 	}
 	sp.st.Timers = append(sp.st.Timers, tm)
 	sp.changed()
 	out := *tm
 	outWO := tm.WakeOn.clone()
 	out.WakeOn = &outWO
-	return &out, nil
+	return o, false, &out, nil
 }
 
 func putOut(w inboxWriter, o *OutboxItem) error {
@@ -418,14 +1121,18 @@ func (st *extStore) waitingConvs(states ...string) []string {
 }
 
 // expireStale ends sends pending for too long (the extension stayed off).
-func (st *extStore) expireStale(before time.Time) {
+func (st *extStore) expireStale(before time.Time) []*OutboxItem {
 	// The indexed time is in seconds. Check the full timestamp at the cutoff.
+	var expired []*OutboxItem
 	for _, o := range st.outs(`state = ? AND at <= ?`, outPending, before.Unix()) {
 		if o.At.Before(before) {
-			o.State, o.Reason, o.DoneAt = "expired", "扩展一直没有运行，没有发出", time.Now()
-			st.putOutIf(o, outPending)
+			o.State, o.Reason, o.DoneAt = extproto.DeliveryExpired, "扩展一直没有运行，没有发出", time.Now()
+			if changed, err := st.putOutIfChanged(o, outPending); err == nil && changed {
+				expired = append(expired, o)
+			}
 		}
 	}
+	return expired
 }
 
 // expireWatchDeferred ends watch rule replies an extension deferred and has

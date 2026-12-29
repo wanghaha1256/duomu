@@ -377,7 +377,7 @@ duomuApp.register(function* (shared) {
     });
   }
 
-  const SIDE_FOCUS_ATTRS = [["data-row-act", "data-row"], "data-row", "data-rowmenu", "data-lifecycle-more", "data-proj-pin", "data-proj-archive", "data-leader-tree"];
+  const SIDE_FOCUS_ATTRS = [["data-row-act", "data-row"], "data-row", "data-rowmenu", "data-lifecycle-more", "data-proj-add", "data-proj-more", "data-proj-pin", "data-proj-archive", "data-leader-tree"];
 
   function migrateSessionPrOpen(oldLi, newLi) {
     const oldPr = oldLi?.querySelector?.("details.session-prs[open]");
@@ -710,8 +710,12 @@ duomuApp.register(function* (shared) {
     if (statusShort && statusShort.textContent !== wantShort) statusShort.textContent = wantShort;
     const wantDevTitle = !shared.state.ok && shared.state.error ? shared.state.error : "";
     if (devicesLink && devicesLink.title !== wantDevTitle) devicesLink.title = wantDevTitle;
-    const wantDocTitle = blocked.length ? `(${blocked.length}) Duomu` : "Duomu";
-    if (shared.view !== "file" && document.title !== wantDocTitle) document.title = wantDocTitle;
+    if (typeof shared.syncHaFooterStatus === "function") shared.syncHaFooterStatus();
+    const baseDocTitle = globalThis.__duomuDemo
+      ? (globalThis.DuomuI18n?.t("demo.title", null, "Duomu 演示") ?? "Duomu 演示")
+      : (globalThis.DuomuI18n?.t("app.title", null, "Duomu") ?? "Duomu");
+    const wantDocTitle = blocked.length ? `(${blocked.length}) ${baseDocTitle}` : baseDocTitle;
+    if (shared.view !== "file" && shared.view !== "wb" && document.title !== wantDocTitle) document.title = wantDocTitle;
 
     const r = shared.sup.router || {};
     const active = shared.sup.workers.filter((w) => !w.ended);
@@ -772,6 +776,8 @@ duomuApp.register(function* (shared) {
     renderNavDuomuTip();
     syncNavActive();
     (0, shared.renderSessions)();
+    if (typeof shared.updateMobileBadges === "function") shared.updateMobileBadges();
+    if (typeof shared.syncDockBadge === "function") shared.syncDockBadge();
   }
 
   // A column edge dragged with mouse, finger or pen. onStart measures the

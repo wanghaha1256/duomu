@@ -126,6 +126,21 @@
     let cfg = null, cur = "", seq = 0, frame = null, coldView, saving = false;
     let agendaRAF = 0, activeIdx = null, pendingScroll = null;
     let viewReady = false, userScrolled = false, programmaticScrollActual = null;
+    const HERO_STORAGE_KEY = "duomu.wbHeroId";
+    const readHeroId = () => { try { return localStorage.getItem(HERO_STORAGE_KEY) || ""; } catch { return ""; } };
+    const writeHeroId = (id) => { try { if (id) localStorage.setItem(HERO_STORAGE_KEY, id); else localStorage.removeItem(HERO_STORAGE_KEY); } catch {} };
+    const collageState = { groupFilter: "all", peekModId: "", heroId: readHeroId() };
+    let collageActionPending = false;
+    let collageActionController = null;
+    let collageActionModId = "";
+    function cancelCollageAction() {
+      collageActionController?.abort();
+      collageActionController = null;
+      collageActionPending = false;
+      collageActionModId = "";
+      const dlg = $("#wb-confirm");
+      if (dlg?.open) dlg.close();
+    }
     const scrollByIdx = new Map();
     const scrollByRoute = new Map();
     const readTzKey = () => {
@@ -301,14 +316,18 @@
       }
       const lang = globalThis.DuomuI18n?.getLang?.() || "zh";
       const tz = readTzKey();
-      const key = m ? JSON.stringify([lang, tz, m]) : JSON.stringify([lang, tz, cur, cfg, overview && data?.metrics, overview && data?.moduleMetrics, overview && data?.collie, overview && data?.moduleSummaries]);
+      const key = m ? JSON.stringify([lang, tz, m]) : JSON.stringify([lang, tz, cur, cfg, overview && collageState, overview && data?.metrics, overview && data?.moduleMetrics, overview && data?.collie, overview && data?.moduleSummaries, overview && data?.moduleViews]);
       if (main._key === key) {
         if (viewReady && pendingScroll) applyPendingScroll(main);
         return;
       }
       const keepScroll = main._wbPage === cur && viewReady;
       const preservedTop = keepScroll ? main.scrollTop : 0;
-      unmountView();
+      const sameOverviewRedraw = overview && keepScroll && main._wbPage === cur;
+      if (collageActionController && (!overview || (collageActionModId && !mod(collageActionModId)))) {
+        cancelCollageAction();
+      }
+      if (!sameOverviewRedraw) unmountView();
       main._key = key;
       main._wbPage = cur;
       main._wbIdx = activeIdx;
@@ -329,7 +348,7 @@
         });
         if (!viewReady && !pendingScroll) main.scrollTop = 0;
       } else {
-        main.innerHTML = m ? pageHTML(m) : layout.pageHTML(cfg, cur, data || {});
+        main.innerHTML = m ? pageHTML(m) : layout.pageHTML(cfg, cur, { ...(data || {}), collageState });
         if (m?.embed === "iframe") frame = views.mountFrame(main, m, enterURL, {
           fitButton: () => $("#wb-acts [data-wb-fit]"),
           menuButton: () => $("#wb-acts [data-menu]"),
@@ -354,6 +373,8 @@
     }
 
     async function open(id, saved = null) {
+      const nextCur = id || "";
+      if (nextCur !== cur) cancelCollageAction();
       if (switcher.open) switcher.close();
       add.close();
       review.closeSnooze();
@@ -385,7 +406,7 @@
         const next = await api("/api/wb");
         if (mine === seq) {
           cfg = next;
-          if (onAgenda() || isOverview()) readouts.open(navigationConfig(cfg), overviewSummaries());
+          if (onAgenda() || isOverview()) readouts.open(isOverview() ? cfg : navigationConfig(cfg), overviewSummaries());
           else readouts.close();
           const use = prefetched && mod(cur)?.kind === "extension";
           if (!use) prefetched?.controller.abort();
@@ -399,6 +420,7 @@
       }
     }
     function close() {
+      cancelCollageAction();
       cancelAgendaRAF();
       saveCurrentScroll();
       seq++;
@@ -479,8 +501,133 @@
         else if (wbCommand === "module" && !views.paletteAction(wbCommandAction)) toast(tx("wb.actionUnavail", "该动作已不可用"), "attn");
       },
     });
+    async function runCollageAction(button) {
+      const modId = button.dataset.wbCollageMod;
+      const actionId = button.dataset.wbCollageAction;
+      const m = mod(modId);
+      const dlg = $("#wb-confirm");
+      if (!m || !actionId || button.disabled || collageActionPending || dlg?.open) return;
+      const mySeq = seq;
+      const myRoute = cur;
+      const isStillValid = () => mySeq === seq && cur === myRoute && isOverview() && !$("#v-wb")?.hidden && !!mod(modId);
+      const ctrl = new AbortController();
+      collageActionController = ctrl;
+      collageActionPending = true;
+      collageActionModId = modId;
+      busy(button, true);
+      try {
+        const path = `/api/wb/${encodeURIComponent(m.id)}`;
+        const preview = await api(path + "/prepare", { body: { action: actionId }, signal: ctrl.signal });
+        if (ctrl.signal.aborted || !isStillValid()) return;
+        const confirmed = await views.confirm(preview.title, preview.detail, tx("wb.confirmExec", "确认执行"));
+        if (!confirmed || ctrl.signal.aborted || !isStillValid()) return;
+        const result = await api(path + "/execute", { body: { ticket: preview.ticket }, signal: ctrl.signal });
+        if (ctrl.signal.aborted || !isStillValid()) return;
+        if (result?.message) toast(result.message);
+        await readouts.refreshModule?.(m.id);
+      } catch (err) {
+        if (err?.name === "AbortError" || ctrl.signal.aborted || !isStillValid()) return;
+        throw err;
+      } finally {
+        if (collageActionController === ctrl) {
+          collageActionController = null;
+          collageActionPending = false;
+          collageActionModId = "";
+        }
+        busy(button, false);
+      }
+    }
+
+    function revealPeekPanel() {
+      const main = $("#wb-main");
+      const panel = main?.querySelector("[data-wb-peek-panel]");
+      if (!main || !panel) return;
+      const mainRect = main.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      if (panelRect.top < mainRect.top + 8) {
+        main.scrollTop = Math.max(0, main.scrollTop + (panelRect.top - mainRect.top) - 12);
+      } else if (panelRect.bottom > mainRect.bottom - 12) {
+        const delta = panelRect.bottom - mainRect.bottom + 16;
+        const maxDelta = Math.max(0, panelRect.top - mainRect.top - 12);
+        main.scrollTop += Math.min(delta, maxDelta);
+      }
+      panel.focus?.({ preventScroll: true });
+    }
+
+    function cycleHero() {
+      if (!cfg) return;
+      const primary = (cfg.modules || []).filter((m) => {
+        if (m.kind === "link") return false;
+        if (collageState.groupFilter === "agent") return m.share !== "off";
+        if (collageState.groupFilter !== "all") return m.group === collageState.groupFilter;
+        return true;
+      });
+      if (primary.length < 2) return;
+      const curIdx = Math.max(0, primary.findIndex((m) => m.id === collageState.heroId));
+      const next = primary[(curIdx + 1) % primary.length];
+      collageState.heroId = next.id;
+      if (collageState.peekModId) collageState.peekModId = next.id;
+      writeHeroId(next.id);
+      render();
+      if (collageState.peekModId) revealPeekPanel();
+    }
+
     function handleClick(e) {
       if (e.target.closest("[data-wb-switch]")) { openPalette(); return; }
+      const filterBtn = e.target.closest("[data-wb-filter-group]");
+      if (filterBtn) {
+        collageState.groupFilter = filterBtn.dataset.wbFilterGroup || "all";
+        collageState.peekModId = "";
+        render();
+        return;
+      }
+      const peekBtn = e.target.closest("[data-wb-peek]");
+      if (peekBtn) {
+        const id = peekBtn.dataset.wbPeek || "";
+        const opening = collageState.peekModId !== id && !!id;
+        collageState.peekModId = opening ? id : "";
+        render();
+        if (opening) revealPeekPanel();
+        return;
+      }
+      const pinBtn = e.target.closest("[data-wb-pin-hero]");
+      if (pinBtn) {
+        collageState.heroId = pinBtn.dataset.wbPinHero || "";
+        if (collageState.peekModId) collageState.peekModId = collageState.heroId;
+        writeHeroId(collageState.heroId);
+        render();
+        if (collageState.peekModId) revealPeekPanel();
+        return;
+      }
+      if (e.target.closest("[data-wb-cycle-hero]")) {
+        cycleHero();
+        return;
+      }
+      const openModBtn = e.target.closest("[data-wb-open-mod]");
+      if (openModBtn) {
+        const target = mod(openModBtn.dataset.wbOpenMod);
+        if (target?.kind === "web") openTab(target);
+        return;
+      }
+      const collageAct = e.target.closest("[data-wb-collage-action]");
+      if (collageAct) {
+        guard(runCollageAction)(collageAct);
+        return;
+      }
+      const collageAsk = e.target.closest("[data-wb-collage-ask]");
+      if (collageAsk) {
+        const m = mod(collageAsk.dataset.wbCollageAsk);
+        askDuomu(m ? tx("wb.assistantSummarize", "总结一下{title}", { title: m.title }) : "");
+        return;
+      }
+      const refreshOverview = e.target.closest("[data-wb-refresh-overview]");
+      if (refreshOverview) {
+        if (!refreshOverview.hasAttribute("aria-busy")) guard(async () => {
+          busy(refreshOverview, true);
+          try { await readouts.refreshAll?.(); } finally { busy(refreshOverview, false); }
+        })();
+        return;
+      }
       const addModule = e.target.closest("[data-wb-add-module]");
       if (addModule) { add.open(addModule.dataset.wbGroupTarget); return; }
       const refresh = e.target.closest("[data-wb-refresh-messages]");
@@ -570,6 +717,21 @@
         render();
         views.refreshLang?.();
         palette.refreshLang?.(layout.pickerHTML(cfg, cur, views.paletteActions()));
+        const mySeq = seq;
+        const myRoute = cur;
+        if (!$("#v-wb")?.hidden) {
+          void api("/api/wb").then((next) => {
+            if (!next || mySeq !== seq || myRoute !== cur || $("#v-wb")?.hidden) return;
+            cfg = next;
+            const m = $("#wb-main");
+            if (m) m._key = "";
+            if (onAgenda() || isOverview()) {
+              void readouts.open(isOverview() ? cfg : navigationConfig(cfg), overviewSummaries(), { force: true });
+            }
+            render();
+            palette.refreshLang?.(layout.pickerHTML(cfg, cur, views.paletteActions()));
+          }).catch(() => {});
+        }
       }
       editor.refreshLang?.();
       add.refreshLang?.();

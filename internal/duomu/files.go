@@ -108,6 +108,15 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	as := q.Get("as")
 	download := q.Get("download") == "1"
 	p := s.expand(rawPath)
+	// A restored DB can contain absolute paths under the former hub's home.
+	if !s.node && s.dataDir != "" && strings.Contains(p, "/uploads/") && uploadPathRe.FindString(p) == p {
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			rel := p[strings.LastIndex(p, "/uploads/")+len("/uploads/"):]
+			if candidate, ok := relocatedUpload(s.dataDir, rel); ok {
+				p = candidate
+			}
+		}
+	}
 	// uploads=1: only a file in this computer's uploads, for copying attachments.
 	if q.Get("uploads") == "1" {
 		if _, ok := hubUploadPath(p); !ok {
@@ -137,6 +146,13 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		return
 	case !fi.Mode().IsRegular():
 		writeJSON(w, 400, map[string]any{"error": "仅支持普通文件"})
+		return
+	}
+	if r.Method == http.MethodHead && q.Get("uploads") == "1" && as == "" && !download {
+		h := w.Header()
+		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
+		h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if !download && as == "html" && fi.Size() > fileHTMLMax {
