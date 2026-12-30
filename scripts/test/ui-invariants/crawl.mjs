@@ -88,8 +88,10 @@ export async function openApp({ browser, origin }, { width, height, touch, lang 
 
 export async function load(page, hash, origin = new URL(page.url()).origin) {
   await page.goto("about:blank");
-  await page.goto(`${origin}/?clean${hash}`, { waitUntil: "load" });
+  await page.goto(`${origin}/?clean${hash}`, { waitUntil: "domcontentloaded" });
   await page.locator("#app").waitFor();
+  await page.waitForFunction(() => document.fonts.status === "loaded" &&
+    Array.from(document.images).every((image) => image.complete || image.loading === "lazy" || !image.getClientRects().length));
   await settle(page);
 }
 

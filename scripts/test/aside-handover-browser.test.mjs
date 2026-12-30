@@ -322,17 +322,18 @@ test("the docked side chat takes the pinned task panel's place instead of squeez
     await selectIn(page, page.locator("#super-thread .msg.assistant", { hasText: "结论：分页重复" }));
     await page.click(".chat-quote-bar [data-aside]");
     await page.waitForSelector("dialog.aside-sheet[open]");
+    const pinnedPanel = page.locator(".task-panel[data-pinned]");
+    assert.equal(await pinnedPanel.count(), 1, "the panel keeps its pin while the side chat is open");
+    assert.equal(await pinnedPanel.isVisible(), false, "the pinned panel is not rendered beside the side chat");
     const box = await page.evaluate(() => {
       const r = (s) => document.querySelector(s).getBoundingClientRect();
       return {
-        panel: getComputedStyle(document.querySelector(".task-panel[data-pinned]")).visibility,
         chatRight: r("#v-duomu > .chatbg").right, aside: r("dialog.aside-sheet").left,
       };
     });
-    assert.equal(box.panel, "hidden");
     assert.ok(box.aside - box.chatRight < 40, `chat ends right before the side chat (${box.chatRight} → ${box.aside})`);
     await page.click("dialog.aside-sheet [data-aside-close]");
-    await page.waitForFunction(() => getComputedStyle(document.querySelector(".task-panel[data-pinned]")).visibility === "visible");
+    await pinnedPanel.waitFor({ state: "visible" });
   } finally {
     await context.close();
   }

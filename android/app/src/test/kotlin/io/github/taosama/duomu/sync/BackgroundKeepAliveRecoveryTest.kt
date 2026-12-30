@@ -140,8 +140,8 @@ class BackgroundKeepAliveRecoveryTest {
 
     @Test
     fun streamIoExceptionRotatesTransportAndForegroundWakesBackoffImmediately() = runBlocking {
-        // Trigger 4 consecutive failures so backoff climbs past several seconds, then let reconnect succeed.
-        failNextSessionCount = 3
+        val failedAttempts = 3
+        failNextSessionCount = failedAttempts
         val (rt, session) = pairedRuntime()
         val initialPool = rt.api.syncConnectionPool()
 
@@ -149,14 +149,21 @@ class BackgroundKeepAliveRecoveryTest {
             rt.stayConnected(session, resyncCadence = DecisionResyncCadence.fixed(60_000))
         }
         try {
-            // Wait until the first failure has happened and stayConnected enters reconnect backoff.
-            withTimeout(10_000) { while (sessionCalls.get() < 1 || rt.state.value.status != SyncStatus.OFFLINE) delay(20) }
+            val sleeping = withTimeout(10_000) {
+                var waiter = rt.backoffWakeup.get()
+                while (sessionCalls.get() < failedAttempts || rt.state.value.status != SyncStatus.OFFLINE || waiter == null) {
+                    delay(20)
+                    waiter = rt.backoffWakeup.get()
+                }
+                checkNotNull(waiter)
+            }
             assertNotSame("IOException must rotate sync transport pool before retry", initialPool, rt.api.syncConnectionPool())
+            assertEquals(0, streamOpens.get())
 
             // Bring app to foreground while stayConnected is sleeping in backoff -> must wake immediately.
-            failNextSessionCount = 0
             val startedAt = System.nanoTime()
             rt.setForeground(true)
+            assertTrue("foreground transition must complete the registered reconnect waiter", sleeping.isCompleted)
             withTimeout(2_000) { while (streamOpens.get() < 1) delay(20) }
             val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
             assertTrue("foreground transition should wake reconnect backoff promptly (took ${elapsedMs}ms)", elapsedMs < 1_500L)
