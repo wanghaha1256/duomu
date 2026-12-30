@@ -144,8 +144,9 @@ async function startSSEServer(t) {
     },
     dropAllSSE(retryMs = 0) {
       for (const c of [...sseClients]) {
-        if (retryMs > 0) c.write(`retry: ${retryMs}\n\n`);
-        c.socket?.destroy();
+        // Flush the retry directive before EOF. Destroying immediately can discard it.
+        if (retryMs > 0) c.end(`retry: ${retryMs}\n\n`);
+        else c.socket?.destroy();
         sseClients.delete(c);
       }
     },
@@ -300,6 +301,16 @@ test("native SSE: Hub restart/upgrade stays silent while real sustained outage a
       localStorage.setItem("duomu.theme", "light");
       localStorage.setItem("duomu.lang", JSON.stringify(lg));
       localStorage.removeItem("duomu.topAlerts.snoozed.v1");
+      // Whether the page itself has seen the main stream deliver or fail.
+      window.__sseUp = false;
+      window.EventSource = class extends window.EventSource {
+        constructor(url, options) {
+          super(url, options);
+          if (!String(url).startsWith("/api/events")) return;
+          this.addEventListener("state", () => { window.__sseUp = true; });
+          this.addEventListener("error", () => { window.__sseUp = false; });
+        }
+      };
     }, lang);
     const page = await context.newPage();
     page.setDefaultTimeout(6000);
@@ -314,6 +325,9 @@ test("native SSE: Hub restart/upgrade stays silent while real sustained outage a
         await new Promise((r) => setTimeout(r, 25));
       }
       assert.equal(srv.sseClients.size > 0, wantConnected, `expected SSE connected=${wantConnected} (${lang})`);
+      // The server knows first. The page starts its grace period when it sees
+      // the change, so the fake clock must not move before that.
+      await page.waitForFunction((want) => window.__sseUp === want, wantConnected);
     };
     await waitSSE(true);
 

@@ -57,7 +57,7 @@ duomuApp.register(function* (shared) {
     try {
       r = await listing;
     } catch (err) {
-      if (current()) (0, shared.drawDevicesBody)(body, `<p class="panel-intro">${(0, shared.esc)(err.message)}</p>`);
+      if (current()) (0, shared.drawDevicesBody)(body, `<div class="card load-err"><div class="skel-err"><p class="ext-warn bad">${(0, shared.esc)(err.message)}</p><button type="button" class="btn small" data-devices-retry>${globalThis.DuomuI18n?.t("auto.retry") ?? "重试"}</button></div></div>`);
       return;
     }
     if (!current()) return;
@@ -123,6 +123,7 @@ duomuApp.register(function* (shared) {
     finally { btn.disabled = false; }
   });
   (0, shared.$)("#devices-body").addEventListener("click", async (e) => {
+    if (e.target.closest("[data-devices-retry]")) { void loadDevices(); return; }
     const b = e.target.closest("button");
     if (!b) return;
     try {
@@ -131,7 +132,23 @@ duomuApp.register(function* (shared) {
         shared.statsFromDrawer = false;
         location.hash = "#/devices/stats";
       }
-      else if (b.id === "retry-browser-code") { browserCodeError = false; await loadDevices(); }
+      else if (b.id === "retry-browser-code") {
+        const hadFocus = document.activeElement === b;
+        b.disabled = true;
+        b.setAttribute("aria-busy", "true");
+        try {
+          await browserCode();
+          if (!browserCodeError) await loadDevices();
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute("aria-busy");
+            if (hadFocus && (!document.activeElement || document.activeElement === document.body)) {
+              b.focus({ preventScroll: true });
+            }
+          }
+        }
+      }
       else if (b.dataset.machineDetail !== undefined) await (0, shared.openMachineDetail)(b.dataset.machineDetail, b.dataset.machineOpenTab);
       else if (b.dataset.machineBack !== undefined) {
         if (history.state?.machine) history.back();
@@ -162,9 +179,9 @@ duomuApp.register(function* (shared) {
           restore?.();
         }
       } else if (b.id === "new-node-code") { await (0, shared.newCode)("machine"); loadDevices(); }
-      else if (b.dataset.fleetUp === "start") await (0, shared.startFleetUp)();
-      else if (b.dataset.fleetUp === "retry") await (0, shared.runFleetUp)();
-      else if (b.dataset.fleetUp === "stop") { shared.fleetUp = null; loadDevices(); }
+      else if (b.dataset.fleetUp === "start") shared.handleConnUpdateAction?.("update-all");
+      else if (b.dataset.fleetUp === "retry") shared.handleConnUpdateAction?.("retry-failed");
+      else if (b.dataset.fleetUp === "stop") shared.handleConnUpdateAction?.("update-done-dismiss");
       else if (b.dataset.update !== undefined) {
         const id = b.dataset.update;
         const hubNote = id ? "" : (globalThis.DuomuI18n?.t("dev.updateHubNote") ?? "（这是 hub，页面会短暂断开）");

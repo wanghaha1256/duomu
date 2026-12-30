@@ -1,4 +1,5 @@
 import { readAppSource } from "./app-source.cjs";
+import { tabShellStub } from "./tab-shell-stub.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
@@ -7,6 +8,7 @@ const app = readAppSource();
 const slice = (start, end) => app.slice(app.indexOf(start), app.indexOf(end, app.indexOf(start)));
 const upgrade = slice("  const RELEASE = ", "  // 有新版 opens");
 const pairing = slice("  let devSeq = ", "  function browserCode()");
+const patches = slice("  let patchesOff = false;", "  function connectHub(h) {");
 const events = slice("  function connect() {", '  document.addEventListener("visibilitychange"');
 const latest = "v0.2.41", previous = "v0.2.40";
 
@@ -34,11 +36,11 @@ function fixture() {
       constructor() { stream = this; }
       addEventListener(type, fn) { listeners.set(type, fn); }
     },
-    lifecycleChanged() {}, normPaneState: (s) => s, mergedState: () => ({}),
-    taskAuthenticated: true, refreshMobileQuickview() {},
+    lifecycleChanged() {}, normPaneState: (s) => s, mergedState: () => ({}), forgetClosedThreads() {},
+    taskAuthenticated: true, tabShell: tabShellStub(), refreshMobileQuickview() {},
     notifyTransitions() {}, renderSide() {}, drawBehindFile: (draw) => draw(), view: null, console,
   };
-  vm.runInNewContext(upgrade + pairing + events + "\nconnect();", ctx);
+  vm.runInNewContext(upgrade + pairing + patches + events + "\nconnect();", ctx);
   const tick = () => new Promise((resolve) => setImmediate(resolve));
   return {
     badge: node("#update-note"), tip: node("#version-tip"), requests,

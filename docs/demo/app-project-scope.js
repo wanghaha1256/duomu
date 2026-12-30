@@ -236,7 +236,7 @@ duomuApp.register(function* (shared) {
     if (item.note?.exists) {
       const kb = (item.note.size_bytes / 1024).toFixed(1) + " KB";
       parts.push(item.note.mode === "fts_only"
-        ? t("scopes.noteFtsShort", { size: kb }, `${kb} · 关键词召回`)
+        ? t("scopes.noteFtsShort", { size: kb }, `${kb} · 可按关键词召回`)
         : t("scopes.noteDirectShort", { size: kb }, `${kb} · 可直注`));
     }
     return parts.join(" · ") || t("scopes.subDefault", undefined, "默认");
@@ -248,7 +248,7 @@ duomuApp.register(function* (shared) {
     }
     const kb = (note.size_bytes / 1024).toFixed(1) + " KB";
     if (note.mode === "fts_only") {
-      return { text: t("scopes.noteOverLimit", { size: kb }, `超出 2 KB (${kb}) · 走关键词召回`), warn: true };
+      return { text: t("scopes.noteOverLimit", { size: kb }, `超出 2 KB (${kb}) · 开启自动召回后按关键词匹配`), warn: true };
     }
     if (note.mode === "direct_truncated") {
       return { text: t("scopes.noteDirectTrim", { size: kb }, `可直接使用 (${kb} · 按 1.5 KB 预算截断)`), warn: false };
@@ -278,7 +278,23 @@ duomuApp.register(function* (shared) {
     shared.syncPick?.(modeSel);
   }
 
-  function editorFormHTML(item, { compact = false } = {}) {
+  function editorFootHTML(item, { compact = false, formId = "" } = {}) {
+    if (!item) return "";
+    const cfg = item.config || {};
+    const ownInst = typeof cfg.instructions === "string" ? cfg.instructions : "";
+    const over = utf8Bytes(ownInst) > MAX_BYTES();
+    const hasOwn = !!item.config;
+    const formAttr = formId ? ` form="${esc(formId)}"` : "";
+    return `<div class="scopes-form-foot">
+        ${hasOwn ? `<button type="button" class="btn small warn" data-scope-clear="${esc(item.key)}">${esc(t("scopes.clearConfig", undefined, "清空配置"))}</button>` : "<span></span>"}
+        <div class="scopes-form-foot-right">
+          ${compact ? `<button type="button" class="btn small" data-scope-sheet-cancel>${esc(t("common.cancel", undefined, "取消"))}</button>` : ""}
+          <button type="submit"${formAttr} class="btn primary small" data-scope-save${over ? " disabled" : ""}>${esc(t("set.save", undefined, "保存"))}</button>
+        </div>
+      </div>`;
+  }
+
+  function editorFormHTML(item, { compact = false, formId = "", omitFoot = false } = {}) {
     if (!item) {
       return `<div class="card scopes-editor-card"><div class="empty-row">${esc(t("scopes.emptySelect", undefined, "在左侧选择一个项目或话题，或先添加新项目。"))}</div></div>`;
     }
@@ -343,7 +359,7 @@ duomuApp.register(function* (shared) {
         <input type="checkbox" class="switch" role="switch" name="strict_project_scope"${strictVal ? " checked" : ""} aria-label="${esc(t("scopes.strictTitle", undefined, "严格项目隔离"))}">
       </div>`;
 
-    return `<form class="scopes-form" data-scope-form data-scope-key="${esc(item.key)}" data-scope-kind="${esc(item.kind)}" data-scope-name="${esc(item.name)}">
+    return `<form${formId ? ` id="${esc(formId)}"` : ""} class="scopes-form" data-scope-form data-scope-key="${esc(item.key)}" data-scope-kind="${esc(item.kind)}" data-scope-name="${esc(item.name)}">
       ${!compact ? `<div class="scopes-editor-head">
         <div>
           <h3 class="scopes-editor-title">
@@ -373,13 +389,7 @@ duomuApp.register(function* (shared) {
       </div>
       ${strictControlHTML}
       ${noteHTML}
-      <div class="scopes-form-foot">
-        ${hasOwn ? `<button type="button" class="btn small warn" data-scope-clear="${esc(item.key)}">${esc(t("scopes.clearConfig", undefined, "清空配置"))}</button>` : "<span></span>"}
-        <div class="scopes-form-foot-right">
-          ${compact ? `<button type="button" class="btn small" data-scope-sheet-cancel>${esc(t("common.cancel", undefined, "取消"))}</button>` : ""}
-          <button type="submit" class="btn primary small" data-scope-save${over ? " disabled" : ""}>${esc(t("set.save", undefined, "保存"))}</button>
-        </div>
-      </div>
+      ${omitFoot ? "" : editorFootHTML(item, { compact })}
     </form>`;
   }
 
@@ -614,6 +624,18 @@ duomuApp.register(function* (shared) {
     if (e.target === sheetDialog) closeScopeSheet();
   });
 
+  // Pointer focus must not scroll: the control would move away before the click lands.
+  function revealSheetField() {
+    const body = sheetDialog.querySelector(".scope-sheet-body"), field = document.activeElement;
+    if (!body?.contains(field) || !field.matches?.(":focus-visible")) return;
+    const b = body.getBoundingClientRect(), r = field.getBoundingClientRect();
+    const pad = Math.max(0, Math.min(12, (b.height - r.height) / 2));
+    if (r.bottom > b.bottom - pad && r.height <= b.height) body.scrollTop += Math.ceil(r.bottom - (b.bottom - pad));
+    else if (r.top < b.top + pad || r.height > b.height) body.scrollTop -= Math.ceil(b.top + pad - r.top);
+  }
+  sheetDialog.addEventListener("focusin", revealSheetField);
+  if (typeof ResizeObserver === "function") new ResizeObserver(revealSheetField).observe(sheetDialog); // The keyboard resizes the sheet after focus.
+
   function renderScopeSheet() {
     const items = allScopeItems();
     const cur = findScopeItem(sheetCurrentKey) || (sheetCurrentKey ? syntheticItemForKey(sheetCurrentKey, sheetFallbackCwd) : items[0] || null);
@@ -639,19 +661,21 @@ duomuApp.register(function* (shared) {
           <label class="scopes-field-label" for="scope-sheet-select">${esc(t("scopes.selectScope", undefined, "配置对象"))}</label>
           <select id="scope-sheet-select" data-scope-sheet-select>${options.join("")}</select>
         </div>` : ""}
-        ${editorFormHTML(cur, { compact: true })}
-      </div>`;
+        ${editorFormHTML(cur, { compact: true, formId: "scope-sheet-form", omitFoot: true })}
+      </div>
+      ${editorFootHTML(cur, { compact: true, formId: "scope-sheet-form" })}`;
     sheetDialog.querySelectorAll("select").forEach((sel) => {
       shared.enhance?.(sel);
       shared.syncPick?.(sel);
     });
+    shared.resetSheetEdits?.(sheetDialog); // Drawn from what is saved.
   }
 
   async function openScopeSheet(scopeKey = "", openerEl = null, opts = null) {
     sheetReturnFocus = resolvePersistentReturnFocus(openerEl || document.activeElement);
     sheetFallbackCwd = typeof opts?.cwd === "string" ? opts.cwd : "";
     // Close any open dropdown menus so focus & Escape are clean.
-    (0, shared.$$)(".menu").forEach((m) => { m.hidden = true; });
+    shared.closeMenus?.();
     shared.closeProjMore?.(false);
     shared.closeCtx?.(false);
     if (scopeKey) {
@@ -684,6 +708,11 @@ duomuApp.register(function* (shared) {
     }
   }
 
+  function saveButtonForForm(form) {
+    return form.querySelector("[data-scope-save]")
+      || (form.id ? document.querySelector(`[data-scope-save][form="${globalThis.CSS?.escape ? CSS.escape(form.id) : form.id}"]`) : null);
+  }
+
   // ── Form handlers (shared between Settings page & Quick Scope Sheet) ──
   function syncFormByteCounter(textarea) {
     const form = textarea.closest("[data-scope-form]");
@@ -701,7 +730,7 @@ duomuApp.register(function* (shared) {
       errEl.hidden = !over;
       errEl.textContent = over ? t("scopes.errOverLimit", { max: maxB }, `常驻指令超过 ${maxB} 字节上限`) : "";
     }
-    const saveBtn = form.querySelector("[data-scope-save]");
+    const saveBtn = saveButtonForForm(form);
     if (saveBtn) saveBtn.disabled = over;
   }
 
@@ -724,8 +753,8 @@ duomuApp.register(function* (shared) {
     } else {
       strictVal = !!form.elements.strict_project_scope?.checked;
     }
-    const saveBtn = form.querySelector("[data-scope-save]");
-    if (saveBtn) saveBtn.disabled = true;
+    const saveBtn = saveButtonForForm(form);
+    if (saveBtn) { saveBtn.disabled = true; shared.busy?.(saveBtn); }
     try {
       await (0, shared.api)("/api/super/project-scopes", {
         body: {
@@ -747,7 +776,7 @@ duomuApp.register(function* (shared) {
     } catch (err) {
       (0, shared.toast)(err.message, "attn");
     } finally {
-      if (saveBtn?.isConnected) saveBtn.disabled = false;
+      if (saveBtn?.isConnected) { saveBtn.disabled = false; shared.busy?.(saveBtn, false); }
     }
   }
 
@@ -857,7 +886,7 @@ duomuApp.register(function* (shared) {
         sheetReturnFocus = null;
         sheetDialog.close();
       }
-      (0, shared.$$)(".menu").forEach((m) => { m.hidden = true; });
+      shared.closeMenus?.();
       if (fromKey) selectedKey = fromKey;
       const go = () => {
         if (location.hash === "#/settings/scopes") shared.route?.();

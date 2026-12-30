@@ -401,57 +401,64 @@ test("R2 P1-3: ZH cold-open switched in-place to EN refreshes card copy & peek t
   assert.match(customTitle, /MyCustomPortal/, "user custom module title stays preserved across ZH <-> EN switch");
 });
 
-test("R2/R3 P1-4: 720/760 x 480/900 unfolded foldables keep baseline #wb-tabs while 719 x 480/900 applies iOS/Android styles", async (t) => {
-  for (const [width, height] of [[720, 900], [760, 900], [720, 480], [760, 480]]) {
+test("R2/R3 P1-4: 720/760 unfolded foldables use navigation rail (left 5-tab rail on short landscape) while portrait/narrow <600px applies iOS/Android styles", async (t) => {
+  for (const [width, height] of [[720, 900], [760, 900], [720, 480], [760, 480], [599, 480]]) {
     const snap = {};
     for (const [label, ua] of [["ios", IOS_UA], ["android", ANDROID_UA]]) {
       const page = await openWb(t, { width, height, mobile: true, userAgent: ua });
-      await page.waitForSelector("#wb-tabs .wb-item[aria-current='page']");
+      if (height > 500) {
+        await page.locator(".wb-sidebar").waitFor();
+        assert.equal(await page.locator("#wb-tabs").isVisible(), false);
+        continue;
+      }
+      await page.waitForSelector("#mob-tabbar .mob-tab[aria-current='page']");
+      assert.equal(await page.locator("#wb-tabs").isVisible(), false, `${label} ${width}x${height} hides #wb-tabs under landscape 5-tab rail`);
       snap[label] = await page.evaluate(() => {
-        const bar = document.querySelector("#wb-tabs");
-        const active = bar.querySelector('.wb-item[aria-current="page"]');
-        const activeIco = active.querySelector(".wb-ico");
+        const bar = document.querySelector("#mob-tabbar");
+        const active = bar.querySelector('.mob-tab[aria-current="page"]');
         const cs = getComputedStyle(bar);
         return {
+          barW: Math.round(bar.getBoundingClientRect().width),
           radius: parseFloat(cs.borderTopLeftRadius),
           backdrop: cs.backdropFilter || cs.webkitBackdropFilter || "",
-          icoW: Math.round(activeIco.getBoundingClientRect().width),
           itemH: Math.round(active.getBoundingClientRect().height),
         };
       });
-      assert.equal(snap[label].radius, 0, `${label} ${width}x${height} unfolded foldable must not get iOS 28px capsule`);
-      assert.equal(snap[label].backdrop, "none", `${label} ${width}x${height} unfolded foldable must not get frosted backdrop`);
-      assert.ok(snap[label].icoW < 50, `${label} ${width}x${height} unfolded foldable must not get Android 56px MD3 icon pill (got ${snap[label].icoW})`);
-      assert.ok(snap[label].itemH < 52, `${label} ${width}x${height} unfolded foldable must not get Android 54px MD3 bar item (got ${snap[label].itemH})`);
+      assert.equal(snap[label].barW, 52, `${label} ${width}x${height} landscape uses 52px left rail (got ${snap[label].barW})`);
+      assert.equal(snap[label].radius, 0, `${label} ${width}x${height} landscape rail must not get iOS 28px capsule`);
+      assert.equal(snap[label].backdrop, "none", `${label} ${width}x${height} landscape rail must not get frosted backdrop`);
+      assert.equal(snap[label].itemH, 44, `${label} ${width}x${height} landscape rail item is 44px`);
     }
-    assert.deepEqual(snap.ios, snap.android, `${width}x${height} unfolded foldable must keep identical baseline #wb-tabs across platforms`);
+    if (height <= 500) {
+      assert.deepEqual(snap.ios, snap.android, `${width}x${height} short landscape must keep identical neutral left rail across platforms`);
+    }
   }
 
-  // 719 x 900 & 719 x 480 (<720px mobile width) apply distinct iOS frosted capsule & Android MD3 bar on whichever mobile bar is active.
-  for (const height of [900, 480]) {
-    const ios719 = await openWb(t, { width: 719, height, mobile: true, userAgent: IOS_UA });
-    await ios719.waitForFunction(() => {
+  // 599 x 900 & 559 x 480 (non-landscape-rail <600px mobile) apply distinct iOS frosted capsule & Android MD3 bar.
+  for (const [width, height] of [[599, 900], [559, 480]]) {
+    const iosBarPage = await openWb(t, { width, height, mobile: true, userAgent: IOS_UA });
+    await iosBarPage.waitForFunction(() => {
       const m = document.querySelector("#mob-tabbar");
       const w = document.querySelector("#wb-tabs");
       return (m && getComputedStyle(m).display !== "none") || (w && getComputedStyle(w).display !== "none");
     });
-    const iosBar = await ios719.evaluate(() => {
+    const iosBar = await iosBarPage.evaluate(() => {
       const m = document.querySelector("#mob-tabbar");
       const w = document.querySelector("#wb-tabs");
       const bar = (m && getComputedStyle(m).display !== "none") ? m : w;
       const cs = getComputedStyle(bar);
       return { radius: parseFloat(cs.borderTopLeftRadius), backdrop: cs.backdropFilter || cs.webkitBackdropFilter || "" };
     });
-    assert.ok(iosBar.radius >= 24, `iOS 719x${height} applies frosted capsule (radius=${iosBar.radius})`);
-    assert.match(iosBar.backdrop, /blur\(/i, `iOS 719x${height} applies frosted blur`);
+    assert.ok(iosBar.radius >= 24, `iOS ${width}x${height} applies frosted capsule (radius=${iosBar.radius})`);
+    assert.match(iosBar.backdrop, /blur\(/i, `iOS ${width}x${height} applies frosted blur`);
 
-    const and719 = await openWb(t, { width: 719, height, mobile: true, userAgent: ANDROID_UA });
-    await and719.waitForFunction(() => {
+    const andBarPage = await openWb(t, { width, height, mobile: true, userAgent: ANDROID_UA });
+    await andBarPage.waitForFunction(() => {
       const m = document.querySelector("#mob-tabbar");
       const w = document.querySelector("#wb-tabs");
       return (m && getComputedStyle(m).display !== "none") || (w && getComputedStyle(w).display !== "none");
     });
-    const andBar = await and719.evaluate(() => {
+    const andBar = await andBarPage.evaluate(() => {
       const m = document.querySelector("#mob-tabbar");
       const w = document.querySelector("#wb-tabs");
       const mobVis = !!m && getComputedStyle(m).display !== "none";
@@ -459,8 +466,8 @@ test("R2/R3 P1-4: 720/760 x 480/900 unfolded foldables keep baseline #wb-tabs wh
       const ico = bar.querySelector(mobVis ? '.mob-tab[aria-current="page"] .mob-tab-ico' : '.wb-item[aria-current="page"] .wb-ico');
       return { radius: parseFloat(getComputedStyle(bar).borderTopLeftRadius), icoW: Math.round(ico.getBoundingClientRect().width) };
     });
-    assert.equal(andBar.radius, 0, `Android 719x${height} stays flat MD3 bar`);
-    assert.ok(andBar.icoW >= 50, `Android 719x${height} applies MD3 icon pill (icoW=${andBar.icoW})`);
+    assert.equal(andBar.radius, 0, `Android ${width}x${height} stays flat MD3 bar`);
+    assert.ok(andBar.icoW >= 50, `Android ${width}x${height} applies MD3 icon pill (icoW=${andBar.icoW})`);
   }
 });
 
@@ -553,4 +560,179 @@ test("R2 P1-5: leaving Workbench while delayed /prepare is in-flight cancels con
   assert.equal(state.wbHidden, true, "user navigated away from Workbench");
   assert.equal(state.confirmOpen, false, "stale #wb-confirm must NOT open after leaving Workbench");
   assert.equal(state.execCalls, 0, "stale /execute must never fire after leaving Workbench");
+});
+
+test("Today cards omit header jump buttons across mobile/tablet/desktop, tighten header heights uniformly, preserve links, and stay stable across tabs/states/locales/themes", async (t) => {
+  const viewports = [
+    { label: "mobile-390x844", width: 390, height: 844, mobile: true, userAgent: IOS_UA, lang: "zh", theme: "light" },
+    { label: "tablet-820x1180", width: 820, height: 1180, mobile: false, lang: "zh", theme: "dark" },
+    { label: "desktop-1440x900-zh", width: 1440, height: 900, mobile: false, lang: "zh", theme: "light" },
+    { label: "desktop-1440x900-en-dark", width: 1440, height: 900, mobile: false, lang: "en", theme: "dark" },
+  ];
+
+  for (const vp of viewports) {
+    const page = await openWb(t, {
+      width: vp.width,
+      height: vp.height,
+      mobile: vp.mobile,
+      userAgent: vp.userAgent,
+      lang: vp.lang,
+      theme: vp.theme,
+      hash: "#/wb",
+    });
+    await page.waitForSelector("#wb-today-attention > .card-h");
+    await page.waitForSelector("#wb-today-activity > .card-h");
+    await page.waitForSelector("#wb-today-outcomes > .card-h");
+
+    const snap = await page.evaluate(() => {
+      const readHead = (sel) => {
+        const head = document.querySelector(`${sel} > .card-h`);
+        const h2 = head?.querySelector("h2");
+        const cs = head ? getComputedStyle(head) : null;
+        const h2cs = h2 ? getComputedStyle(h2) : null;
+        return {
+          height: head ? Math.round(head.getBoundingClientRect().height * 10) / 10 : 0,
+          bg: cs?.backgroundColor || "",
+          color: h2cs?.color || "",
+          fontSize: h2cs?.fontSize || "",
+          text: h2?.textContent?.trim() || "",
+          controls: head ? head.querySelectorAll("a, button").length : -1,
+        };
+      };
+      const unreadLink = document.querySelector('#wb-today-attention .wb-today-inbox-link a[href="#/wb/_/messages"]');
+      const clickableRows = document.querySelectorAll(".wb-today-grid .wb-today-item > a.row").length;
+      const hasLegacySessionsDict = Object.hasOwn(window.DuomuI18n?.DICT || {}, "wb.sessionsLink");
+      const todayText = document.querySelector(".wb-today-grid")?.innerText || "";
+      return {
+        attention: readHead("#wb-today-attention"),
+        activity: readHead("#wb-today-activity"),
+        outcomes: readHead("#wb-today-outcomes"),
+        unreadLinkHref: unreadLink?.getAttribute("href") || "",
+        clickableRows,
+        hasLegacySessionsDict,
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        mainOverflow: document.querySelector("#wb-main").scrollWidth > document.querySelector("#wb-main").clientWidth,
+        hanInGrid: todayText.match(/[\u4e00-\u9fff]+/g) || [],
+      };
+    });
+
+    assert.equal(snap.attention.controls, 0, `${vp.label}: attention header must have no jump button`);
+    assert.equal(snap.activity.controls, 0, `${vp.label}: activity header must have no jump button`);
+    assert.equal(snap.outcomes.controls, 0, `${vp.label}: outcomes header must have no jump button`);
+    assert.ok(snap.outcomes.height >= 34 && snap.outcomes.height <= 52, `${vp.label}: outcomes header stays compact (${snap.outcomes.height}px)`);
+    assert.ok(Math.abs(snap.attention.height - snap.outcomes.height) <= 1,
+      `${vp.label}: attention header height (${snap.attention.height}px) must match buttonless outcomes (${snap.outcomes.height}px)`);
+    assert.ok(Math.abs(snap.activity.height - snap.outcomes.height) <= 1,
+      `${vp.label}: activity header height (${snap.activity.height}px) must match buttonless outcomes (${snap.outcomes.height}px)`);
+    assert.notEqual(snap.attention.bg, snap.activity.bg, `${vp.label}: card wash backgrounds remain distinct`);
+    assert.notEqual(snap.activity.bg, snap.outcomes.bg, `${vp.label}: activity/outcomes wash backgrounds remain distinct`);
+    assert.equal(snap.attention.fontSize, snap.outcomes.fontSize, `${vp.label}: title font size preserved`);
+    assert.equal(snap.activity.fontSize, snap.outcomes.fontSize, `${vp.label}: title font size preserved`);
+    assert.equal(snap.unreadLinkHref, "#/wb/_/messages", `${vp.label}: unread inbox link inside attention card preserved`);
+    assert.ok(snap.clickableRows >= 1, `${vp.label}: Today card item rows remain clickable`);
+    assert.equal(snap.hasLegacySessionsDict, false, `${vp.label}: unused wb.sessionsLink i18n key removed`);
+    assert.equal(snap.overflow, false, `${vp.label}: zero document horizontal overflow`);
+    assert.equal(snap.mainOverflow, false, `${vp.label}: zero #wb-main horizontal overflow`);
+    if (vp.lang === "en") {
+      assert.equal(snap.attention.text, "Needs attention");
+      assert.equal(snap.activity.text, "In progress");
+      assert.equal(snap.outcomes.text, "Done today");
+    }
+  }
+
+  // Verify Yesterday / Tomorrow tabs + loading/empty/error states keep headers stable without collapsing or jumping.
+  const page = await openWb(t, { width: 1440, height: 900, lang: "zh", theme: "light", hash: "#/wb" });
+  await page.waitForSelector("#wb-today-attention > .card-h");
+  const baselineHeight = await page.evaluate(() => document.querySelector("#wb-today-attention > .card-h").getBoundingClientRect().height);
+
+  // Clicking an attention item still opens triage; clicking unread link still opens messages.
+  await page.click('#wb-today-attention .wb-today-inbox-link a[href="#/wb/_/messages"]');
+  await page.waitForFunction(() => location.hash === "#/wb/_/messages");
+  await page.evaluate(() => { location.hash = "#/wb"; });
+  await page.waitForSelector("#wb-today-attention > .card-h");
+
+  // Switch to Yesterday (-1) and Tomorrow (1) under loading, empty, and error responses.
+  await page.evaluate(() => {
+    window.__agendaMode = "empty";
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input.url, location.href);
+      if (url.pathname.endsWith("/api/wb/agenda")) {
+        if (window.__agendaMode === "error") return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+        return new Response(JSON.stringify({ rows: [] }), { headers: { "Content-Type": "application/json" } });
+      }
+      return origFetch(input, init);
+    };
+  });
+
+  for (const day of ["-1", "1"]) {
+    await page.click(`.wb-agenda-days [data-wb-agenda-day="${day}"]`);
+    await page.waitForFunction((d) => document.querySelector(`.wb-agenda-days [data-wb-agenda-day="${d}"]`)?.getAttribute("aria-pressed") === "true", day);
+    const tabState = await page.evaluate(() => ({
+      h1Height: document.querySelector(".wb-agenda-head h1")?.getBoundingClientRect().height || 0,
+      hasTodayGrid: !!document.querySelector(".wb-today-grid"),
+      overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    }));
+    assert.ok(tabState.h1Height >= 24, `day=${day}: agenda header stays non-collapsed`);
+    assert.equal(tabState.hasTodayGrid, false, `day=${day}: Today-only status grid does not bleed into non-today tab`);
+    assert.equal(tabState.overflow, false, `day=${day}: zero horizontal overflow`);
+  }
+
+  // Trigger error state on Yesterday and return to Today with empty/error card states -> headers stay identical height.
+  await page.evaluate(() => { window.__agendaMode = "error"; });
+  await page.click('.wb-agenda-days [data-wb-agenda-day="-1"]');
+  await page.waitForTimeout(80);
+  await page.click('.wb-agenda-days [data-wb-agenda-day="0"]');
+  await page.waitForSelector("#wb-today-attention > .card-h");
+  const returnedHeights = await page.evaluate(() => ({
+    att: Math.round(document.querySelector("#wb-today-attention > .card-h").getBoundingClientRect().height * 10) / 10,
+    act: Math.round(document.querySelector("#wb-today-activity > .card-h").getBoundingClientRect().height * 10) / 10,
+    out: Math.round(document.querySelector("#wb-today-outcomes > .card-h").getBoundingClientRect().height * 10) / 10,
+  }));
+  assert.ok(Math.abs(returnedHeights.att - baselineHeight) <= 1, "returning from Yesterday/Tomorrow preserves header height without jumping");
+  assert.equal(returnedHeights.att, returnedHeights.act);
+  assert.equal(returnedHeights.att, returnedHeights.out);
+
+  // Verify empty, loading, and error states on Today cards keep identical non-collapsed header heights without buttons.
+  const stateHeights = await page.evaluate(() => {
+    const host = document.createElement("div");
+    host.className = "wb-agenda-scroll";
+    host.style.width = "684px";
+    document.querySelector("#wb-main").appendChild(host);
+    const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const ico = (name) => window.duomuIcons?.svg?.(name) || "";
+    const out = {};
+    for (const [label, inboxState, filesState] of [
+      ["empty", "ready", "ready"],
+      ["loading", "loading", "loading"],
+      ["error", "error", "error"],
+    ]) {
+      host.innerHTML = window.duomuWorkbenchTodayStatus.render({
+        esc,
+        ico,
+        rows: [],
+        pending: new Map(),
+        state: { inboxState, activity: [], alerts: [], inboxAttention: [], sessionReplies: [] },
+        now: new Date(),
+        outcomes: [],
+        filesState,
+        detail: "",
+        openPanels: new Set(),
+      });
+      out[label] = {
+        att: Math.round(host.querySelector("#wb-today-attention > .card-h").getBoundingClientRect().height * 10) / 10,
+        act: Math.round(host.querySelector("#wb-today-activity > .card-h").getBoundingClientRect().height * 10) / 10,
+        out: Math.round(host.querySelector("#wb-today-outcomes > .card-h").getBoundingClientRect().height * 10) / 10,
+        btns: host.querySelectorAll(".card-h a, .card-h button").length,
+      };
+    }
+    host.remove();
+    return out;
+  });
+  for (const label of ["empty", "loading", "error"]) {
+    assert.equal(stateHeights[label].btns, 0, `${label}: zero header buttons`);
+    assert.ok(Math.abs(stateHeights[label].att - baselineHeight) <= 1, `${label}: attention header height stable (${stateHeights[label].att} vs ${baselineHeight})`);
+    assert.equal(stateHeights[label].att, stateHeights[label].act, `${label}: activity header height matches attention`);
+    assert.equal(stateHeights[label].att, stateHeights[label].out, `${label}: outcomes header height matches attention`);
+  }
 });

@@ -2,7 +2,10 @@ package duomu
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +22,10 @@ func (s *Server) getRouterFiles(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.URL.Query().Get("peer") != "3" {
+		writeJSON(w, http.StatusUpgradeRequired, map[string]string{"error": errRouterPeerUpgrade.Error()})
+		return
+	}
 	dir := nodeRouterDir()
 	s.routerFilesMu.Lock()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -26,14 +33,53 @@ func (s *Server) getRouterFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
-	files, err := readRouterFiles(dir)
-	s.routerFilesMu.Unlock()
-	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
+	if p := r.URL.Query().Get("file"); p != "" {
+		f, err := readRouterPayload(dir, p, r.URL.Query().Get("sha"))
+		s.routerFilesMu.Unlock()
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, f)
 		return
 	}
-	writeJSON(w, 200, routerFiles{Dir: dir, Files: files})
+	snapshot, err := routerPeerSnapshot(dir)
+	s.routerFilesMu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshot)
 }
+
+func routerPeerSnapshot(dir string) (routerFiles, error) {
+	files, err := readRouterFiles(dir)
+	if err != nil {
+		return routerFiles{}, err
+	}
+	deleted, err := routerDeletionSnapshot(dir, files)
+	if err != nil {
+		return routerFiles{}, err
+	}
+	receipt, err := readRouterReceipt(dir)
+	if err != nil {
+		return routerFiles{}, err
+	}
+	snapshot := routerFiles{Protocol: routerPeerProtocol, Dir: dir, Files: files, Deleted: deleted, Receipt: receipt.ID, Applying: receipt.Applying, RetryDelete: map[string]bool{}}
+	for p, old := range receipt.Deleting {
+		if _, exists := files[p]; !exists {
+			continue
+		}
+		current, err := routerRemovalStamp(dir, p)
+		if err != nil {
+			return routerFiles{}, err
+		}
+		snapshot.RetryDelete[p] = current == old
+	}
+	return snapshot, nil
+}
+
+const maxRouterSyncBody = 100 << 20
 
 // putRouterFiles applies the hub's side of a sync here.
 func (s *Server) putRouterFiles(w http.ResponseWriter, r *http.Request) {
@@ -41,18 +87,39 @@ func (s *Server) putRouterFiles(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	var c routerChanges
-	if !decode(w, r, &c) {
+	var c routerCommit
+	body := http.MaxBytesReader(w, r.Body, maxRouterSyncBody)
+	var tooLarge *http.MaxBytesError
+	var err error
+	if r.ContentLength <= maxRouterSyncBody {
+		err = json.NewDecoder(body).Decode(&c)
+		if err == nil {
+			// Decode stops after one value. Count any remaining bytes before applying changes.
+			_, err = io.Copy(io.Discard, body)
+		}
+	}
+	if r.ContentLength > maxRouterSyncBody || errors.As(err, &tooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": fmt.Sprintf("router sync request body exceeds %d MiB limit", maxRouterSyncBody>>20),
+		})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if r.URL.Query().Get("peer") != "3" || c.ID == "" {
+		writeJSON(w, http.StatusUpgradeRequired, map[string]string{"error": errRouterPeerUpgrade.Error()})
 		return
 	}
 	s.routerFilesMu.Lock()
-	err := applyRouterChanges(nodeRouterDir(), c)
+	receipt, err := applyRouterCommit(nodeRouterDir(), c)
 	s.routerFilesMu.Unlock()
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, receipt)
 }
 
 // getContextUsage: how full a session's context window is, from its log on

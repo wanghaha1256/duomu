@@ -661,20 +661,30 @@ duomuApp.register(function* (shared) {
       <button type="button" data-kb-menu-map>${ico("network")}<span>${esc(h().tt("kb.openInMap", "在知识导图中查看"))}</span></button>
       <button type="button" class="danger" data-kb-menu-delete>${ico("trash-2")}<span>${esc(h().tt("kb.moveToTrash", "移入回收站…"))}</span></button>`;
     document.body.append(menu);
-    const close = () => menu.remove();
-    setTimeout(() => {
-      document.addEventListener("click", function away(ev) {
-        if (!menu.contains(ev.target)) { close(); document.removeEventListener("click", away); }
-      });
-    }, 0);
-    menu.addEventListener("keydown", (ev) => { if (ev.key === "Escape") close(); });
+    const away = (ev) => { if (!menu.contains(ev.target)) close(); };
+    const onKey = (ev) => {
+      if (ev.key !== "Escape" || ev.defaultPrevented || document.querySelector("dialog[open]")) return;
+      ev.preventDefault();
+      close(true);
+    };
+    const close = (refocus = false) => {
+      if (!menu.isConnected) return;
+      menu.remove();
+      shared.untrackOverlay?.(menu);
+      document.removeEventListener("click", away);
+      document.removeEventListener("keydown", onKey);
+      if (refocus && anchor.isConnected) anchor.focus({ preventScroll: true });
+    };
+    shared.trackOverlay?.(menu, null, () => close(true));
+    document.addEventListener("keydown", onKey);
+    setTimeout(() => { if (menu.isConnected) document.addEventListener("click", away); }, 0);
     menu.querySelector("[data-kb-menu-map]").addEventListener("click", () => {
       close();
       h().state.map.mode = entry.kind === "topic" ? "topics" : "tree";
       h().state.map.selected = entry.object_id;
       void shared.kbNavigate?.("#/auto/kb/map");
     });
-    menu.querySelector("[data-kb-menu-delete]").addEventListener("click", () => { close(); void confirmDelete(entry); });
+    menu.querySelector("[data-kb-menu-delete]").addEventListener("click", () => { close(true); void confirmDelete(entry); });
   }
 
   function openPromote(source) {
@@ -695,13 +705,14 @@ duomuApp.register(function* (shared) {
           <input type="text" id="kb-promote-title" value="${esc(source.title || "")}"></div>
       </div>
       <div class="sheet-foot"><button type="button" class="btn small ghost" data-kb-sheet-close>${esc(t("kb.close", "关闭"))}</button>
-        <button type="button" class="btn small primary" id="kb-promote-go">${esc(t("kb.promoteGo", "生成档案"))}</button></div>`);
+        <button type="button" class="btn small primary" id="kb-promote-go" data-sheet-save>${esc(t("kb.promoteGo", "生成档案"))}</button></div>`);
     dlg.querySelectorAll("[data-promote-kind]").forEach((b) => b.addEventListener("click", () => {
       targetKind = b.dataset.promoteKind;
       dlg.querySelectorAll("[data-promote-kind]").forEach((x) => x.classList.toggle("on", x === b));
     }));
-    dlg.querySelector("#kb-promote-go").addEventListener("click", async () => {
-      const title = dlg.querySelector("#kb-promote-title").value.trim();
+    dlg.querySelector("#kb-promote-go").addEventListener("click", async (e) => {
+      const go = e.currentTarget, title = dlg.querySelector("#kb-promote-title").value.trim();
+      shared.busy?.(go);
       try {
         const data = await h().api.promote(source.object_id, targetKind, title);
         h().state.detail.clear();
@@ -717,6 +728,8 @@ duomuApp.register(function* (shared) {
         }
       } catch (err) {
         shared.toast?.(err.message, "attn");
+      } finally {
+        shared.busy?.(go, false);
       }
     });
   }

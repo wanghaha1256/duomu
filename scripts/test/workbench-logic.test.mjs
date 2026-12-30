@@ -68,7 +68,7 @@ test("Today classifies pending decisions, reviews, timers and errors in time ord
   assert.equal(result.pending.get("snoozed").review.state, "snoozed");
 });
 
-test("Today keeps routine timers on the timeline and surfaces failures and decisions", () => {
+test("Today keeps routine timers on the timeline and surfaces active unified alerts and decisions", () => {
   const wb = loadWorkbench(["text", "today-data", "today-status"]);
   wb.duomuWorkbenchShell = { inboxPath: "#/auto/inbox", messagesPath: "#/wb/_/messages" };
   const now = new Date(2026, 10, 30, 12);
@@ -76,7 +76,35 @@ test("Today keeps routine timers on the timeline and surfaces failures and decis
   const state = {
     workers: [],
     pending: [{ id: "e8", summary: "定时结果待确认", at }],
-    entries: [{ id: "e9", role: "event", tone: "error", text: "定时执行出错", at }],
+    entries: [
+      { id: "e9", role: "event", tone: "error", text: "定时执行出错", at },
+      { id: "e10", role: "event", tone: "error", text: "Duomu 连着 3 次没能启动，还在自动重试", at },
+    ],
+    resource_alerts: [
+      {
+        id: "delivery:collie",
+        machine_id: "hub",
+        machine: "hub",
+        kind: "delivery_fail",
+        severity: "danger",
+        summary: "定时执行出错",
+        reason: "终端写入超时",
+        since: at,
+        dismiss_id: "dismiss-e9",
+        entry_id: "e9",
+      },
+      {
+        id: "router:launch",
+        machine_id: "hub",
+        machine: "hub",
+        kind: "router_launch_fail",
+        severity: "danger",
+        summary: "已关闭的历史告警",
+        since: at,
+        dismiss_id: "dismiss-old",
+        dismissed: true,
+      },
+    ],
   };
   const timers = [
     { enabled: true, next_run: at, text: "正常预定时" },
@@ -93,6 +121,10 @@ test("Today keeps routine timers on the timeline and surfaces failures and decis
   assert.match(html, /定时结果待确认/);
   assert.match(html, /#\/collie\?entry=e9/);
   assert.match(html, /定时执行出错/);
+  assert.match(html, /data-resource-dismiss="dismiss-e9"/);
+  assert.match(html, /data-ta-snooze-open="delivery:collie"/);
+  assert.doesNotMatch(html, /Duomu 连着 3 次没能启动/, "historical recovered error entry must not appear as active alert");
+  assert.doesNotMatch(html, /已关闭的历史告警/, "dismissed unified alert must stay hidden");
 });
 
 function loadWorkbenchActivity(globals) {
@@ -364,7 +396,48 @@ test("workbench refreshes only when a home summary source changes", async () => 
   assert.deepEqual({ ...project(cfg).moduleSummaries }, { home: { text: "已就绪" } });
   assert.equal(await poll(), 0);
   feed = {};
+  assert.equal(await poll(), 1); // a failed read is no longer reported as one
   assert.equal(await poll(), 0);
+});
+
+test("Today holds a line for each reading and summary the hub is going to answer for", async () => {
+  const { duomuWorkbenchReadouts } = loadWorkbench(["shell", "readouts"], {
+    AbortController, setInterval: () => 1, clearInterval() {}, console: { warn() {} },
+  });
+  const view = (key, name, state = "ready") => ({ key, name, state, capabilities: ["render"] });
+  const cfg = {
+    groups: [{ id: "life" }],
+    extensions: [view("ha:overview", "Home Assistant"), view("off:panel", "Off", "offline")],
+    modules: [
+      { id: "ha-web", group: "life", kind: "web", title: "home assistant" }, // answers for the view of that name
+      { id: "ha", group: "life", kind: "extension", title: "HA", extension: "ha:overview", ext_view: view("ha:overview"), open_web_id: "ha-web" },
+      { id: "off-web", group: "life", kind: "web", title: "Off" },
+      { id: "notes", group: "life", kind: "web", title: "Notes", feed: "https://example.com/feed", share: "read" },
+      { id: "private", group: "life", kind: "web", title: "Private", feed: "https://example.com/feed", share: "off" },
+      { id: "timers", group: "life", kind: "link", title: "Timers", url: "auto:timers" },
+    ],
+  };
+  let fail = true;
+  const { open, project } = duomuWorkbenchReadouts.mount({
+    load: async (name) => { if (fail) throw new Error("down"); return name === "timers" ? { timers: [] } : { convs: [] }; },
+    async api(path) {
+      if (fail) throw new Error("down");
+      if (path.endsWith("/render")) return { state: "ready", view: { sections: [{ rows: [{ kind: "metric", label: "用电", value: "18" }] }] } };
+      return { summaries: path.endsWith("=feed") ? {} : { "ha-web": { text: "18.32 kWh" } } };
+    },
+  });
+  const waits = () => ({ ...project(cfg).summaryWaits });
+  const lines = () => Array.from(project(cfg).readings.life, ({ label, value, wait }) => [label, value ?? wait]);
+  assert.deepEqual(waits(), { "ha-web": "loading", ha: "loading", notes: "loading" });
+  assert.deepEqual(lines(), [["HA", "loading"], ["今日定时", "loading"]]);
+  assert.equal(project(cfg).metrics.life, undefined, "the overview does not see lines without a value");
+  await open(cfg, true);
+  assert.deepEqual(waits(), { "ha-web": "error", ha: "error", notes: "error" });
+  assert.deepEqual(lines(), [["HA", "error"], ["今日定时", "error"]]);
+  fail = false;
+  await open(cfg, true, { force: true });
+  assert.deepEqual(waits(), { notes: "none" });
+  assert.deepEqual(lines(), [["用电", "18"], ["今日定时", "0"]]);
 });
 
 test("triage records prune expired entries, restore prior marks and ignore stale undo", async () => {

@@ -30,7 +30,6 @@
     if (row.dataset.kbReaderLinks) dialog.dataset.kbReaderLinks = row.dataset.kbReaderLinks;
     document.body.append(dialog);
     openForwardDialog(dialog, view);
-    window.duomuLarkReader?.enhanceInline(dialog);
   }
 
   function bind(root, hooks) {
@@ -80,11 +79,34 @@
     };
     const focusInput = () => root.querySelector("#inbox-detail [data-conv-draft-text], #inbox-detail [data-conv-input]")?.focus({ preventScroll: true });
     const redraw = () => hooks.draw();
+    const syncEmojiFade = () => {
+      const scroller = dialog.querySelector?.(".lark-emoji-all");
+      const wrap = scroller?.parentElement;
+      if (!scroller || !wrap) return;
+      const more = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 2;
+      wrap.dataset.moreBottom = more ? "true" : "false";
+    };
+    const repositionDialog = () => {
+      if (!dialog.open || !trigger?.isConnected || menu?.kind === "forward-detail" || menu?.kind === "urgent") return;
+      fixed(dialog, trigger.getBoundingClientRect());
+      if (menu?.kind === "emoji") syncEmojiFade();
+    };
+    window.addEventListener?.("resize", repositionDialog);
+    window.visualViewport?.addEventListener?.("resize", repositionDialog);
     const fixed = (d, rect) => {
-      const width = d.offsetWidth, height = d.offsetHeight;
-      const x = Math.min(Math.max(8, rect.left), window.innerWidth - width - 8);
+      const vv = window.visualViewport;
+      const cssVH = Number.parseFloat(document.documentElement?.style?.getPropertyValue?.("--vh"));
+      const cssVTop = Number.parseFloat(document.documentElement?.style?.getPropertyValue?.("--vtop"));
+      const vx = vv?.offsetLeft || 0;
+      const vy = vv?.offsetTop || (Number.isFinite(cssVTop) && cssVTop >= 0 ? cssVTop : 0);
+      const vw = vv?.width || window.innerWidth;
+      let vh = vv?.height || window.innerHeight;
+      if (Number.isFinite(cssVH) && cssVH > 0) vh = Math.min(vh, cssVH);
+      const width = d.offsetWidth || 0, height = d.offsetHeight || 0;
+      const x = Math.max(vx + 8, Math.min(rect.left, vx + vw - width - 8));
       const below = rect.bottom + 7;
-      const y = below + height <= window.innerHeight - 8 ? below : Math.max(8, rect.top - height - 7);
+      const desiredY = below + height <= vy + vh - 8 ? below : rect.top - height - 7;
+      const y = Math.max(vy + 8, Math.min(desiredY, vy + vh - height - 8));
       d.style.setProperty("--lark-menu-x", `${x}px`);
       d.style.setProperty("--lark-menu-y", `${y}px`);
     };
@@ -97,7 +119,12 @@
       urgentReqSeq++;
       heldTouch = false;
       dialog.classList.toggle("lark-urgent-dialog", false);
+      dialog.classList.toggle("lark-emoji-dialog", false);
       dialog.classList.toggle("dm", false);
+      if (dialog.dataset) {
+        delete dialog.dataset.convId;
+        delete dialog.dataset.msgId;
+      }
       if (dialog.open) dialog.close();
       groupReceipts?.close();
     };
@@ -298,7 +325,7 @@
         <div class="lark-forward-acts lark-urgent-foot">
           ${st.isGroup ? `<span class="lark-urgent-count" data-urgent-count></span>` : ""}
           <button type="button" class="btn ghost" data-lark-menu-close>${esc(tx("common.cancel", "取消"))}</button>
-          <button type="button" class="btn primary" data-lark-urgent-confirm disabled>${esc(urgentSubmitText(st.channel, st.isGroup))}</button>
+          <button type="button" class="btn primary" data-lark-urgent-confirm data-sheet-save disabled>${esc(urgentSubmitText(st.channel, st.isGroup))}</button>
         </div>`;
       renderUrgentBody();
       syncUrgentSelectionUI();
@@ -341,6 +368,7 @@
     }
     function show(kind, el = trigger, snapshot) {
       if (menuClosing || !target || !el || !isCurrent()) return;
+      globalThis.duomuSheetGuard?.resetSheetEdits(dialog);
       menu = snapshot || { conv: convID, id: target.id, kind, forwardThread: target.forwardThread || "" };
       if (!snapshot) {
         if (kind === "forward") {
@@ -357,16 +385,26 @@
       if (detail) {
         dialog.classList.toggle("forward", false);
         dialog.classList.toggle("lark-urgent-dialog", false);
+        dialog.classList.toggle("lark-emoji-dialog", false);
         dialog.classList.toggle("dm", false);
+        if (dialog.dataset) {
+          dialog.dataset.convId = convID;
+          dialog.dataset.msgId = target.id;
+        }
         openForwardDialog(dialog, target.view, getDetail().lark);
         trigger = el;
         return;
+      }
+      if (dialog.dataset) {
+        delete dialog.dataset.convId;
+        delete dialog.dataset.msgId;
       }
       const d = getDetail();
       if (kind === "urgent") {
         const isGroup = d.conv.kind === "group";
         dialog.classList.toggle("forward", true);
         dialog.classList.toggle("lark-urgent-dialog", true);
+        dialog.classList.toggle("lark-emoji-dialog", false);
         dialog.classList.toggle("dm", !isGroup);
         urgentState = {
           convID, msgID: target.id, form: menu.form, isGroup,
@@ -383,6 +421,7 @@
       urgentState = null;
       urgentReqSeq++;
       dialog.classList.toggle("lark-urgent-dialog", false);
+      dialog.classList.toggle("lark-emoji-dialog", kind === "emoji");
       dialog.classList.toggle("dm", false);
       const emojis = emojiCatalog(d.lark);
       const quick = [...new Set([...(d.lark.recent_emoji || []), ...emojis.keys()])].filter((key) => emojis.has(key)).slice(0, 6);
@@ -416,9 +455,11 @@
           <button type="button" data-lark-more aria-label="${moreLabel}" data-tip="${moreLabel}">${ico("ellipsis")}</button></div>
           <div class="lark-menu-actions">${actions}</div>`;
       } else if (kind === "emoji") {
-        dialog.innerHTML = `${heading(tx("lark.emojiTitle", "表情回应"))}${quick.length ? `<h3>${tx("lark.recentEmoji", "常用表情")}</h3><div class="lark-menu-grid">${quick.map(pick).join("")}</div>` : ""}
-          <h3>${tx("lark.allEmoji", "全部表情")}</h3><div class="lark-menu-grid">${[...emojis.keys()].map(pick).join("")}</div>
-          ${emojis.size ? "" : `<p class="muted">${tx("lark.emojiUnavail", "暂时无法读取表情")}</p>`}`;
+        const allGrid = emojis.size
+          ? `<div class="lark-emoji-all-wrap"><div class="lark-emoji-all"><div class="lark-menu-grid">${[...emojis.keys()].map(pick).join("")}</div></div></div>`
+          : `<p class="muted">${tx("lark.emojiUnavail", "暂时无法读取表情")}</p>`;
+        dialog.innerHTML = `${heading(tx("lark.emojiTitle", "表情回应"))}${quick.length ? `<h3>${tx("lark.recentEmoji", "常用表情")}</h3><div class="lark-menu-grid lark-emoji-recent">${quick.map(pick).join("")}</div>` : ""}
+          <h3>${tx("lark.allEmoji", "全部表情")}</h3>${allGrid}`;
       } else if (recall) {
         const excerpt = [...summary(target)];
         const preview = excerpt.slice(0, 100).join("") + (excerpt.length > 100 ? "…" : "");
@@ -435,11 +476,15 @@
           ${items.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.chat)}</option>`).join("")}</select>
           <p class="form-error" role="alert" data-lark-forward-error></p>
           <div class="lark-forward-acts"><button type="button" class="btn ghost" data-lark-menu-close>${tx("common.cancel", "取消")}</button>
-          <button type="button" class="btn primary" data-lark-forward-confirm disabled>${tx("lark.confirmForward", "确认转发")}</button></div>`;
+          <button type="button" class="btn primary" data-lark-forward-confirm data-sheet-save disabled>${tx("lark.confirmForward", "确认转发")}</button></div>`;
       }
       trigger = el;
       if (!dialog.open) dialog.showModal();
       fixed(dialog, el.getBoundingClientRect());
+      if (kind === "emoji") {
+        dialog.querySelector?.(".lark-emoji-all")?.addEventListener?.("scroll", syncEmojiFade, { passive: true });
+        syncEmojiFade();
+      }
       dialog.querySelector("button:not([disabled])")?.focus({ preventScroll: true });
     }
     const consumedForward = (snapshot) => (snapshot?.kind === "forward" && !forwardForms.has(snapshot.form)) ||

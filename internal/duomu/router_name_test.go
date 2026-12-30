@@ -29,6 +29,7 @@ type fakeHerdr struct {
 	onAgentGet       func()
 	processInfoError *HerdrError
 	readError        *HerdrError
+	readErrorAfter   int // this many pane.read calls succeed before readError applies
 	// recentUnwrappedError fails only recent_unwrapped reads, letting a test
 	// keep the detection footer readable while the settlement screen is not.
 	recentUnwrappedError *HerdrError
@@ -376,7 +377,7 @@ func (f *fakeHerdr) handle(method string, params map[string]any) (any, *HerdrErr
 		}
 		return map[string]any{"process_info": info}, nil
 	case "pane.read":
-		if f.readError != nil {
+		if f.readError != nil && len(f.reads) >= f.readErrorAfter {
 			return nil, f.readError
 		}
 		if f.recentUnwrappedError != nil && str("source") == "recent_unwrapped" {
@@ -576,7 +577,11 @@ func newRouterTestSuper(t *testing.T, f *fakeHerdr) *Super {
 	st.Settings.DreamAt = "off"
 	// Most fixtures exercise manual dialogs; automation tests opt in explicitly.
 	st.Settings.AutoApproveCommand = false
-	binCache.Store("claude", "/usr/bin/true") // the agent is "installed"
+	// The installed-CLI list is process-wide: an earlier test's background look
+	// (in a home without any CLI) must not decide what this fixture can launch.
+	localAgentList.Lock()
+	localAgentList.list, localAgentList.at = nil, time.Now()
+	localAgentList.Unlock()
 	srv := &Server{herdr: h, home: dir}
 	h.logged = srv.promptLogged
 	sp := &Super{s: srv, db: db, dir: dir, bin: "collie", st: st, subs: map[chan struct{}]bool{},
@@ -588,7 +593,13 @@ func newRouterTestSuper(t *testing.T, f *fakeHerdr) *Super {
 		bypassRelaunching: map[string]bool{}, bypassRelaunchAt: map[string]time.Time{},
 		bypassRelaunchAttempts: map[string]int{}}
 	srv.sup = sp
-	t.Cleanup(func() { sp.routerFilesWG.Wait() })
+	t.Cleanup(func() {
+		sp.routerFilesWG.Wait()
+		stopRouterDeletionWatch(sp.routerDir())
+	})
+	// A tick can start the Router in the background. It writes the manual and
+	// memory under dir, so it has to finish before TempDir removes them.
+	t.Cleanup(func() { waitRouterLaunch(t, sp) })
 	return sp
 }
 
@@ -865,14 +876,14 @@ func TestInboxDraftCompletedWhilePaneWasGoneIsNotSent(t *testing.T) {
 	f := newDraftWorkerTest(t)
 	f.pane.completionSeq = 5
 	id := f.start(t)
-	f.sp.tick(t.Context())
+	f.tick(t)
 	delete(f.herdr.panes, f.worker.PaneID)
-	f.sp.tick(t.Context())
+	f.tick(t)
 	f.finish(t, "Completed draft while gone.")
 	f.pane.completionSeq++
 	f.herdr.panes[f.worker.PaneID] = f.pane
-	f.sp.tick(t.Context()) // restore the pane in done state
-	f.sp.tick(t.Context()) // do not replay the completion as an ordinary reply
+	f.tick(t) // restore the pane in done state
+	f.tick(t) // do not replay the completion as an ordinary reply
 	f.check(t, id, "pending", "", 0)
 	f.restoreState(t)
 	if f.worker.DraftTrigger != "" || f.worker.CompletionSeq != f.pane.completionSeq {

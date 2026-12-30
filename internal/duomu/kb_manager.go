@@ -14,8 +14,9 @@ import (
 // It is always constructed (so the settings endpoint has somewhere to write)
 // but its schema, file tree and worker only exist while enabled.
 type kbEngine struct {
-	db    *sql.DB
-	store *kbStore
+	db       *sql.DB
+	store    *kbStore
+	recovery *kbRecoveryMeter
 
 	models          func() *smallModelHost
 	modelAvailable  func(kbSettings) bool
@@ -35,12 +36,16 @@ type kbEngine struct {
 	lastErr     string
 	rev         uint64
 
+	generationFailures kbGenerationFailures
+
 	// lifeMu serializes enable/disable/retry transitions. A generation
 	// counter identifies each transition so a slow bring-up cannot publish
 	// an "on" state after a newer disable, and a draining stop cannot clear
 	// a newer generation's cancel.
-	lifeMu sync.Mutex
-	gen    uint64
+	lifeMu                sync.Mutex
+	reingestMu            sync.Mutex
+	reingestAfterItemHook func(index int)
+	gen                   uint64
 
 	// Worker lifecycle; cancel is nil while the engine is off.
 	cancel context.CancelFunc
@@ -162,7 +167,11 @@ func (sp *Super) kbStateView() (enabled bool, status, lastErr string, rev uint64
 func (sp *Super) kbViewLocked() (bool, uint64, string) {
 	if sp.s != nil && sp.s.kbPlacement != nil {
 		view := sp.s.kbPlacement.view.Load()
-		return sp.kb.currentSettings().Enabled && view.Status == kbStatusOn, view.Rev, view.Status
+		status := view.Status
+		if view.Owner.Generation.WarningSince != 0 && status == kbStatusOn {
+			status = "degraded"
+		}
+		return sp.kb.currentSettings().Enabled && view.Status == kbStatusOn, view.Rev, status
 	}
 	kb := sp.kb
 	if kb == nil {
@@ -286,6 +295,9 @@ func (e *kbEngine) bringUp(ctx context.Context) error {
 	if err := e.backfillB4B5Once(); err != nil {
 		log.Printf("knowledge-base: b4b5 backfill: %v", err)
 	}
+	if err := e.ingest.initTopicRepairBaseline(); err != nil {
+		return err
+	}
 	if err := e.repairAuditV1Once(); err != nil {
 		log.Printf("knowledge-base: audit v1 repair: %v", err)
 	}
@@ -363,15 +375,21 @@ func (e *kbEngine) run(ctx context.Context, wg *sync.WaitGroup) {
 				continue
 			}
 			now := e.clock()
-			if !now.Before(nextMaintenance) {
-				next, err := e.maintainIfDue(ctx, now)
-				if err != nil && ctx.Err() == nil {
-					log.Printf("knowledge-base: maintenance: %v", err)
+			// During controlled recovery, only drain the approved input. Wait
+			// for explicit release before scanning other sources or scheduling
+			// unrelated background model work.
+			recovering := e.recovery.active() != nil
+			if !recovering {
+				if !now.Before(nextMaintenance) {
+					next, err := e.maintainIfDue(ctx, now)
+					if err != nil && ctx.Err() == nil {
+						log.Printf("knowledge-base: maintenance: %v", err)
+					}
+					nextMaintenance = next
 				}
-				nextMaintenance = next
-			}
-			if err := e.ingest.drainWorkbenchDocs(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("knowledge-base: workbench doc scan: %v", err)
+				if err := e.ingest.drainWorkbenchDocs(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("knowledge-base: workbench doc scan: %v", err)
+				}
 			}
 			if err := e.ingest.drainDue(ctx, 50); err != nil && ctx.Err() == nil {
 				log.Printf("knowledge-base: ingest drain: %v", err)
@@ -380,11 +398,13 @@ func (e *kbEngine) run(ctx context.Context, wg *sync.WaitGroup) {
 				if err := e.ingest.scheduleGeneration(); err != nil && ctx.Err() == nil {
 					log.Printf("knowledge-base: schedule generation: %v", err)
 				}
-				if _, err := e.dedupeProjectsIfDue(ctx, now); err != nil && ctx.Err() == nil {
-					log.Printf("knowledge-base: project dedupe: %v", err)
-				}
-				if _, err := e.tagDueItemsIfDue(ctx, now); err != nil && ctx.Err() == nil {
-					log.Printf("knowledge-base: item tagging: %v", err)
+				if !recovering {
+					if _, err := e.dedupeProjectsIfDue(ctx, now); err != nil && ctx.Err() == nil {
+						log.Printf("knowledge-base: project dedupe: %v", err)
+					}
+					if _, err := e.tagDueItemsIfDue(ctx, now); err != nil && ctx.Err() == nil {
+						log.Printf("knowledge-base: item tagging: %v", err)
+					}
 				}
 			}
 			if err := e.ingest.runDueJobs(ctx, 10); err != nil && ctx.Err() == nil {
@@ -405,7 +425,7 @@ func (e *kbEngine) runItemTitleResolver(ctx context.Context, wg *sync.WaitGroup,
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !e.canRun() {
+			if !e.canRun() || e.recovery.active() != nil {
 				continue
 			}
 			batchCtx, cancel := context.WithTimeout(ctx, kbItemsTitleResolveBatchTimeout)

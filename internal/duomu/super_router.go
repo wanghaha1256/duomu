@@ -185,10 +185,12 @@ func (sp *Super) ensureRouterLocked(explicit, sourceOffline bool) {
 			}
 			if explicit {
 				sp.routerFailTold = true
-				sp.routerProblem = "Duomu 启动失败，请检查运行它的电脑和 Agent。"
-				sp.addEntryLocked("event", mainThread, "Duomu 启动失败："+err.Error(), routerName, "error")
+				sp.routerProblem = routerLaunchProblem
+				e := sp.addEntryLocked("event", mainThread, "Duomu 启动失败："+err.Error(), routerName, "error")
+				sp.setRouterLaunchAlert(machine, "Duomu 启动失败："+err.Error(), e.ID, sp.now())
 			} else if msg := sp.routerLaunchFailedLocked(machine, err); msg != "" {
-				sp.addEntryLocked("event", mainThread, msg, routerName, "error")
+				e := sp.addEntryLocked("event", mainThread, msg, routerName, "error")
+				sp.setRouterLaunchAlert(machine, msg, e.ID, sp.now())
 			}
 			return
 		}
@@ -515,6 +517,9 @@ func (sp *Super) writeRouterFiles() error {
 func (sp *Super) writeRouterFilesFor(targetMachine *string) error {
 	sp.rsync.write.Lock()
 	defer sp.rsync.write.Unlock()
+	if err := sp.checkRouterWritable(); err != nil {
+		return err
+	}
 	dir := sp.routerDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -533,8 +538,7 @@ func (sp *Super) writeRouterFilesFor(targetMachine *string) error {
 	sp.mu.Unlock()
 	tdir, tbin := sp.routerTarget(machine)
 	if tdir == "" { // that computer's folder is not known yet: the first sync writes these
-		sp.ensureMemory()
-		return nil
+		return sp.ensureMemory()
 	}
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
 	wbState, kbState := "not enabled", "not enabled"
@@ -590,7 +594,9 @@ func (sp *Super) writeRouterFilesFor(targetMachine *string) error {
 	if err := os.WriteFile(filepath.Join(dir, ".claude", "settings.json"), perms, 0o600); err != nil {
 		return err
 	}
-	sp.ensureMemory()
+	if err := sp.ensureMemory(); err != nil {
+		return err
+	}
 	sp.syncRouterNow()
 	return nil
 }

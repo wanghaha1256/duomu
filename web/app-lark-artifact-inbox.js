@@ -15,6 +15,10 @@ duomuApp.register(function* (shared) {
   const showing = () => hosted?.parentNode === (0, shared.$)("#fv-body") &&
     (0, shared.$)("#app").classList.contains("has-file");
   if (!reader) return;
+  function setHosted(root) {
+    hosted = root;
+    (0, shared.$)("#app").classList.toggle("has-lark-file", !!root);
+  }
   // Feishu content opens in the file reader beside the conversation: its
   // width, drag handle, history step, close and Escape are the file reader's.
   function openLarkPane(root) {
@@ -35,16 +39,17 @@ duomuApp.register(function* (shared) {
     body.classList.remove("is-code", "plain");
     (0, shared.syncFileBar)("fv", {});
     body.replaceChildren(root);
-    hosted = root;
+    setHosted(root);
     (0, shared.showFilePane)(LARK_PANE, false, { lark: true });
   }
   // The file reader closed or moved on to other content: close the tabs.
   function releaseLarkPane(restoreFocus) {
-    if (!hosted) return;
-    hosted = null;
-    reader.close(restoreFocus);
+    const wasHosted = !!hosted;
+    setHosted(null);
+    if (wasHosted) reader.close(restoreFocus);
   }
   reader.configure({
+    narrow: shared.narrow,
     api(body, opts) {
       return (0, shared.api)("/api/super/lark-artifact/read", { body, signal: opts?.signal });
     },
@@ -54,6 +59,8 @@ duomuApp.register(function* (shared) {
     onVisibility(visible, root) {
       if (visible) openLarkPane(root);
       else if (showing()) {
+        // The content stays drawn until history has stepped back. Closing the
+        // file reader then clears has-lark-file together with has-file.
         hosted = null;
         (0, shared.dismissFile)();
       }
@@ -64,7 +71,7 @@ duomuApp.register(function* (shared) {
       (0, shared.$)("#fv-path").textContent = subtitle;
       // The browser link sits in the header, as for HTML files and PRs.
       const urls = (tab || shareMeta) && window.duomuLarkCore.resolveShareURLs(tab?.response, tab?.shareMeta || shareMeta);
-      (0, shared.syncFileBar)("fv", { wideHref: urls?.browser || "", wideTitle: shared.tx("reader.openInBrowser", "在浏览器中打开") });
+      (0, shared.syncFileBar)("fv", { wideHref: urls?.browser || "", wideTitle: shared.tx("reader.openInBrowser", "在浏览器中打开"), wideKey: "reader.openInBrowser" });
       shared.quoteSelection.clear();
       shared.fvCur = tab?.response && quoteSource(tab, body, title);
       (0, shared.drawFeedback)();

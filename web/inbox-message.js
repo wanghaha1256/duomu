@@ -4,6 +4,49 @@
   const loc = () => globalThis.DuomuI18n?.locale?.() || "zh-CN";
   const markdown = createRenderer({ externalContent: true, detectCodeLang: () => null });
   const marks = { bold: "strong", italic: "em", underline: "u", strike: "s" };
+  const FAILED_POSTER_MAX = 256;
+  const FAILED_POSTER_RETRY_MS = 60 * 1000;
+  const FAILED_POSTER_LONG_MS = 30 * 60 * 1000;
+  const PERMANENT_POSTER_STATUSES = new Set([403, 404, 410, 415]);
+  const failedPosters = new Map();
+
+  function pruneFailedPosters(now) {
+    for (const [key, entry] of failedPosters) {
+      if (now >= entry.until) failedPosters.delete(key);
+    }
+  }
+
+  function isPosterFailed(url, now = Date.now()) {
+    if (typeof url !== "string") return false;
+    const entry = failedPosters.get(url);
+    if (!entry) return false;
+    if (now >= entry.until) {
+      failedPosters.delete(url);
+      return false;
+    }
+    return true;
+  }
+
+  function markPosterFailed(url, opts = {}) {
+    if (typeof url !== "string" || !url.startsWith("/api/inbox/media?")) return;
+    const now = typeof opts.now === "number" ? opts.now : Date.now();
+    const permanent = PERMANENT_POSTER_STATUSES.has(opts.status);
+    const ttl = permanent ? FAILED_POSTER_LONG_MS : FAILED_POSTER_RETRY_MS;
+    failedPosters.delete(url);
+    if (failedPosters.size >= FAILED_POSTER_MAX) pruneFailedPosters(now);
+    while (failedPosters.size >= FAILED_POSTER_MAX) {
+      failedPosters.delete(failedPosters.keys().next().value);
+    }
+    failedPosters.set(url, { until: now + ttl, permanent });
+  }
+
+  function clearTransientPosterFailures() {
+    for (const [key, entry] of failedPosters) {
+      if (!entry.permanent) failedPosters.delete(key);
+    }
+  }
+
+  window.addEventListener?.("online", clearTransientPosterFailures);
 
   function httpURL(value) {
     if (typeof value !== "string" || !/^https?:\/\//i.test(value) || /[\x00-\x20\x7f]/.test(value)) return "";
@@ -90,7 +133,8 @@
       const rawName = n.text || tx("im.videoAlt", "飞书视频");
       const name = esc(rawName);
       const posterNode = Array.isArray(n.children) ? n.children.find((c) => c?.kind === "image" && typeof c.url === "string" && c.url.startsWith("/api/inbox/media?")) : null;
-      const poster = posterNode ? posterNode.url : "";
+      const rawPoster = posterNode ? posterNode.url : "";
+      const poster = rawPoster && !isPosterFailed(rawPoster) ? rawPoster : "";
       const meta = [dur, size].filter(Boolean).join(" · ");
       if (!rawURL) {
         return `<span class="im-file">${window.duomuIcons.svg("video")}<span><strong>${name}</strong><small>${esc(meta || tx("im.videoUnavail", "视频暂不可用"))}</small></span></span>`;
@@ -147,14 +191,19 @@
   };
 
   function linkUpdated(iso) {
-    if (!iso) return "";
+    if (!iso) return null;
     const d = new Date(iso);
-    if (!Number.isFinite(+d)) return "";
+    if (!Number.isFinite(+d)) return null;
     const now = new Date();
-    const opts = d.getFullYear() === now.getFullYear()
+    const shortOpts = d.getFullYear() === now.getFullYear()
       ? { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }
       : { year: "numeric", month: "numeric", day: "numeric" };
-    return tx("im.updatedAt", "更新于 {time}", { time: new Intl.DateTimeFormat(loc(), opts).format(d) });
+    const fullOpts = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+    const locale = loc();
+    const short = new Intl.DateTimeFormat(locale, shortOpts).format(d);
+    const full = new Intl.DateTimeFormat(locale, fullOpts).format(d);
+    const label = tx("im.updatedAt", "更新于 {time}", { time: full });
+    return { short, full, label };
   }
 
   function linkTags(options, inline = false) {
@@ -186,12 +235,19 @@
     const spec = Object.hasOwn(LINK_TYPES, n.tone) ? LINK_TYPES[n.tone] : ["globe", "info"];
     const [icoName, accent] = spec;
     const ico = icoName ? window.duomuIcons?.svg(icoName) || "" : window.duomuLarkDocIcons.svg(n.tone);
-    const extIco = window.duomuIcons?.svg ? window.duomuIcons.svg("external-link", "im-link-ext") : "";
+    const extIco = window.duomuIcons?.svg ? `<span class="im-link-ext" aria-hidden="true">${window.duomuIcons.svg("external-link")}</span>` : "";
     const title = esc(n.text || n.name || url || tx("im.link", "链接"));
-    const metaParts = [n.name, n.meta, linkUpdated(n.updated_at)].filter(Boolean).map((s) => `<span class="im-link-seg">${esc(s)}</span>`);
+    const updated = linkUpdated(n.updated_at);
+    const metaSegs = [];
+    if (n.name) metaSegs.push(`<span class="im-link-seg im-link-type">${esc(n.name)}</span>`);
+    if (n.meta) metaSegs.push(`<span class="im-link-seg im-link-author" title="${esc(n.meta)}">${esc(n.meta)}</span>`);
+    if (updated) {
+      metaSegs.push(`<time class="im-link-seg im-link-time" datetime="${esc(n.updated_at)}" title="${esc(updated.label)}" aria-label="${esc(updated.label)}"><span class="visually-hidden">${esc(updated.label)}</span><span class="im-link-time-text" aria-hidden="true">${esc(updated.short)}</span></time>`);
+    }
+    const infoHTML = metaSegs.join('<span class="im-link-sep" aria-hidden="true">·</span>');
     const tags = linkTags(n.options, false);
-    const meta = metaParts.length || tags
-      ? `<span class="im-link-meta">${metaParts.join("")}${tags}</span>`
+    const meta = infoHTML || tags
+      ? `<span class="im-link-meta${tags ? " has-tags" : ""}">${tags && infoHTML ? `<span class="im-link-info">${infoHTML}</span>` : infoHTML}${tags}</span>`
       : "";
     return `<span class="im-link-ico" data-accent="${accent}">${ico}</span><span class="im-link-body"><strong class="im-link-title">${title}</strong>${meta}</span>${url ? extIco : ""}`;
   }
@@ -534,5 +590,5 @@
   const legacyPreview = (text) => String(text || "").replace(
     /^(.*?\[(?:日历|分享日程|卡片|飞书消息)\])\s+[\[{].*$/s, "$1",
   );
-  window.duomuInboxMessage = { render, plainText, legacyPreview, forwardView, mention, linkCardBody };
+  window.duomuInboxMessage = { render, plainText, legacyPreview, forwardView, mention, linkCardBody, isPosterFailed, markPosterFailed, clearTransientPosterFailures };
 })();

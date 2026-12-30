@@ -26,7 +26,7 @@ test("#1 & #2: topic wash CSS clears #super-working, aligns narrow avatar, and s
   const compactCSS = readWeb("app-compact-layout.css");
   assert.match(
     topicsCSS,
-    /\.topics-on:not\(\.ptx-nowash\)\s+#super-thread:has\(>\s*:nth-last-child\(1 of :not\(\.pt-hide\)\)\[data-pt-end\]\)\s*\+\s*#super-working\s*\{[^}]*margin-top:\s*4px/,
+    /\.topics-on:not\(\.ptx-nowash\)\s+#super-working\[data-after-topic\]\s*\{[^}]*margin-top:\s*4px/,
   );
   assert.match(
     topicsCSS,
@@ -41,7 +41,7 @@ test("#3: settings sticky .set-actions keeps #auto-body bottom padding at 0 whil
   assert.doesNotMatch(taskPanelCSS, /#auto-body:has\(#leader-mode-settings\)\s*\{/);
   assert.match(taskPanelCSS, /#auto-body:has\(#leader-mode-settings\):not\(:has\(\.set-actions\)\)\s*\{/);
   assert.match(settingsCSS, /\.auto-body:has\(\.set-actions\)\s*\{\s*padding-bottom:\s*0;\s*\}/);
-  assert.match(settingsCSS, /\.auto-body:has\(\.set-actions\)\s*>\s*\.settings\s*\{[^}]*padding-bottom:\s*max\(14px,\s*env\(safe-area-inset-bottom\)\)/);
+  assert.match(settingsCSS, /\.auto-body\s*>\s*\.settings:has\(\.set-actions\)\s*\{[^}]*padding-bottom:\s*max\(14px,\s*env\(safe-area-inset-bottom\)\)/);
 });
 
 test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --update-bar-h, and landscape overlay caps", () => {
@@ -76,8 +76,8 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
     "#super-composer": { ...element(), getBoundingClientRect: () => ({ top: composerTop }) },
     ".cbox": { getBoundingClientRect: () => ({ top: inputBoxTop }) },
   };
-  const layout = nodes["#v-duomu"].style;
-  layout.setProperty = (k, v) => layout.set(k, v);
+  const layout = nodes["#v-duomu"].style, form = nodes["#super-composer"].style;
+  for (const style of [layout, form]) style.setProperty = (k, v) => style.set(k, v);
   const shared = {
     ...withMainChatStubs(),
     $: (s) => s === "#ptx-bar" ? ptxBar : s === "#pending-wrap" ? pendingWrap : nodes[s],
@@ -86,11 +86,15 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
     store: { get: (_, fallback) => fallback, set() {} },
     dismissTaskPanel() { panel.hidden = true; },
   };
+  const bodyClasses = new Set();
   const mod = vm.runInNewContext(readWeb("app-task-dock.js"), {
     duomuApp: { register: (fn) => fn(shared) },
     innerWidth: 1440,
     document: {
-      body: {},
+      body: { classList: {
+        contains: name => bodyClasses.has(name),
+        toggle: (c, on) => (on ? bodyClasses.add(c) : bodyClasses.delete(c)),
+      } },
       getElementById: (id) => id === "update-bar" ? updateBar : id === "decided" ? decidedEl : null,
       documentElement: { style: { setProperty: (k, v) => rootProps.set(k, v), removeProperty: (k) => rootProps.delete(k) } },
     },
@@ -121,29 +125,29 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
   pendingWrap = { hidden: false, getBoundingClientRect: () => ({ top: 244, height: 36 }) };
   resizeCb();
   assert.equal(rootProps.get("--duomu-head-h"), "105px");
-  assert.equal(layout.get("--composer-overlay-max"), "91px");
-  assert.equal(layout.get("--pending-list-lift"), "36px");
+  assert.equal(form.get("--composer-overlay-max"), "91px");
+  assert.equal(form.get("--pending-list-lift"), "36px");
   assert.ok((208 - 6) - 91 >= headRect.bottom + 6);
 
   // In-flow .ptx-bar-panel expands #ptx-bar upward, but metrics stay anchored to .ptx-bar-row (no collapse loop).
   const anchorRow = { getBoundingClientRect: () => ({ top: 208, height: 28 }) };
   ptxBar = { hidden: false, getBoundingClientRect: () => ({ top: 109, height: 127 }), querySelector: (s) => s.includes(".ptx-bar-row") ? anchorRow : null };
   resizeCb();
-  assert.equal(layout.get("--composer-overlay-max"), "91px");
-  assert.equal(layout.get("--pending-list-lift"), "36px");
+  assert.equal(form.get("--composer-overlay-max"), "91px");
+  assert.equal(form.get("--pending-list-lift"), "36px");
 
   // Landscape 844x390 filtered (.ptx-bar-note adds 24px): ptxTop=184 -> avail 67px, lift 60px.
   ptxBar = { hidden: false, getBoundingClientRect: () => ({ top: 184, height: 52 }) };
   resizeCb();
-  assert.equal(layout.get("--composer-overlay-max"), "67px");
-  assert.equal(layout.get("--pending-list-lift"), "60px");
+  assert.equal(form.get("--composer-overlay-max"), "67px");
+  assert.equal(form.get("--pending-list-lift"), "60px");
   assert.ok((184 - 6) - 67 >= headRect.bottom + 6);
 
   // Hidden #ptx-bar resets pending-list lift to 0px and anchors overlay cap to #pending-wrap.
   ptxBar.hidden = true;
   resizeCb();
-  assert.equal(layout.get("--pending-list-lift"), "0px");
-  assert.equal(layout.get("--composer-overlay-max"), "127px");
+  assert.equal(form.get("--pending-list-lift"), "0px");
+  assert.equal(form.get("--composer-overlay-max"), "127px");
 
   // Dynamic #update-bar insertion, wrap growth, removal, and #decided visibility sync.
   let ubH = 36;
@@ -154,15 +158,21 @@ test("#4, #5, #6, #9: task dock computes popover bounds, --duomu-head-h, --updat
   ubH = 55.2;
   resizeCb();
   assert.equal(rootProps.get("--update-bar-h"), "56px");
+  // The chat is corrected in the same task, once the new margin is in place.
+  const heightAtReconcile = [];
+  shared.mainChatScroll.reconcileNow = () => heightAtReconcile.push(rootProps.get("--decided-h"));
   decidedEl.hidden = false;
   decH = 43.4;
   mutationCbs.get("hidden")();
+  assert.deepEqual(heightAtReconcile, ["44px"]);
   assert.equal(rootProps.get("--decided-h"), "44px");
+  assert.equal(bodyClasses.has("has-decided"), true);
   assert.equal(observed.has(decidedEl), true);
   decidedEl.hidden = true;
   decH = 0;
   mutationCbs.get("hidden")();
   assert.equal(rootProps.has("--decided-h"), false);
+  assert.equal(bodyClasses.has("has-decided"), false);
   const prevUb = updateBar;
   updateBar = null;
   mutationCbs.get("childList")();
@@ -179,11 +189,12 @@ test("#5, #6, #7, #9 CSS contracts: foldable update-bar, dual-banner stagger, dy
 
   // #5 foldable 761-1000px #update-bar + dual-banner stagger + header margin reservation above .crew-strip.
   const foldableBlock = devCSS.slice(devCSS.indexOf("@media (min-width: 761px) and (max-width: 1000px)"));
-  assert.match(foldableBlock, /body:has\(#v-duomu:not\(\[hidden\]\)\)\s+#update-bar\s*\{[^}]*var\(--duomu-head-h,\s*64px\)\s*\+\s*8px/);
-  assert.match(decCSS, /body:has\(>\s*#update-bar:not\(\[hidden\]\)\)\s+\.main:has\(>\s*#v-duomu:not\(\[hidden\]\)\)\s*>\s*\.decided\s*\{[^}]*var\(--update-bar-h,\s*48px\)\s*\+\s*16px/);
-  assert.match(decCSS, /body:has\(>\s*#update-bar:not\(\[hidden\]\)\)\s+#v-duomu:not\(\[hidden\]\)\s*>\s*\.d-head\s*\{[^}]*margin-bottom:\s*calc\(var\(--update-bar-h,\s*48px\)\s*\+\s*16px\)/);
-  // The decided banner floats (position: absolute): showing/hiding it must
-  // never reserve .d-head flow space and shift the conversation.
+  assert.match(foldableBlock, /body\.view-duomu\s*>\s*#update-bar\s*\{[^}]*var\(--duomu-head-h,\s*64px\)\s*\+\s*8px/);
+  assert.match(decCSS, /body\.has-update\.view-duomu\s+\.main\s*>\s*\.decided\s*\{[^}]*var\(--update-bar-h,\s*48px\)\s*\+\s*16px/);
+  assert.match(decCSS, /body\.has-update\s+#v-duomu\s*>\s*\.d-head\s*\{[^}]*margin-bottom:\s*calc\(var\(--update-bar-h,\s*48px\)\s*\+\s*16px\)/);
+  assert.match(decCSS, /body\.has-decided\s+#v-duomu\s*>\s*\.d-head\s*\{[^}]*margin-bottom:\s*calc\(var\(--decided-h,\s*48px\)\s*\+\s*16px\)/);
+  assert.match(decCSS, /body\.has-update\.has-decided\s+#v-duomu\s*>\s*\.d-head\s*\{[^}]*margin-bottom:\s*calc\(var\(--update-bar-h,\s*48px\)\s*\+\s*var\(--decided-h,\s*48px\)\s*\+\s*24px\)/);
+  // Never use a page-shell :has(#decided) selector; state lives in body.has-decided.
   assert.doesNotMatch(decCSS, /#decided:not\(\[hidden\]\)[^]*?\.d-head\s*\{[^}]*--decided-h/);
 
   // #6 & #9 topic panel expands in-flow with dynamic --composer-overlay-max; pending-list lifts over #ptx-bar.
@@ -221,6 +232,7 @@ test("#8: renderPendingBar marks .multi-bucket only when all 3 states coexist an
     title: (a) => a.name, machineName: (n) => n, KIND_LABEL: { claude: "Claude" },
     esc: String, sepTime: String, pinDisplaySummary: (p) => p.summary,
     ICON_PIN: "", ICON_X: "", updateSuperJump() {},
+    trackOverlay() {}, untrackOverlay() {},
   });
   vm.runInContext(appSection("  function panePrompts(", "  async function dismissPending("), ctx);
 
@@ -273,6 +285,9 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
   const MIME = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json" };
   async function open(w, h) {
     const ctx = await browser.newContext({ viewport: { width: w, height: h }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: "block", reducedMotion: "reduce" });
+    await ctx.addInitScript(() => {
+      if (window === window.top && location.origin !== "null") localStorage.setItem("duomu.crewStrip.mobile", "true");
+    });
     await ctx.route("http://collie-test.local/**", (route) => {
       const rel = new URL(route.request().url()).pathname === "/" ? "/index.html" : new URL(route.request().url()).pathname;
       if (rel === "/demo.js") return route.fulfill({ status: 200, contentType: MIME[".js"], body: origDemoJs + patch });
@@ -285,15 +300,19 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
     await page.waitForSelector("#duomu-hdr-slots:not([hidden])");
     return { ctx, page };
   }
-  for (const [w, h] of [[820, 900], [390, 844]]) {
+  await t.test("820px/710px/390px single, dual, and triple-wrapped banners never occlude header, alert bar or crew-strip", async () => {
+    for (const [w, h] of [[820, 900], [710, 844], [390, 844]]) {
     const { ctx, page } = await open(w, h);
     try {
       const checkBanners = () => page.evaluate(() => {
+        const mob5 = document.body.classList.contains("mob-5tab");
         const hd = document.querySelector("#v-duomu > .d-head").getBoundingClientRect();
         const ubEl = document.querySelector("#update-bar");
         const dcEl = document.querySelector("#decided");
+        const raEl = document.querySelector("#resource-alert-bar");
         const ub = ubEl && !ubEl.hidden ? ubEl.getBoundingClientRect() : null;
         const dc = dcEl && !dcEl.hidden ? dcEl.getBoundingClientRect() : null;
+        const ra = raEl && !raEl.hidden ? raEl.getBoundingClientRect() : null;
         const crewStrip = document.querySelector("#v-duomu .crew-strip").getBoundingClientRect();
         const links = [...document.querySelectorAll("#v-duomu .crew a.chip")].filter((el) => {
           const r = el.getBoundingClientRect();
@@ -305,12 +324,23 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
           const hit = document.elementFromPoint(cx, r.top + r.height / 2);
           return !!hit && (hit === el || el.contains(hit));
         });
-        const lowestBanner = Math.max(ub?.bottom ?? 0, dc?.bottom ?? 0);
+        const alertHit = ra ? (() => {
+          const hit = document.elementFromPoint(Math.min(ra.left + ra.width / 2, innerWidth - 1), ra.top + ra.height / 2);
+          return !!hit && (hit === raEl || raEl.contains(hit));
+        })() : null;
+        const lowestBanner = Math.max(mob5 ? 0 : (ub?.bottom ?? 0), dc?.bottom ?? 0);
+        const firstFlow = ra ? ra.top : crewStrip.top;
         return {
+          mob5,
+          ubTop: ub ? ub.top : null,
+          hdBelowUb: ub ? hd.top - ub.bottom : null,
           ubGap: ub ? ub.top - hd.bottom : null,
           dcHeadGap: dc ? dc.top - hd.bottom : null,
           dcUbGap: ub && dc ? dc.top - ub.bottom : null,
           crewGap: crewStrip.top - lowestBanner,
+          flowGap: lowestBanner ? firstFlow - lowestBanner : firstFlow - hd.bottom,
+          crewBelowRa: ra ? crewStrip.top - ra.bottom : null,
+          alertHit,
           linkCount: links.length,
           allCrewLinksHit: links.length > 0 && hits.every(Boolean),
         };
@@ -326,10 +356,15 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
         const ub = document.createElement("button");
         ub.id = "update-bar"; ub.type = "button"; ub.textContent = "A new version of Duomu is available. Click to reload";
         document.body.append(ub);
+        document.body.classList.add("has-update");
       });
       await settle();
       const rUb = await checkBanners();
-      assert.ok(rUb.ubGap >= 6 && rUb.crewGap >= 4 && rUb.allCrewLinksHit, `${w}x${h} update-only: ${JSON.stringify(rUb)}`);
+      if (rUb.mob5) {
+        assert.ok(rUb.ubTop === 0 && rUb.hdBelowUb >= -1 && rUb.hdBelowUb <= 1 && rUb.flowGap >= 0 && rUb.allCrewLinksHit, `${w}x${h} update-only: ${JSON.stringify(rUb)}`);
+      } else {
+        assert.ok(rUb.ubGap >= 6 && rUb.crewGap >= 4 && rUb.allCrewLinksHit, `${w}x${h} update-only: ${JSON.stringify(rUb)}`);
+      }
       await page.evaluate(() => {
         const d = document.querySelector("#decided");
         d.querySelector(".t").textContent = "Decision handled on another device";
@@ -337,14 +372,43 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
       });
       await settle();
       const rBoth = await checkBanners();
-      assert.ok(rBoth.ubGap >= 6 && rBoth.dcUbGap >= 6 && rBoth.crewGap >= 4 && rBoth.allCrewLinksHit, `${w}x${h} dual: ${JSON.stringify(rBoth)}`);
-      await page.evaluate(() => document.querySelector("#update-bar")?.remove());
+      if (rBoth.mob5) {
+        assert.ok(rBoth.ubTop === 0 && rBoth.hdBelowUb >= -1 && rBoth.hdBelowUb <= 1 && rBoth.dcHeadGap >= 6 && rBoth.crewGap >= 4 && rBoth.allCrewLinksHit, `${w}x${h} dual: ${JSON.stringify(rBoth)}`);
+      } else {
+        assert.ok(rBoth.ubGap >= 6 && rBoth.dcUbGap >= 6 && rBoth.crewGap >= 4 && rBoth.allCrewLinksHit, `${w}x${h} dual: ${JSON.stringify(rBoth)}`);
+      }
+      // Three banners (#update-bar + #decided + #resource-alert-bar) with wrapped multi-line copy.
+      await page.evaluate(() => {
+        const ub = document.querySelector("#update-bar");
+        ub.textContent = "A new version of Duomu is available. Click to reload now to get the latest fixes and improvements across all devices";
+        const d = document.querySelector("#decided");
+        d.querySelector(".t").textContent = "Decision handled on another device · Very long task title that wraps across multiple lines cleanly";
+        const ra = document.querySelector("#resource-alert-bar");
+        ra.innerHTML = `<div class="ta-row" data-sev="warn"><div class="ta-main"><div class="ta-text"><span class="ta-title">mac-studio memory 92%</span></div></div></div>`;
+        ra.hidden = false;
+      });
+      await settle();
+      const rTriple = await checkBanners();
+      if (rTriple.mob5) {
+        assert.ok(rTriple.ubTop === 0 && rTriple.dcHeadGap >= 6 && rTriple.flowGap >= 4 && rTriple.crewBelowRa >= -0.5 && rTriple.alertHit && rTriple.allCrewLinksHit, `${w}x${h} triple-wrap: ${JSON.stringify(rTriple)}`);
+      } else {
+        assert.ok(rTriple.ubGap >= 6 && rTriple.dcUbGap >= 6 && rTriple.flowGap >= 4 && rTriple.crewBelowRa >= -0.5 && rTriple.alertHit && rTriple.allCrewLinksHit, `${w}x${h} triple-wrap: ${JSON.stringify(rTriple)}`);
+      }
+      await page.evaluate(() => {
+        const ra = document.querySelector("#resource-alert-bar");
+        ra.hidden = true; ra.innerHTML = "";
+        document.querySelector("#update-bar")?.remove();
+        document.body.classList.remove("has-update");
+        document.querySelector("#decided .t").textContent = "Decision handled on another device";
+      });
       await settle();
       const rDc = await checkBanners();
       assert.ok(rDc.dcHeadGap >= 6 && rDc.crewGap >= 4 && rDc.allCrewLinksHit, `${w}x${h} decided-only: ${JSON.stringify(rDc)}`);
     } finally { await ctx.close(); }
-  }
-  const { ctx, page } = await open(844, 390);
+    }
+  });
+  await t.test("844x390 landscape overlays never occlude header or usage trigger", async () => {
+    const { ctx, page } = await open(844, 390);
   try {
     const viewerH = () => page.evaluate(() => document.querySelector("#v-duomu .viewer").getBoundingClientRect().height);
     const checkOverlay = async (sel) => page.evaluate((s) => {
@@ -387,4 +451,5 @@ test("CDP browser check: 820px/390px dual banners and 844x390 overlays never occ
     const pl2 = await checkOverlay("#pending-list");
     assert.ok(pl2.headGap >= 4 && pl2.ptxGap >= 4 && pl2.hitsTrigger, JSON.stringify(pl2));
   } finally { await ctx.close(); }
+  });
 });

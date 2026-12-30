@@ -51,6 +51,7 @@
   <link rel="stylesheet" href="app-external-session-actions.css">
   <link rel="stylesheet" href="app-devices.css">
   <link rel="stylesheet" href="app-ha.css">
+  <link rel="stylesheet" href="app-conn-update.css">
   <link rel="stylesheet" href="app-kb.css">
   <link rel="stylesheet" href="app-kb-map.css">
   <link rel="stylesheet" href="stats.css">
@@ -101,6 +102,7 @@
   <link rel="stylesheet" href="workbench-messages.css">
   <link rel="stylesheet" href="workbench-collage.css">
   <link rel="stylesheet" href="mobile-tabbar-platform.css">
+  <link rel="stylesheet" href="app-mobile-landscape.css">
   <link rel="stylesheet" href="icons.css">
   <link rel="stylesheet" href="skins.css">
   <link rel="stylesheet" href="share.css">
@@ -237,21 +239,22 @@
             <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
           </button>
           <div class="menu" id="duomu-menu" hidden>
-            <button data-act="router-open" data-i18n="collie.menuOpenTerm">查看 Duomu 的终端</button>
-            <button data-router-picker="switch" data-i18n="collie.switchMain">切换 Duomu 的 Agent</button>
-            <button data-act="router-restart">强制重启 Duomu</button>
-            <button type="button" class="menu-toggle" data-act="crew-strip" role="switch" aria-checked="true"><span data-i18n="collie.menuCrewStrip">顶部显示派出的 Agent</span><span class="menu-switch" aria-hidden="true"></span></button>
-            <button data-act="pause" data-i18n="collie.menuPause">暂停投递</button>
+            <button data-act="router-open"><span data-menu-icon="terminal"></span><span data-i18n="collie.menuOpenTerm">查看 Duomu 的终端</span></button>
+            <button data-router-picker="switch"><span data-menu-icon="arrow-left-right"></span><span data-i18n="collie.switchMain">切换 Duomu 的 Agent</span></button>
+            <button data-act="router-restart"><span data-menu-icon="refresh-cw"></span><span data-menu-label>强制重启 Duomu</span></button>
+            <button type="button" class="menu-toggle" data-act="crew-strip" role="switch" aria-checked="true"><span data-menu-icon="bot"></span><span class="grow" data-i18n="collie.menuCrewStrip">顶部显示派出的 Agent</span><span class="menu-switch" aria-hidden="true"></span></button>
+            <button data-act="pause"><span data-menu-icon="pause"></span><span data-menu-label data-i18n="collie.menuPause">暂停投递</span></button>
             <hr>
-            <button type="button" data-scope-sheet-open data-i18n="scopes.menuConfig">项目与话题配置</button>
-            <button type="button" data-scope-manage-all data-i18n="scopes.menuManageAll">管理全部项目与话题</button>
+            <button type="button" data-scope-sheet-open><span data-menu-icon="sliders-horizontal"></span><span data-i18n="scopes.menuConfig">项目与话题配置</span></button>
+            <button type="button" data-scope-manage-all><span data-menu-icon="layers"></span><span data-i18n="scopes.menuManageAll">管理全部项目与话题</span></button>
             <hr>
-            <button data-act="auto" data-i18n="collie.menuAuto">自动化与设置</button>
+            <button data-act="auto"><span data-menu-icon="settings-2"></span><span data-i18n="collie.menuAuto">自动化与设置</span></button>
             <button type="button" id="feedback-menu" data-feedback-open><span data-feedback-icon></span><span data-i18n="feedback.title">反馈问题</span></button>
           </div>
         </div>
       </header>
 
+      <div id="ha-router-alert" class="ha-top-alert" role="status" aria-atomic="true" hidden></div>
       <div id="resource-alert-bar" class="resource-alert-bar top-alert-stack" role="status" aria-atomic="true" hidden></div>
 
       <div class="crew-strip"><div class="crew" id="crew"></div></div>
@@ -462,7 +465,7 @@
         <button type="button" id="feedback-detach" data-i18n-tip="feedback.detach" data-i18n-aria="feedback.detach" data-tip="取消关联" aria-label="取消关联">×</button>
       </div>
       <div class="feedback-field">
-        <label for="feedback-description"><span data-i18n="feedback.description">问题描述</span><span class="hint" data-i18n="feedback.required">必填 · ⌘/Ctrl + Enter 提交</span></label>
+        <label for="feedback-description"><span data-i18n="feedback.description">问题描述</span><span class="hint"><span data-i18n="feedback.required">必填</span><span class="feedback-key" data-feedback-key></span></span></label>
         <textarea id="feedback-description" maxlength="4000" required data-i18n-placeholder="feedback.placeholder" placeholder="哪里不对劲？你做了什么、实际发生了什么、预期是什么…"></textarea>
       </div>
       <div class="feedback-field">
@@ -508,6 +511,7 @@
 <script src="i18n-ha.js"></script>
 <script src="i18n-shortcuts.js"></script>
 <script src="i18n-automation.js"></script>
+<script src="i18n-stats.js"></script>
 <script src="i18n-reader.js"></script>
 <script src="i18n-ext.js"></script>
 <script src="i18n-triggers.js"></script>
@@ -604,9 +608,11 @@
 <script src="app-modules.js"></script>
 <script src="app-core.js"></script>
 <script src="app-mobile-sheet.js"></script>
+<script src="app-offscreen.js"></script>
 <script src="app-hubs.js"></script>
 <script src="app-pickers.js"></script>
 <script src="app-auth-state.js"></script>
+<script src="app-account.js"></script>
 <script src="app-notifications-presence.js"></script>
 <script src="app-sidebar-git.js"></script>
 <script src="app-sidebar.js"></script>
@@ -616,6 +622,8 @@
 <script src="app-sidebar-select.js"></script>
 <script src="app-navigation-scroll.js"></script>
 <script src="app-main-chat-scroll.js"></script>
+<script src="app-thread-keep.js"></script>
+<script src="app-row-patch.js"></script>
 <script src="app-main-chat-rows.js"></script>
 <script src="app-navigation.js"></script>
 <script src="app-overlay-navigation.js"></script>
@@ -623,6 +631,7 @@
 <script src="app-main-chat-history.js"></script>
 <script src="app-main-chat-pagination.js"></script>
 <script src="search-task-query.js"></script>
+<script src="app-search-instant.js"></script>
 <script src="app-main-chat-search.js"></script>
 <script src="app-task-dock.js"></script>
 <script src="app-task-panel.js"></script>
@@ -687,7 +696,9 @@
 <script src="app-devices-upgrades.js"></script>
 <script src="app-machine-metrics.js"></script>
 <script src="app-device-pairing.js"></script>
+<script src="conn-state-model.js"></script>
 <script src="app-ha.js"></script>
+<script src="app-conn-update.js"></script>
 <script src="app-pane-header-stream.js"></script>
 <script src="app-terminal-scroll.js"></script>
 <script src="app-terminal-resize.js"></script>
@@ -698,9 +709,13 @@
 <script src="heartbeat-card.js"></script>
 <script src="app-pane-thread-render.js"></script>
 <script src="app-share-nonmain.js"></script>
+<script src="xfer-sha256.js"></script>
+<script src="xfer-upload.js"></script>
+<script src="xfer-download.js"></script>
 <script src="app-file-fetch.js"></script>
 <script src="app-file-directory.js"></script>
 <script src="app-sheet-grid.js"></script>
+<script src="app-file-rows.js"></script>
 <script src="app-file-preview-rendering.js"></script>
 <script src="app-file-reader-feedback.js"></script>
 <script src="app-file-feedback-message-actions.js"></script>
@@ -732,6 +747,7 @@
 <script src="app-icon-tooltip.js"></script>
 <script src="app-prompt-inbox.js"></script>
 <script src="app-launcher.js"></script>
+<script src="app-press-hold.js"></script>
 <script src="app-chat-quotes.js"></script>
 <script src="app-bookmarks.js"></script>
 <script src="app-chat-aside.js"></script>
@@ -740,10 +756,13 @@
 <script src="app-mobile-quickview-model.js"></script>
 <script src="app-mobile-quickview-return.js"></script>
 <script src="app-mobile-quickview.js"></script>
+<script src="app-tab-shell.js"></script>
 <script src="app-mobile-5tab.js"></script>
+<script src="app-mobile-keyboard.js"></script>
 <script src="app-mobile-5tab-views.js"></script>
 <script src="app-mobile-edge-guard.js"></script>
 <script src="app-mobile-send-tap.js"></script>
+<script src="app-fold-header.js"></script>
 <script src="app-lark-artifact-core.js"></script>
 <script src="app-lark-artifact-doc.js"></script>
 <script src="app-lark-artifact-sheet.js"></script>

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { readAppSource } from "./app-source.cjs";
+import { tabShellStub } from "./tab-shell-stub.mjs";
 
 const web = (file) => readFileSync(new URL(`../../web/${file}.js`, import.meta.url), "utf8");
 const app = readAppSource();
@@ -75,7 +76,7 @@ function paneContext(initial = {}, extra = {}) {
   };
   const ctx = vm.createContext({
     localStorage, view: "pane", current: "A", find: () => ({ is_agent: true }), workerAtPane: () => null, $, $$: () => [],
-    hideJump: noop, closeStream: noop, resetChat: noop, resetScreen: noop, openStream: noop, leaderPinViewChange: noop, ...extra,
+    hideJump: noop, closeStream: noop, resetChat: noop, resetScreen: noop, openStream: noop, leaderPinViewChange: noop, tabShell: tabShellStub(), ...extra,
   });
   vm.runInContext(paneSource, ctx);
   return ctx;
@@ -145,7 +146,7 @@ test("back and forward restore the scroll snapshot for the destination pane mode
     closeRouteOverlays: noop, restoreRouteOverlays: noop, skipClosedPane: () => false, inboxLark: { syncMenu: noop },
     hideSearchPanel: noop, hideSessionCwdTips: noop, closeRun: noop, renderHead: noop, syncFile: noop, syncFileSwipeState: noop, hdrStatus: {},
     fitHeaderStatus: noop, maybeRefreshHeaderStatus: noop, scroller: (el) => el, AT_BOTTOM_PX: 40, performance,
-    syncAsideEntries: noop,
+    syncAsideEntries: noop, syncInboxChrome: noop,
   });
   const $ = ctx.$;
   ctx.$ = (selector) => scrollers[selector] || (selector.startsWith(".main") ? null : $(selector));

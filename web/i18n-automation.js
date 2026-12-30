@@ -75,6 +75,7 @@
     "set.workerTitle": ["派活默认", "Default Dispatch"],
     "set.workerDesc": ["Duomu 派 agent 干活时默认这样启动；你说「用 Codex…」「在 Mac 上…」时它会自己换。", "Default launch config for spawned agents; say \"use Codex…\" or \"on Mac…\" to override on the fly."],
     "set.memTitle": ["记忆与会话", "Memory & Sessions"],
+    "set.autoMemoryRecall": ["自动召回记忆（默认关闭）：随消息附带项目小档案和关键词匹配的记忆", "Automatic memory recall (off by default): include project notes and keyword matches with messages."],
     "set.memDesc": ["Duomu 换新会话时会带上已有记忆，并在晚上回顾当天的对话。", "Duomu carries memory into new conversations and reviews the day’s conversations at night."],
     "set.rotateLabel": ["上下文用到多少时换新会话", "Rotate session at context usage"],
     "set.never": ["从不", "Never"],
@@ -226,6 +227,8 @@
     "log.cat.alert": ["机器报警", "Resource alerts"],
     "log.cat.saved": ["节省时间", "Time saved"],
     "log.cat.auto": ["其他自动记录", "Other automatic actions"],
+    "log.kind.extension": ["扩展异常", "Extension error"],
+    "log.webOnly": ["仅在网页显示", "Shown on the web only"],
     "log.kind.unknown": ["自动记录", "Automatic action"],
     "log.kind.res_warn": ["资源预警", "Resource warning"],
     "log.kind.res_crit": ["资源危险", "Resource critical"],
@@ -270,6 +273,8 @@
     "alert.dismissNotice": ["关闭提示", "Dismiss notice"],
     "alert.dismissNoticeLabel": ["关闭提示：{summary}", "Dismiss notice: {summary}"],
     "alert.switchModel": ["去换模型", "Switch model"],
+    "alert.extensionTitle": ["{summary}，点击查看设置", "{summary}. View settings"],
+    "alert.viewSettings": ["点击查看设置", "View settings"],
     "alert.viewLogs": ["查看日志", "View logs"],
     "alert.mute": ["暂时静音 2h", "Mute for 2h"],
     "alert.muteAll": ["全部静音 2h", "Mute all for 2h"],
@@ -459,5 +464,38 @@
     "set.aliasRefreshing": ["读取中…", "Reloading…"],
     "mem.dreamStarting": ["开始中…", "Starting…"],
     "mem.dreamStarted": ["Duomu 去做梦了", "Duomu started dreaming"],
+  });
+
+  const extensionReasons = new Map([
+    ["unknown flag: --slurp", ["当前版本的命令行工具不支持所需参数", "The command-line tool does not support a required option."]],
+    ["permission denied", ["权限不足", "Permission was denied."]],
+    ["connection refused", ["连接被拒绝", "The connection was refused."]],
+    ["request timed out", ["请求超时", "The request timed out."]],
+    ["authentication failed", ["身份验证失败", "Authentication failed."]],
+    ["out of memory", ["内存不足", "The extension ran out of memory."]],
+    ["executable not found", ["找不到可执行文件", "The executable was not found."]],
+    ["process exited", ["进程已退出", "The process exited."]],
+    ["sync disconnected", ["同步连接已断开", "The sync connection was lost."]],
+    ["status check failed", ["状态检查失败", "The status check failed."]],
+    ["host unreachable", ["无法连接到运行电脑", "The host computer is unreachable."]],
+  ]);
+  const knowledgeBaseReasons = new Map([
+    ["未找到知识库运行目录或归属文件", "Knowledge base runtime directory or ownership file not found"],
+    ["无法读取知识库归属文件", "Cannot read the knowledge base ownership file"],
+    ["知识库已冻结，请核对迁移进度", "Knowledge base frozen. Check migration progress."],
+    ["知识库数据库缺失或为空", "Knowledge base database is missing or empty"],
+    ["无法打开知识库数据库，请检查存储和数据库版本", "Cannot open the knowledge base. Check storage and database version."],
+    ["知识库归属文件与预期代次不符", "Knowledge base ownership file has an unexpected generation"],
+    ["知识库恢复调用额度与运行电脑记录冲突，请核对恢复编号及已用次数", "Recovery quota conflict. Check the recovery ID and usage on the host."],
+    ["知识库暂不可用，可重试", "Knowledge base temporarily unavailable. Try again."],
+    ["知识库运行代次已失效", "Knowledge base runtime generation has expired"],
+    ["知识库所在电脑离线", "The knowledge base computer is offline"],
+  ]);
+  I.registerLocalizers({
+    extensionReason(reason) {
+      const pair = extensionReasons.get(reason);
+      if (pair) return pair[I.isEn() ? 1 : 0];
+      return I.isEn() ? knowledgeBaseReasons.get(reason) || reason : reason;
+    },
   });
 })();

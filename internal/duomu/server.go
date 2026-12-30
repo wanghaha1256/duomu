@@ -41,6 +41,9 @@ type Server struct {
 	ext             *extHost   // hub only: extensions and their conversations
 	auths           *Auth      // hub only: paired devices and computers
 	node            bool       // serving the node API inside a tunnel (no auth, no super)
+	xferUploads     xferUploadManager
+	xferHashes      xferFileHashCache
+	dlTickets       downloadTicketStore
 	routerFilesMu   sync.Mutex // node only: serializes /api/router/files snapshots and updates
 
 	port       int      // hub only: listening port, for addresses
@@ -51,7 +54,18 @@ type Server struct {
 	delegated       delegatedCache
 	headless        headlessManager // exited CLI sessions running a native headless turn
 	sessionLaunches sessionLaunchLocks
-	restart         serverRestartSignal
+	restart            serverRestartSignal
+	connExpiry         connExpiryManager
+	upgrade            upgradeTracker
+	bootAt             time.Time
+	bootGraceScheduled atomic.Bool
+
+	nodeRestartTargetMu sync.RWMutex
+	nodeRestartHubURL   string
+	nodeRestartToken    string
+
+	localUIResetMu sync.RWMutex
+	localUIReset   func()
 
 	leaderObservers leaderNodeProgress
 	contextLaunches sync.Map // local pane id → cached contextLaunch
@@ -160,10 +174,15 @@ func (s *Server) Routes() http.Handler {
 		if c, _, ok := requestTokenCookie(r); ok {
 			setTokenCookie(w, r, c.Value)
 		}
-		writeJSON(w, 200, map[string]any{"ok": true})
+		writeJSON(w, 200, map[string]any{
+			"ok": true, "account": s.sessionAccount(r), "principal": xferPrincipalTag(s.xferPrincipal(r)),
+		})
 	})
 	api("GET /api/events", s.streamState)
 	api("POST "+previewMintPath, s.mintPreview)
+	api("POST "+downloadTicketMintPath, s.mintDownloadTicket)
+	mux.HandleFunc("GET "+downloadTicketPrefix+"{ticket}", s.serveDownloadTicket)
+	mux.HandleFunc("POST "+downloadTicketPrefix+"{ticket}", s.serveDownloadTicket)
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	mux.Handle("GET /api/file", s.auth(s.routed(s.routeFile)))
 	s.superRoutes(mux)
@@ -223,6 +242,11 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("POST /api/panes/{id}/close", wrap(s.closePane))
 	mux.Handle("POST /api/workspaces/{id}/close", wrap(s.closeWorkspace))
 	mux.Handle("POST /api/uploads", wrap(s.upload))
+	mux.Handle("POST "+uploadXferPath+"sessions", wrap(s.uploadXfer))
+	mux.Handle("GET "+uploadXferPath+"sessions/{id}", wrap(s.uploadXfer))
+	mux.Handle("PUT "+uploadXferPath+"sessions/{id}", wrap(s.uploadXfer))
+	mux.Handle("DELETE "+uploadXferPath+"sessions/{id}", wrap(s.uploadXfer))
+	mux.Handle("POST "+uploadXferPath+"sessions/{id}/commit", wrap(s.uploadXfer))
 	mux.Handle("GET /api/titles", wrap(s.getTitles))
 	mux.Handle("GET /api/models", wrap(s.listModels))
 	mux.Handle("GET /api/commands", wrap(s.listCommands))
@@ -436,11 +460,11 @@ func isRouterControlPlaneRoute(r *http.Request) bool {
 // authorizeRequest enforces authentication, active generation / paired machine
 // checks, and capability-tier route boundaries across the Super API.
 // Returns 0 when allowed, 401 when unauthenticated/revoked, or 403 when
-// authenticated but lacking route capability.
+// authenticated but lacking route capability. A pending remote Router check returns 503.
 func (s *Server) authorizeRequest(r *http.Request) int {
-	if bc, isBound, valid := s.boundCaller(r); isBound {
-		if !valid {
-			return http.StatusUnauthorized
+	if bc, isBound, status := s.boundCallerStatus(r); isBound {
+		if status != 0 {
+			return status
 		}
 		if !isSuperOrExtActionRoute(r) {
 			return http.StatusForbidden
@@ -515,10 +539,19 @@ func (s *Server) authed(r *http.Request) bool {
 	return s.authorizeRequest(r) == 0
 }
 
+func writeRouterAuthUnavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"code":  "router_node_unavailable",
+		"error": "Router 节点暂时离线或探活未完成，请稍后重试",
+	})
+}
+
 func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if status := s.authorizeRequest(r); status != 0 {
-			if status == http.StatusForbidden {
+			if status == http.StatusServiceUnavailable {
+				writeRouterAuthUnavailable(w)
+			} else if status == http.StatusForbidden {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 			} else {
 				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -645,10 +678,10 @@ func cors(h http.Handler) http.Handler {
 			hd := w.Header()
 			hd.Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
 			hd.Add("Vary", "Origin")
-			hd.Set("Access-Control-Expose-Headers", "X-Duomu-Web, X-Collie-Web, X-File-Kind, X-File-Size, X-File-Path, X-File-Thumb, X-File-Version, X-File-Cached, Content-Disposition")
+			hd.Set("Access-Control-Expose-Headers", "X-Duomu-Web, X-Collie-Web, X-File-Kind, X-File-Size, X-File-Path, X-File-Thumb, X-File-Version, X-File-Cached, Content-Disposition, Accept-Ranges, Content-Range, ETag, Content-Length, X-Duomu-SHA256, X-Duomu-Xfer")
 			if r.Method == http.MethodOptions {
-				hd.Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
-				hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				hd.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE")
+				hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-Range, X-Duomu-Chunk-SHA256")
 				hd.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -818,10 +851,17 @@ func (s *Server) beginRestart(reason string) {
 			close(s.restart.ch)
 		}
 	}
+	sup := s.sup
 	s.restart.mu.Unlock()
-	if s.sup != nil {
-		s.sup.beginShutdown()
+	if isPlannedRestartReason(reason) {
+		s.scheduleConnStateExpiry("", now, now.Add(hubRestartClientGrace))
+		if s.herdr != nil {
+			s.herdr.listsChanged()
+		}
+	} else {
+		s.connExpiry.stopAll()
 	}
+	sup.beginShutdown()
 }
 
 func (s *sseWriter) sendRestarting(reason string, grace time.Duration) error {

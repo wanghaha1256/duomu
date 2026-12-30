@@ -48,17 +48,10 @@ duomuApp.register(function* (shared) {
     const root = document.documentElement;
     if (previous?.height !== height) root.style.setProperty("--vh", height + "px");
     if (previous?.top !== top) root.style.setProperty("--vtop", top + "px");
-    if (previous?.kb !== kb) {
-      root.classList.toggle("kb-open", kb);
-      const field = document.activeElement;
-      if (kb && field && (field.closest?.(".auto-body") || field.closest?.(".composer"))) {
-        requestAnimationFrame(() => field.scrollIntoView?.({ block: "nearest" }));
-      }
-    } else if (editing && previous?.height !== height) {
-      const field = document.activeElement;
-      if (field?.closest?.(".auto-body, .composer")) {
-        requestAnimationFrame(() => field.scrollIntoView?.({ block: "nearest" }));
-      }
+    const kbChanged = previous?.kb !== kb;
+    if (kbChanged) root.classList.toggle("kb-open", kb);
+    if ((kbChanged ? kb : editing && previous?.height !== height) && active?.closest?.(".auto-body, .composer, dialog")) {
+      requestAnimationFrame(() => active.scrollIntoView?.({ block: "nearest" }));
     }
     shared.mainChatScroll?.viewportChanged();
     // Size changes pin chat and terminal scrollers through the resize observers.
@@ -216,7 +209,7 @@ duomuApp.register(function* (shared) {
   const SNAP_KEY = "snap", SNAP_VERSION = 1, SNAP_ENTRIES = 80;
   const validPaneState = (s) => !!s && typeof s === "object" && Array.isArray(s.agents) && Array.isArray(s.shells);
   function saveSnap() {
-    if (!shared.booted || (0, shared.$)("#app").hidden || shared.localState === shared.initialPaneState || !validPaneState(shared.localState)) return;
+    if (!shared.booted || (typeof shared.authChanged === "function" && shared.authChanged()) || (0, shared.$)("#app").hidden || shared.localState === shared.initialPaneState || !validPaneState(shared.localState)) return;
     const entries = shared.sup.entries.slice(-SNAP_ENTRIES);
     shared.store.set(SNAP_KEY, { v: SNAP_VERSION,
       sup: { ...shared.sup, read: shared.superRead.read, entries, earlier: shared.sup.earlier || entries.length < shared.sup.entries.length },
@@ -224,7 +217,9 @@ duomuApp.register(function* (shared) {
   }
   function loadSnap() {
     const v = shared.store.get(SNAP_KEY, null);
-    if (v?.v !== SNAP_VERSION || !validPaneState(v.local)) {
+    // Once accounts have ids, a snapshot without one may be somebody else's.
+    const ownerless = !shared.store.get("account", "") && !!shared.store.get("drafts-adopter", "");
+    if (v?.v !== SNAP_VERSION || !validPaneState(v.local) || ownerless) {
       if (v != null) shared.store.del(SNAP_KEY);
       return false;
     }
@@ -423,6 +418,7 @@ duomuApp.register(function* (shared) {
   const sharePicker = duomuShare.createPicker({
     dialog: (0, shared.$)("#share-sheet"), esc:shared.esc, ico:shared.ico, fmtSize:shared.fmtSize, groups: shareGroups, renderRow: shareRowHTML, groupTitle: shared.sessionGroupTitle,
     defaultTarget: "#/collie",
+    draftSession: () => shared.draftSession,
     recent: () => shared.store.get("share-recent", shared.store.get("last", "")),
     openTarget: openShareTarget, toast:shared.toast, leave: () => { (0, shared.replaceHash)((0, shared.narrow)() ? "#/" : "#/collie"); if (!(0, shared.$)("#app").hidden) (0, shared.route)(); },
   });
@@ -449,6 +445,10 @@ duomuApp.register(function* (shared) {
   const BOOT_RETRY_DELAYS = [1500, 3000, 6000, 12000, 20000];
   const BOOT_SESSION_TIMEOUT_MS = 8000;
   const BOOT_STEP_TIMEOUT_MS = 6000;
+  let booting = false;
+  globalThis.addEventListener?.("storage", (e) => {
+    if (e.key === "duomu.auth-gen" && booting && (0, shared.$)("#login").hidden) shared.startOver();
+  });
   function abortBootAttempt() {
     if (bootAttemptCtrl) {
       bootAttemptCtrl.abort();
@@ -500,8 +500,12 @@ duomuApp.register(function* (shared) {
 
   async function boot() {
     const signing = shared.signOutVersion;
+    // All this run asks for and draws belongs to the sign-in of this moment.
+    if (globalThis.duomuEarlyAPI?.stale()) (0, shared.dropEarly)();
+    if (typeof shared.holdAuthGen === "function") shared.holdAuthGen();
     const runId = typeof bootSeq === "number" ? ++bootSeq : 0;
-    const stillCurrent = () => signing === shared.signOutVersion && (typeof bootSeq !== "number" || runId === bootSeq);
+    const stillCurrent = () => signing === shared.signOutVersion && (typeof bootSeq !== "number" || runId === bootSeq) &&
+      !(typeof shared.startOver === "function" && shared.startOver());
     if (typeof cancelBootRetry === "function") cancelBootRetry();
     if (typeof abortBootAttempt === "function") abortBootAttempt();
     const attemptCtrl = typeof AbortController === "function" ? new AbortController() : null;
@@ -510,6 +514,13 @@ duomuApp.register(function* (shared) {
       attemptCtrl?.abort();
       if (typeof bootAttemptCtrl !== "undefined" && bootAttemptCtrl === attemptCtrl) bootAttemptCtrl = null;
     };
+    const confirmAccount = (session) => {
+      shared.sessionPrincipal = session?.principal || "";
+      if (typeof shared.claimStagedDrafts === "function") {
+        (0, shared.claimStagedDrafts)().catch((err) => console.warn("restoring staged drafts:", err));
+      }
+      globalThis.duomuXfer?.sweepDownloadCache?.({ principal: shared.sessionPrincipal });
+    };
     registerSW();
     shared.draftStorage.prune().catch((err) => console.warn("clearing expired shares:", err));
     shared.legacyDrafts.then(shared.syncDraftIndex).then(() => sharePicker.refresh()).catch((err) => console.warn("refreshing share drafts:", err));
@@ -517,6 +528,7 @@ duomuApp.register(function* (shared) {
     const q = new URLSearchParams(location.search);
     const t = q.get("t"), code = q.get("pair");
     if (t || code) {
+      shared.store.del(SNAP_KEY); // somebody else may be signing in
       try { if (code) await (0, shared.pair)(code); else await (0, shared.login)(t); }
       catch (err) { if (code) (0, shared.setLoginError)({ kind: "pair", raw: err.message }); }
       q.delete("t"); q.delete("pair");
@@ -524,10 +536,14 @@ duomuApp.register(function* (shared) {
       history.replaceState(history.state, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
     }
     if (!stillCurrent()) return;
+    if (typeof booting !== "undefined") booting = true;
     // A decision entry can scroll the chat before the live history replaces
     // the snapshot, leaving the jump at a stale offset or the read position.
     const hash = location.hash;
-    const canUseSnap = !shared.draftsSignedOut && !t && !code;
+    // Signing in again on a page that has shown an account: nothing goes back on
+    // the screen, not even its drafts, until the hub says who this is.
+    const again = typeof shared.booted !== "undefined" && !!shared.booted;
+    const canUseSnap = !again && !shared.draftsSignedOut && !t && !code;
     const fromSnap = canUseSnap && !shared.duomuEntryLink.test(hash) &&
       !/^#\/d\/e\d+$/.test(hash) && !duomuTaskDelivery.deliveryLink.test(hash) && loadSnap();
     if (!fromSnap) {
@@ -539,7 +555,10 @@ duomuApp.register(function* (shared) {
       : (runId ? { bootGen: runId } : undefined);
     shared.hubsLoaded = (0, shared.loadHubs)(bootReqOpts);
     if (typeof shared.loadHAStatus === "function") void shared.loadHAStatus();
-    if (fromSnap) showApp();
+    if (fromSnap) {
+      if (typeof shared.trustAccount === "function") shared.trustAccount();
+      showApp();
+    }
     const launchRead = shared.superRead.read, launchPlacement = shared.readPlacement, launchJump = shared.jumpSeq;
     const initialHash = location.hash;
     const compactStartup = !fromSnap && ["", "#/", "#/collie"].includes(initialHash);
@@ -553,7 +572,7 @@ duomuApp.register(function* (shared) {
       if (!startupContentShown || (0, shared.$)("#app").hidden) return;
       (0, shared.renderSide)();
       if (shared.view === "pane") (0, shared.renderHead)();
-      if (shared.view === "collie") (0, shared.renderSuper)();
+      if (shared.view === "collie") (0, shared.renderSuper)(); else shared.tabShell?.parkedStale("chat");
     }).catch((err) => { if (err?.name !== "AbortError") console.warn("loading startup device state:", err); });
     let sesTid = 0;
     if (!fromSnap && attemptCtrl && typeof BOOT_SESSION_TIMEOUT_MS === "number") {
@@ -561,6 +580,7 @@ duomuApp.register(function* (shared) {
     }
     const sesPromise = (0, shared.api)("/api/session", bootReqOpts);
     const suPromise = (0, shared.api)("/api/super?workers=summary" + (compactStartup ? "&startup=1" : ""), bootReqOpts);
+    if (typeof shared.dropEarly === "function") shared.dropEarly();
     const suSettled = suPromise.then(
       (value) => ({ status: "fulfilled", value }),
       (reason) => ({ status: "rejected", reason }),
@@ -573,15 +593,29 @@ duomuApp.register(function* (shared) {
     // Turned away (the login form is up), or no hub and nothing to show yet.
     if (ses.status === "rejected" && ses.reason?.message === "unauthorized") {
       abortAttempt();
+      shared.sessionPrincipal = "";
+      globalThis.duomuXfer?.sweepDownloadCache?.({ all: true });
       if (typeof bootState !== "undefined") bootState = "login";
       if (typeof shared.setBootScreen === "function") (0, shared.setBootScreen)("hidden");
       return;
     }
+    if (ses.status === "fulfilled" && typeof shared.claimAccount === "function" && !shared.claimAccount(ses.value, again)) {
+      abortAttempt();
+      return;
+    }
     const offlineSnap = ses.status === "rejected" && !fromSnap && canUseSnap && loadSnap();
+    if (offlineSnap && typeof shared.trustAccount === "function") shared.trustAccount();
     if (ses.status === "rejected" && !fromSnap && !offlineSnap) {
       abortAttempt();
       if (typeof scheduleBootRetry === "function") scheduleBootRetry(ses.reason);
       return;
+    }
+    if (ses.status === "fulfilled") {
+      if (shared.draftsSignedOut) {
+        shared.draftSession = (0, shared.openDraftSession)();
+        shared.draftsSignedOut = false;
+      }
+      confirmAccount(ses.value);
     }
     const needSuperBeforeShow = shared.duomuEntryLink.test(initialHash) || /^#\/d\/e\d+$/.test(initialHash) || duomuTaskDelivery.deliveryLink.test(initialHash);
     const waitWithCap = (promise) => {
@@ -623,13 +657,9 @@ duomuApp.register(function* (shared) {
         if (!(0, shared.$)("#app").hidden) {
           if (needSuperBeforeShow && location.hash === initialHash) (0, shared.route)();
           (0, shared.renderSide)();
-          if (shared.view === "collie") (0, shared.renderSuper)();
+          if (shared.view === "collie") (0, shared.renderSuper)(); else shared.tabShell?.parkedStale("chat");
         }
       });
-    }
-    if (ses.status === "fulfilled" && shared.draftsSignedOut) {
-      shared.draftSession = (0, shared.openDraftSession)();
-      shared.draftsSignedOut = false;
     }
     const earlyChat = !fromSnap && initialHash === "#/collie" && location.hash === initialHash && su.status === "fulfilled";
     if (earlyChat || offlineSnap) showApp();
@@ -653,6 +683,7 @@ duomuApp.register(function* (shared) {
       startupContentShown = true;
     }
     if (typeof bootState !== "undefined") bootState = "done";
+    if (typeof booting !== "undefined") booting = false;
     // A session on another hub opened before that hub's address was known.
     shared.hubsLoaded.then(() => {
       if (!stillCurrent()) return;
@@ -668,15 +699,26 @@ duomuApp.register(function* (shared) {
     clearInterval(shared.extTimer);
     (0, shared.loadHistory)();
     // The hub answers the list from its own copy, so this is cheap.
-    let tick = 0;
+    let tick = 0, accountKnown = ses.status === "fulfilled", askingAccount = false;
     shared.extTimer = setInterval(() => {
       (0, shared.loadExternal)();
+      // The page opened from its snapshot without an answer: ask again who this is.
+      if (!accountKnown && !askingAccount && !document.hidden && stillCurrent()) {
+        askingAccount = true;
+        (0, shared.api)("/api/session", { signal: AbortSignal.timeout?.(BOOT_SESSION_TIMEOUT_MS) }).then((session) => {
+          if (!stillCurrent()) return;
+          accountKnown = true;
+          if (typeof shared.claimAccount === "function" && !shared.claimAccount(session, false)) return;
+          confirmAccount(session);
+        }).catch((err) => console.warn("asking for the account again:", err)).finally(() => { askingAccount = false; });
+      }
       if (++tick % 3 === 0) (0, shared.loadHistory)();
       if (Date.now() >= shared.nextDraftPrune) (0, shared.scheduleDraftPrune)();
     }, 3000);
     offerLocalApp();
     (0, shared.syncPush)();
     setTimeout(saveSnap, 5000);
+    void shared.tabShell?.warm();
   }
 
   // On a computer that serves Duomu at 127.0.0.1 (a node, or the hub's own

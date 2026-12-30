@@ -58,7 +58,8 @@ async function open(t, { width, height, mobile = false, lang = "zh", theme = "li
     consoleErrors.push(msg.text());
   });
   await page.goto(demo + "#/", { waitUntil: "networkidle" });
-  await page.waitForSelector("#side-groups .group.proj .proj-act-btn[data-proj-add]");
+  if (mobile && width >= 600 && width <= 1000) await page.locator(".sidebar-toggle").click();
+  await page.waitForSelector("#side-groups .group.proj .proj-act-btn[data-proj-more]");
   await page.evaluate(() => {
     document.querySelector(".demo-badge")?.remove();
     window.__launchRequests = [];
@@ -94,6 +95,8 @@ async function auditFlatIconButtons(page, label) {
         if (!el.checkVisibility()) continue;
         const cs = getComputedStyle(el);
         const before = getComputedStyle(el, "::before");
+        const after = getComputedStyle(el, "::after");
+        const hasAfter = after.content && after.content !== "none" && after.position === "absolute";
         const r = el.getBoundingClientRect();
         items.push({
           sel,
@@ -107,6 +110,8 @@ async function auditFlatIconButtons(page, label) {
           beforeBg: before.backgroundColor,
           w: Math.round(r.width),
           h: Math.round(r.height),
+          hitW: Math.round(Math.max(r.width, hasAfter ? (parseFloat(after.width) || 0) : 0)),
+          hitH: Math.round(Math.max(r.height, hasAfter ? (parseFloat(after.height) || 0) : 0)),
         });
       }
     }
@@ -292,7 +297,7 @@ test("desktop 1440 (light & dark): flat shadowless [+] [···], prefilled Agent
   }
 });
 
-test("foldable 720 and phone 390: >=44px flat touch targets, bottom sheet More menu, centered native #ask, 100vw #launch, 0 overflow", async (t) => {
+test("foldable 720 and phone 390: >=44px flat touch targets, anchored or sheet More menu, centered native #ask, responsive #launch, 0 overflow", async (t) => {
   for (const vp of [
     { name: "foldable-720", width: 720, height: 900, mobile: true, theme: "light" },
     { name: "mobile-390-light", width: 390, height: 844, mobile: true, theme: "light" },
@@ -301,28 +306,33 @@ test("foldable 720 and phone 390: >=44px flat touch targets, bottom sheet More m
     const page = await open(t, vp);
     const audited = await auditFlatIconButtons(page, vp.name);
     const projBtns = audited.filter((b) => b.sel === "#side-groups .proj-act-btn");
-    assert.ok(projBtns.length >= 4, `${vp.name}: project rows show [+] and [···]`);
+    assert.ok(projBtns.length >= 2, `${vp.name}: project rows expose actions`);
     for (const b of projBtns) {
-      assert.ok(b.w >= 44 && b.h >= 44, `${vp.name}: touch target >=44px (${b.w}x${b.h})`);
+      if (vp.width < 600) {
+        assert.ok(b.w >= 44 && b.h >= 44, `${vp.name}: phone list touch target stays >=44px (${b.w}x${b.h})`);
+      } else {
+        assert.ok(b.w >= 32 && b.w <= 34 && b.h >= 32 && b.h <= 34 && b.hitW >= 44 && b.hitH >= 44,
+          `${vp.name}: compact visible + >=44px touch hit (${b.w}x${b.h}, hit ${b.hitW}x${b.hitH})`);
+      }
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `${vp.name}: 0 horizontal overflow`);
 
-    // Open [···] bottom sheet.
+    // A foldable retains an anchored menu and touch-sized rows.
     const firstMore = page.locator("#side-groups .group.proj .proj-act-btn[data-proj-more]").first();
     await firstMore.click();
-    await page.locator(".proj-more-pop.sheet:not([hidden])").waitFor({ state: "visible" });
+    await page.locator(".proj-more-pop:not([hidden])").waitFor({ state: "visible" });
     const sheetMetrics = await page.evaluate(() => {
-      const pop = document.querySelector(".proj-more-pop.sheet");
+      const pop = document.querySelector(".proj-more-pop");
       const r = pop.getBoundingClientRect();
       const itemHeights = [...pop.querySelectorAll(".po")].map((b) => Math.round(b.getBoundingClientRect().height));
       return { width: Math.round(r.width), vw: window.innerWidth, itemHeights, overflow: document.documentElement.scrollWidth > window.innerWidth };
     });
-    assert.equal(sheetMetrics.width, sheetMetrics.vw, `${vp.name}: More bottom sheet spans 100vw`);
-    assert.ok(sheetMetrics.itemHeights.every((h) => h >= 44), `${vp.name}: bottom sheet menu items >=44px (${sheetMetrics.itemHeights})`);
+    assert.equal(sheetMetrics.width === sheetMetrics.vw, vp.width < 600, `${vp.name}: only phones use a full-width sheet`);
+    assert.ok(sheetMetrics.itemHeights.every((h) => h >= 44), `${vp.name}: menu items >=44px (${sheetMetrics.itemHeights})`);
     assert.equal(sheetMetrics.overflow, false, `${vp.name}: 0 overflow with More sheet open`);
 
     // Tap archive -> verify native #ask confirm dialog is horizontally centered (no left-offset regression).
-    await page.locator(".proj-more-pop.sheet [data-more-archive]").click();
+    await page.locator(".proj-more-pop [data-more-archive]").click();
     await page.locator("#ask[open]").waitFor({ state: "visible" });
     const askMetrics = await page.evaluate(() => {
       const d = document.querySelector("#ask");
@@ -334,8 +344,10 @@ test("foldable 720 and phone 390: >=44px flat touch targets, bottom sheet More m
     await page.locator("#ask [data-ask-cancel]").click();
     await page.waitForFunction(() => !document.querySelector("#ask")?.open);
 
-    // Tap [+] -> verify #launch drawer width, 2x2 .kinds on 390, and >=44px controls.
-    await page.locator("#side-groups .group.proj .proj-act-btn[data-proj-add]").first().click();
+    const add = page.locator("#side-groups .group.proj .proj-act-btn[data-proj-add]").first();
+    assert.equal(await add.isVisible(), false, `${vp.name}: compact touch sidebar folds [+] into [...] menu`);
+    await firstMore.click();
+    await page.locator('[data-more-proj="add"]').click();
     await page.locator("#launch[open]").waitFor({ state: "visible" });
     const dialogMetrics = await page.evaluate(() => {
       const d = document.querySelector("#launch");
@@ -346,7 +358,8 @@ test("foldable 720 and phone 390: >=44px flat touch targets, bottom sheet More m
       const goH = Math.round(d.querySelector("#launch-go").getBoundingClientRect().height);
       return { width: Math.round(r.width), vw: window.innerWidth, rows, editH, goH, overflow: document.documentElement.scrollWidth > window.innerWidth };
     });
-    assert.equal(dialogMetrics.width, dialogMetrics.vw, `${vp.name}: #launch bottom sheet spans 100vw`);
+    if (vp.width >= 600) assert.ok(dialogMetrics.width <= dialogMetrics.vw, "launcher fits split view");
+    else assert.equal(dialogMetrics.width, dialogMetrics.vw, `${vp.name}: #launch bottom sheet spans 100vw`);
     if (vp.width <= 440) assert.equal(dialogMetrics.rows, 2, `${vp.name}: .kinds uses 2x2 grid on narrow phone`);
     assert.ok(dialogMetrics.editH >= 44 && dialogMetrics.goH >= 44, `${vp.name}: launcher controls >=44px (edit=${dialogMetrics.editH}, go=${dialogMetrics.goH})`);
     assert.equal(dialogMetrics.overflow, false, `${vp.name}: 0 overflow with #launch open`);

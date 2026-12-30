@@ -15,6 +15,7 @@ duomuApp.register(function* (shared) {
     get tasksVersionChanged() { return tasksVersionChanged; },
     get resetTaskPanel() { return resetTaskPanel; },
     get toggleTaskPanel() { return toggleTaskPanel; },
+    get syncTaskPopover() { return syncTaskPopover; },
     get activeTaskRows() { return activeTaskRows; },
     get taskStateLabel() { return taskStateLabel; },
     get loadTasks() { return loadTasks; },
@@ -687,6 +688,11 @@ duomuApp.register(function* (shared) {
       window.duomuTime?.syncTimers?.();
     }
   }
+  // One column keeps its own task step; pinned, the panel is part of the page.
+  function syncTaskPopover() {
+    const over = !taskPanel.hidden && shared.view === "collie" && !shared.narrow?.() && !shared.taskDock.pinned;
+    shared.syncBackLayer?.(taskPanel, over, () => toggleTaskPanel(false));
+  }
   function openTaskPanel() {
     toggleTaskPanel(true);
     if (!(0, shared.narrow)()) return;
@@ -694,6 +700,8 @@ duomuApp.register(function* (shared) {
     (0, shared.layerStep)({ taskPanel: taskPanelSnapshot() });
   }
   function dismissTaskPanel(after) {
+    // On #/tasks the panel is the page: closing it would leave a blank view.
+    if (shared.view === "tasks") { after?.(); return; }
     if (taskPanelLayer && history.state?.taskPanel?.layer === taskPanelLayer) {
       if (after) addEventListener("popstate", after, { once: true });
       const delta = taskPanelLayer - shared.navCur - 1;
@@ -819,6 +827,8 @@ duomuApp.register(function* (shared) {
     if (shared.view === "tasks" || taskPanel.hidden || shared.taskDock.pinned || e.target.closest("#task-delivery")) return;
     const link = e.target.closest("#task-panel a[href]");
     if (e.target.closest(".task-wrap") && !link) return;
+    // That dialog has its own step above the panel's; stepping back here would take both.
+    if (shared.inSteppedDialog?.(e.target)) return;
     if (!taskPanelLayer) { toggleTaskPanel(false); return; }
     // A link leaves this task step available to Back.
     if (link) return;

@@ -2,6 +2,8 @@ duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get openInboxConv() { return openInboxConv; },
+    get inboxTakesStep() { return inboxTakesStep; },
+    get clearEmptyInboxDraft() { return clearEmptyInboxDraft; },
     get closeInboxConv() { return closeInboxConv; },
     get syncInboxConv() { return syncInboxConv; },
     get inboxDraftSeq() { return inboxDraftSeq; }, set inboxDraftSeq(value) { inboxDraftSeq = value; },
@@ -33,6 +35,12 @@ duomuApp.register(function* (shared) {
   );
 
   let inboxOpenSeq = 0;
+  // Up to this width a conversation covers the list (inbox-message.css), so on touch Back returns to the list.
+  const oneColumnMQ = typeof matchMedia === "function" ? matchMedia("(max-width: 960px)") : null;
+  const inboxOneColumn = () => (0, shared.narrow)() || !!oneColumnMQ?.matches;
+  const touchOneColumnMQ = typeof matchMedia === "function" ? matchMedia("(max-width: 960px) and (hover: none) and (pointer: coarse)") : null;
+  const inboxTakesStep = () => (0, shared.narrow)() || !!touchOneColumnMQ?.matches;
+
   function openInboxConv(id, pushStep = true, preview = false) {
     const seq = ++inboxOpenSeq;
     const active = () => seq === inboxOpenSeq && shared.inboxCur === id && (0, shared.inboxOpen)();
@@ -85,7 +93,12 @@ duomuApp.register(function* (shared) {
         shared.inboxMode = "reply";
       }
     }
-    if (pushStep && (0, shared.narrow)() && history.state?.inboxConv !== id) (0, shared.layerStep)({ inboxConv: id });
+    const stepConv = history.state?.inboxConv;
+    if (pushStep && stepConv !== id) {
+      if (inboxTakesStep()) (0, shared.layerStep)({ inboxConv: id });
+      // Unfolded, both columns show: the step opened while folded follows the selection.
+      else if (stepConv) history.replaceState({ ...history.state, inboxConv: id, inboxTopic: undefined }, "");
+    }
     const legacySeen = !preview && prevConv && prevConv.ext !== "larkx";
     if (legacySeen) shared.inboxList.seen(id);
     (0, shared.drawAuto)(autoData.inbox);
@@ -101,7 +114,7 @@ duomuApp.register(function* (shared) {
           if ((0, shared.inboxOpen)()) (0, shared.drawAuto)(autoData.inbox, null, true);
         }).catch((err) => console.debug("Inbox refresh:", err.message));
       }
-      if ((0, shared.narrow)() && history.state?.inboxTopic && !activeInboxLink?.topic) shared.inboxLark.syncTopic(history.state.inboxTopic);
+      if (inboxTakesStep() && history.state?.inboxTopic && !activeInboxLink?.topic) shared.inboxLark.syncTopic(history.state.inboxTopic);
       (0, shared.drawAuto)(autoData.inbox, null, true);
       if (history.state?.inboxMenu) shared.inboxLark.syncMenu(history.state.inboxMenu);
       const target = shared.inboxDetail?.conv.latest_topic;
@@ -119,24 +132,27 @@ duomuApp.register(function* (shared) {
       }
     });
   }
+  function clearEmptyInboxDraft(id = shared.inboxCur) {
+    if (!shared.inboxDraft || shared.inboxDraft.loading || shared.inboxDraft.text) return false;
+    const cleared = shared.inboxDraft;
+    shared.inboxDraft = null;
+    if (cleared.source === "reminder") {
+      shared.inboxAiFooter = true;
+      shared.inboxAiFooterManual = false;
+      if (activeInboxLink?.prefilled && (!cleared.reminderId || activeInboxLink.draft === cleared.reminderId)) {
+        activeInboxLink.prefilled = false;
+      }
+    }
+    if (id) globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
+    return true;
+  }
   function refreshInboxAfterBlur(e) {
     const control = e.target.closest(".conv-dock, .im-card");
     if (!control || control.contains(e.relatedTarget)) return;
     const id = shared.inboxCur;
     requestAnimationFrame(() => {
       if (id && id === shared.inboxCur && (0, shared.inboxOpen)()) {
-        if (shared.inboxDraft && !shared.inboxDraft.loading && !shared.inboxDraft.text) {
-          const cleared = shared.inboxDraft;
-          shared.inboxDraft = null;
-          if (cleared.source === "reminder") {
-            shared.inboxAiFooter = true;
-            shared.inboxAiFooterManual = false;
-            if (activeInboxLink?.prefilled && (!cleared.reminderId || activeInboxLink.draft === cleared.reminderId)) {
-              activeInboxLink.prefilled = false;
-            }
-          }
-          globalThis.duomuInboxMention?.clear?.(id, "aiDraft");
-        }
+        if (typeof document === "undefined" || !document.activeElement?.closest?.(".conv-dock")) clearEmptyInboxDraft(id);
         (0, shared.drawAuto)(autoData.inbox, null, true);
       }
     });
@@ -144,7 +160,7 @@ duomuApp.register(function* (shared) {
   (0, shared.$)("#auto-body").addEventListener("focusout", refreshInboxAfterBlur);
   function closeInboxConv(fromHistory = false, redraw = true) {
     if (!shared.inboxCur) return;
-    if (!fromHistory && (0, shared.narrow)() && history.state?.inboxConv === shared.inboxCur && shared.navCur > 0) {
+    if (!fromHistory && inboxTakesStep() && history.state?.inboxConv === shared.inboxCur && shared.navCur > 0) {
       history.back();
       return;
     }
@@ -170,10 +186,10 @@ duomuApp.register(function* (shared) {
   }
   function syncInboxConv() {
     if (activeInboxLink) {
-      if ((0, shared.narrow)()) shared.inboxLark.syncTopic(history.state?.inboxTopic || activeInboxLink.topicThread || "");
+      if (inboxTakesStep()) shared.inboxLark.syncTopic(history.state?.inboxTopic || activeInboxLink.topicThread || "");
       return;
     }
-    if (!(0, shared.narrow)() || !(0, shared.inboxOpen)()) return;
+    if (!inboxTakesStep() || !(0, shared.inboxOpen)()) return;
     const want = history.state?.inboxConv || "";
     if (!want && shared.inboxCur) closeInboxConv(true);
     else if (want && want !== shared.inboxCur) openInboxConv(want, false);
@@ -201,6 +217,7 @@ duomuApp.register(function* (shared) {
   async function generateInboxDraft(hint, tone) {
     const id = shared.inboxCur;
     if (!id) return;
+    if (!tone && typeof clearEmptyInboxDraft === "function") clearEmptyInboxDraft(id);
     const seq = ++inboxDraftSeq;
     const current = () => inboxDraftSeq === seq && shared.inboxCur === id;
     const previous = shared.inboxDraft?.conv === id ? shared.inboxDraft : null;
@@ -514,6 +531,7 @@ duomuApp.register(function* (shared) {
   function selectWorkbenchInboxFirst(r) {
     if (!shared.wbInboxSelectFirst || !r) return;
     shared.wbInboxSelectFirst = false;
+    if (inboxOneColumn()) return;
     const first = (0, shared.shownInboxConvs)(r)[0];
     if (first && !shared.inboxCur && !(0, shared.showGitHubInbox)()) void openInboxConv(first.id, false, true);
   }

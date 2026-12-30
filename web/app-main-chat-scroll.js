@@ -26,6 +26,7 @@ duomuApp.register(function* (shared) {
   const IDLE_MS = 200;
   const STABLE_MS = 180;
   const NAV_TIMEOUT_MS = 3000;
+  const RESIZE_SETTLE_MS = 450;
 
   let mode = "following-bottom";
   let anchor = null; // { id, viewportY, pinnedByJump }
@@ -45,11 +46,15 @@ duomuApp.register(function* (shared) {
   // Last observed scroller client height, used to only pull the linked option
   // card back when the viewport actually shrinks (input growth, keyboard).
   let lastClientH = 0;
+  // Unfolding or rotating makes the browser move the scroller itself. Those
+  // scroll events are layout, not a reader leaving the bottom.
+  let resizedUntil = 0;
   const frameListeners = new Set();
 
   const sc = () => shared.$?.("#super-thread")?.parentElement || null;
   const thread = () => shared.$?.("#super-thread") || null;
-  const inDuomu = () => shared.view === "collie";
+  // A parked chat keeps its place while messages arrive, like a visible one.
+  const inDuomu = () => shared.view === "collie" || !!shared.tabShell?.isParked("chat");
   const entryEl = (id) => {
     if (!id) return null;
     const b = thread();
@@ -133,6 +138,7 @@ duomuApp.register(function* (shared) {
   }
 
   function markUserIntent() {
+    resizedUntil = 0;
     if (!inDuomu()) return;
     if (!userActive) userScrolled = false;
     userActive = true;
@@ -201,6 +207,21 @@ duomuApp.register(function* (shared) {
     }
     const delta = target.getBoundingClientRect().top - anchor.viewportY;
     if (Math.abs(delta) >= 0.5) writeTop(el.scrollTop + delta);
+  }
+
+  // A viewer that grows makes the browser clamp scrollTop; the scroll event it
+  // raises must not count as the user leaving the bottom.
+  function expectClampScroll() {
+    if (mode === "following-bottom" && !userActive) {
+      resizedUntil = performance.now() + RESIZE_SETTLE_MS;
+    }
+  }
+
+  // Chrome above the viewer changed height in this task: correct the position
+  // before the paint, since the ResizeObserver path lands one frame later.
+  function reconcileNow() {
+    expectClampScroll();
+    reconcile();
   }
 
   function scheduleReconcile() {
@@ -421,6 +442,18 @@ duomuApp.register(function* (shared) {
     if (anchor && entryEl(anchor.id)) anchor.viewportY = entryEl(anchor.id).getBoundingClientRect().top;
   }
 
+  // Rows changed size by themselves and moved the page by delta. Unlike
+  // adjustBy, the anchor keeps its place: scrollTop snaps to whole pixels, and
+  // taking over the snapped place each time would let the reader drift.
+  function undoShift(delta) {
+    const el = sc();
+    if (!el || !delta || nav) return;
+    const row = anchor && entryEl(anchor.id);
+    const off = row ? row.getBoundingClientRect().top - anchor.viewportY : NaN;
+    if (Math.abs(off - delta) < 1) writeTop(el.scrollTop + off);
+    else adjustBy(delta);
+  }
+
   function captureSnapshot({ allowBottom = true } = {}) {
     const el = sc();
     if (!el || el.clientHeight <= 0) return null;
@@ -512,7 +545,7 @@ duomuApp.register(function* (shared) {
     el.addEventListener("scroll", () => {
       // Smooth navigation scrolls are programmatic too; instant writes arm
       // the flag directly in writeTop.
-      const programmatic = programmaticPending > 0 || !!nav;
+      const programmatic = programmaticPending > 0 || !!nav || performance.now() < resizedUntil;
       if (!programmatic && !nav) {
         userScrolled = true;
         userActive = true;
@@ -523,6 +556,10 @@ duomuApp.register(function* (shared) {
       }
       programmaticPending = 0;
     }, { passive: true });
+    addEventListener("resize", () => {
+      expectClampScroll();
+      scheduleReconcile();
+    });
     if (typeof ResizeObserver === "function") {
       ro = new ResizeObserver(scheduleReconcile);
       ro.observe(b);
@@ -533,6 +570,7 @@ duomuApp.register(function* (shared) {
   const controller = {
     start,
     viewportChanged: scheduleReconcile,
+    reconcileNow,
     get mode() { return mode; },
     get navigating() { return mode === "navigating-to-target"; },
     get navTargetId() { return nav?.targetId || ""; },
@@ -558,6 +596,7 @@ duomuApp.register(function* (shared) {
     settle: settleFromCurrent,
     requestReveal,
     adjustBy,
+    undoShift,
     captureSnapshot,
     restoreSnapshot,
     addFrameListener,

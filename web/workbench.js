@@ -123,7 +123,17 @@
     const busy = app.busy || (() => {});
     const goHome = app.goHome || ((replace) => { if (replace) location.replace("#/wb"); else location.hash = "#/wb"; });
     const $ = (s) => document.querySelector(s);
-    let cfg = null, cur = "", seq = 0, frame = null, coldView, saving = false;
+    let cfg = null, cur = "", seq = 0, frame = null, coldView, saving = false, loadErr = null;
+    function renderLoadError(focusRetry = false) {
+      const main = $("#wb-main");
+      if (!main) return;
+      const msg = loadErr && globalThis.DuomuI18n?.localizeServerText
+        ? globalThis.DuomuI18n.localizeServerText(loadErr)
+        : (loadErr || "");
+      main._key = "";
+      main.innerHTML = `<div class="card load-err"><div class="skel-err"><p class="ext-warn bad">${esc(msg)}</p><button type="button" class="btn small" data-wb-retry>${tx("auto.retry", "重试")}</button></div></div>`;
+      if (focusRetry) main.querySelector("[data-wb-retry]")?.focus({ preventScroll: true });
+    }
     let agendaRAF = 0, activeIdx = null, pendingScroll = null;
     let viewReady = false, userScrolled = false, programmaticScrollActual = null;
     const HERO_STORAGE_KEY = "duomu.wbHeroId";
@@ -387,6 +397,8 @@
       programmaticScrollActual = null;
       pendingScroll = resolveSavedScroll(cur, saved);
       const mine = ++seq;
+      const restoreRetryFocus = !!document.activeElement?.closest?.("#wb-main [data-wb-retry]");
+      loadErr = null;
       coldView?.controller.abort();
       coldView = null;
       let prefetched;
@@ -405,6 +417,7 @@
       try {
         const next = await api("/api/wb");
         if (mine === seq) {
+          loadErr = null;
           cfg = next;
           if (onAgenda() || isOverview()) readouts.open(isOverview() ? cfg : navigationConfig(cfg), overviewSummaries());
           else readouts.close();
@@ -414,7 +427,12 @@
         }
       } catch (err) {
         prefetched?.controller.abort();
-        if (mine === seq) { review.syncPage(null); unmountView(); $("#wb-main")._key = ""; $("#wb-main").innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; }
+        if (mine === seq) {
+          loadErr = err?.message || "";
+          review.syncPage(null);
+          unmountView();
+          renderLoadError(restoreRetryFocus);
+        }
       } finally {
         if (coldView === prefetched) coldView = null;
       }
@@ -425,6 +443,7 @@
       saveCurrentScroll();
       seq++;
       cur = "";
+      loadErr = null;
       activeIdx = null;
       pendingScroll = null;
       viewReady = false;
@@ -439,6 +458,26 @@
       unmountView();
       const main = $("#wb-main");
       main.innerHTML = ""; main._key = ""; main._wbPage = ""; // let an embedded page go
+    }
+
+    // Leaves today's page drawn behind another phone tab; false when the page
+    // is not in the plain state that can be kept.
+    function park() {
+      if (!cfg || cur || $("#wb-main")._key !== "agenda" || !agenda.park()) return false;
+      cancelCollageAction();
+      if (agendaRAF) runRefreshAgenda(); // due this frame, and the page is about to be kept as it is
+      saveCurrentScroll();
+      seq++;
+      activeIdx = null;
+      if (switcher.open) switcher.close();
+      add.close();
+      review.close();
+      readouts.pause();
+      return true;
+    }
+    function resume() {
+      agenda.resume();
+      return open("");
     }
 
     async function save(next, purge = [], redraw = true) {
@@ -491,12 +530,17 @@
     };
     const openPalette = () => cfg && palette.open(layout.pickerHTML(cfg, cur, views.paletteActions()));
     const askDuomu = guard(review.openAssistant);
+    // A question typed in the palette goes on as the assistant's unsent text.
+    const askTyped = (query) => {
+      void askDuomu(query);
+      if (query) $("#wb-assistant-question").dispatchEvent(new Event("input", { bubbles: true }));
+    };
     const palette = window.duomuWorkbenchTools.bindSearch(switcher, {
       enabled: () => !!cfg && !!$("#v-wb:not([hidden])"), open: openPalette,
-      ask: askDuomu,
+      ask: askTyped,
       command(button, query) {
         const { wbCommand, wbCommandAction } = button.dataset;
-        if (wbCommand === "ask") askDuomu(query);
+        if (wbCommand === "ask") askTyped(query);
         else if (wbCommand === "add") add.open();
         else if (wbCommand === "module" && !views.paletteAction(wbCommandAction)) toast(tx("wb.actionUnavail", "该动作已不可用"), "attn");
       },
@@ -573,6 +617,11 @@
     }
 
     function handleClick(e) {
+      if (e.target.closest("[data-ta-dismiss], [data-resource-dismiss], [data-ta-snooze-open], [data-ta-pick], [data-ta-snooze-cancel], [data-resource-mute], [data-ta-reconnect], [data-ta-router-restart]")) {
+        app.onAlertAction?.(e);
+        return;
+      }
+      if (e.target.closest("[data-wb-retry]")) { guard(() => open(cur))(); return; }
       if (e.target.closest("[data-wb-switch]")) { openPalette(); return; }
       const filterBtn = e.target.closest("[data-wb-filter-group]");
       if (filterBtn) {
@@ -658,6 +707,7 @@
       const t = e.target.closest("[data-wb-link],[data-wb-exit],[data-wb-edit],[data-wb-group],[data-wb-newgroup],[data-wb-send],[data-wb-reload],[data-wb-open],[data-wb-fit],[data-wb-full],[data-wb-frame-help]");
       if (!t || (t.hasAttribute("data-wb-exit") && (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey))) return;
       e.preventDefault();
+      if (t.getAttribute("aria-disabled") === "true") return;
       if (t.dataset.wbLink) openLink(LINKS[t.dataset.wbLink]);
       else if (t.hasAttribute("data-wb-exit")) app.exit();
       else if (t.dataset.wbEdit) editor.editModule(mod(t.dataset.wbEdit));
@@ -732,12 +782,14 @@
             palette.refreshLang?.(layout.pickerHTML(cfg, cur, views.paletteActions()));
           }).catch(() => {});
         }
+      } else if (loadErr !== null && !$("#v-wb")?.hidden) {
+        renderLoadError(!!document.activeElement?.closest?.("#wb-main [data-wb-retry]"));
       }
       editor.refreshLang?.();
       add.refreshLang?.();
       review.refreshLang?.();
     }
-    return { open, close, reset, clearAnswers: review.clearAnswers, current: () => cur, refreshAgenda, refreshTimers, refreshInboxCount, refreshForLang };
+    return { open, close, park, resume, redraw: runRefreshAgenda, reset, clearAnswers: review.clearAnswers, current: () => cur, refreshAgenda, refreshTimers, refreshInboxCount, refreshForLang };
   }
 
   window.duomuWorkbench = { arrange, navigationConfig, freeId, shift, mount, moduleIcon, moduleHref, LINKS, SHARE };

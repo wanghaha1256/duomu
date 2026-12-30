@@ -69,7 +69,7 @@ duomuApp.register(function* (shared) {
   function clearWideFileLoad(ctl) {
     if (wideAbort === ctl) wideAbort = null;
   }
-  const FILE_DL_MAX = 100 * (1 << 20), FILE_COPY_MAX = 20 * (1 << 20);
+  const FILE_DL_MAX = Infinity, FILE_COPY_MAX = 20 * (1 << 20);
   function relativeFilePath(source, path) {
     const parts = source.split("/");
     parts.pop();
@@ -118,6 +118,20 @@ duomuApp.register(function* (shared) {
     triggerURLDownload(u, fileName);
     setTimeout(() => URL.revokeObjectURL(u), 60000);
   }
+  function triggerTicketPostDownload(url, proof) {
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = url;
+    form.style.display = "none";
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "proof";
+    input.value = proof;
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+    form.remove();
+  }
   async function downloadCurFile(cur) {
     if (!cur) return;
     if (cur.inbox) {
@@ -149,11 +163,100 @@ duomuApp.register(function* (shared) {
       (0, shared.toast)(err.message, "attn");
       return;
     }
-    if (window.__duomuDemo || r.hub) {
+    if (window.__duomuDemo) {
       try {
-        const res = await fetch(r.url, {
+        const res = await fetch(r.url, { credentials: "same-origin" });
+        if (!res.ok) {
+          let e = {};
+          try { e = await res.json(); } catch {}
+          throw new Error(e.error || (globalThis.DuomuI18n?.t("reader.dlFail") ?? "下载失败"));
+        }
+        triggerBlobDownload(await res.blob(), fileName);
+      } catch (err) {
+        (0, shared.toast)(err.message || (globalThis.DuomuI18n?.t("reader.dlFail") ?? "下载失败"), "attn");
+      }
+      return;
+    }
+    const isFv = cur === fvCur, isRv = cur === rvCur;
+    const dlBtn = isFv ? (0, shared.$)("#fv-dl") : isRv ? (0, shared.$)("#rv-dl") : null;
+    const metaEl = isFv ? (0, shared.$)("#fv-path") : isRv ? (0, shared.$)("#rv-path") : null;
+    if (dlBtn?.getAttribute("aria-busy") === "true") return;
+    if (globalThis.duomuXfer?.downloadFile) {
+      const needsChunked = Boolean(r.hub || cur.size == null || cur.size > globalThis.duomuXfer.CHUNK_SIZE);
+      if (!needsChunked) {
+        triggerURLDownload(r.url, fileName);
+        return;
+      }
+      const origTip = globalThis.DuomuI18n?.t("reader.downloadOrig") ?? "下载完整原件";
+      let progressEl = null;
+      const setProgressText = (tip) => {
+        if (!metaEl || !((isFv && shared.fvCur === cur) || (isRv && shared.rvCur === cur))) return;
+        if (!progressEl) {
+          progressEl = document.createElement("span");
+          progressEl.className = "fv-dl-progress";
+          metaEl.prepend(progressEl);
+        }
+        progressEl.textContent = tip + " · ";
+      };
+      const mintTicket = r.hub ? async () => {
+        const targetMachine = (0, shared.untag)(machine, r.hub);
+        const ticketRes = await fetch(r.hub.url + "/api/file/download-ticket", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + r.hub.token },
+          credentials: "omit",
+          body: JSON.stringify({ path, machine: targetMachine }),
+        });
+        if (ticketRes.status === 404 || ticketRes.status === 405) return "";
+        const td = await ticketRes.json().catch(() => ({}));
+        if (!ticketRes.ok || !td?.url) throw new Error(td?.error || (globalThis.DuomuI18n?.t("reader.dlFail") ?? "下载失败"));
+        const fullURL = r.hub.url + td.url;
+        if (td.ticket && globalThis.duomuXfer?.sha256Bytes) {
+          const proofBytes = new TextEncoder().encode(`duomu-dl:${td.ticket}:${r.hub.token}`);
+          const proof = await globalThis.duomuXfer.sha256Bytes(proofBytes);
+          return { url: fullURL, proof };
+        }
+        return fullURL;
+      } : null;
+      if (dlBtn) (0, shared.busy)(dlBtn, true);
+      try {
+        await globalThis.duomuXfer.downloadFile(r.url, fileName, {
+          size: cur.size,
+          principal: shared.sessionPrincipal || "",
+          scope: r.hub ? `hub-${r.hub.key}` : "local",
           headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {},
           credentials: r.hub ? "omit" : "same-origin",
+          mintTicket,
+          triggerURL: triggerURLDownload,
+          triggerTicketPost: triggerTicketPostDownload,
+          triggerBlob: triggerBlobDownload,
+          onProgress: ({ percent, retrying }) => {
+            const tip = retrying
+              ? (globalThis.DuomuI18n?.t("reader.downloadResuming") ?? "断网续传中…")
+              : (globalThis.DuomuI18n?.t("reader.downloading", { pct: percent }) ?? `下载中 ${percent}%`);
+            if (dlBtn) {
+              dlBtn.dataset.tip = tip;
+              dlBtn.setAttribute("aria-label", tip);
+            }
+            setProgressText(tip);
+          },
+        });
+      } catch (err) {
+        (0, shared.toast)(err.message || (globalThis.DuomuI18n?.t("reader.dlFail") ?? "下载失败"), "attn");
+      } finally {
+        if (dlBtn) {
+          (0, shared.busy)(dlBtn, false);
+          dlBtn.dataset.tip = origTip;
+          dlBtn.setAttribute("aria-label", origTip);
+        }
+        progressEl?.remove();
+      }
+      return;
+    }
+    if (r.hub) {
+      try {
+        const res = await fetch(r.url, {
+          headers: { Authorization: "Bearer " + r.hub.token },
+          credentials: "omit",
         });
         if (!res.ok) {
           let e = {};
@@ -260,13 +363,15 @@ duomuApp.register(function* (shared) {
     if (diff.status === "modified" || diff.status === "untracked") {
       const added = Number(diff.added) || 0;
       const removed = Number(diff.removed) || 0;
-      if (added > 0 || removed > 0 || isUntracked) {
+      if (added > 0 || removed > 0) {
         const counts = document.createElement("span");
         counts.className = "fv-diff-counts";
-        const addEl = document.createElement("span");
-        addEl.className = "add";
-        addEl.textContent = `+${added}`;
-        counts.append(addEl);
+        if (added > 0) {
+          const addEl = document.createElement("span");
+          addEl.className = "add";
+          addEl.textContent = `+${added}`;
+          counts.append(addEl);
+        }
         if (removed > 0) {
           const delEl = document.createElement("span");
           delEl.className = "del";
@@ -279,7 +384,7 @@ duomuApp.register(function* (shared) {
     wrap.append(" · ", inline);
     pathEl.append(wrap);
   }
-  function syncFileBar(prefix, { langLabel = "", copyable = false, copyTitle = globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", copyKey = "", downloadable = false, wideHref = "", wideTitle = globalThis.DuomuI18n?.t("reader.openWide") ?? "宽屏阅读", wrapable = false, diffAvailable = false, diffOn = false, diffDirty = false } = {}) {
+  function syncFileBar(prefix, { langLabel = "", copyable = false, copyTitle = globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", copyKey = "", downloadable = false, wideHref = "", wideTitle = globalThis.DuomuI18n?.t("reader.openWide") ?? "宽屏阅读", wideKey = wideTitle === (globalThis.DuomuI18n?.t("reader.openWide") ?? "宽屏阅读") ? "reader.openWide" : "", wrapable = false, diffAvailable = false, diffOn = false, diffDirty = false } = {}) {
     const lEl = (0, shared.$)("#" + prefix + "-lang"), cWrap = (0, shared.$)("#" + prefix + "-copy-wrap"), cBtn = (0, shared.$)("#" + prefix + "-copy");
     const dlBtn = (0, shared.$)("#" + prefix + "-dl"), wideBtn = prefix === "fv" ? (0, shared.$)("#fv-wide") : null;
     const diffBtn = (0, shared.$)("#" + prefix + "-diff");
@@ -293,8 +398,20 @@ duomuApp.register(function* (shared) {
         if (copyKey) {
           cBtn.dataset.i18nTip = copyKey;
           cBtn.dataset.i18nAria = copyKey;
+        } else {
+          delete cBtn.dataset.i18nTip;
+          delete cBtn.dataset.i18nAria;
         }
-      } else cBtn.setAttribute?.("data-tip", copyTitle);
+      } else {
+        cBtn.setAttribute?.("data-tip", copyTitle);
+        if (copyKey) {
+          cBtn.setAttribute?.("data-i18n-tip", copyKey);
+          cBtn.setAttribute?.("data-i18n-aria", copyKey);
+        } else {
+          cBtn.removeAttribute?.("data-i18n-tip");
+          cBtn.removeAttribute?.("data-i18n-aria");
+        }
+      }
       cBtn.removeAttribute?.("title");
       cBtn.setAttribute("aria-label", copyTitle);
       cBtn.removeAttribute("data-copied");
@@ -305,8 +422,25 @@ duomuApp.register(function* (shared) {
       wideBtn.hidden = !wideHref;
       if (wideHref) {
         wideBtn.href = wideHref;
-        if (wideBtn.dataset) wideBtn.dataset.tip = wideTitle;
-        else wideBtn.setAttribute?.("data-tip", wideTitle);
+        if (wideBtn.dataset) {
+          wideBtn.dataset.tip = wideTitle;
+          if (wideKey) {
+            wideBtn.dataset.i18nTip = wideKey;
+            wideBtn.dataset.i18nAria = wideKey;
+          } else {
+            delete wideBtn.dataset.i18nTip;
+            delete wideBtn.dataset.i18nAria;
+          }
+        } else {
+          wideBtn.setAttribute?.("data-tip", wideTitle);
+          if (wideKey) {
+            wideBtn.setAttribute?.("data-i18n-tip", wideKey);
+            wideBtn.setAttribute?.("data-i18n-aria", wideKey);
+          } else {
+            wideBtn.removeAttribute?.("data-i18n-tip");
+            wideBtn.removeAttribute?.("data-i18n-aria");
+          }
+        }
         wideBtn.removeAttribute?.("title");
         wideBtn.setAttribute("aria-label", wideTitle);
       }
@@ -356,19 +490,74 @@ duomuApp.register(function* (shared) {
     const digits = Math.max(2, Math.min(6, String(Math.max(1, Number(maxLine) || 1)).length));
     return `fv-ln-d${digits}`;
   }
-  function renderInlineDiffBody(body, diff, srcId, wrapCard = false) {
-    if (!diff || diff.status === "clean") {
-      body.classList.remove("is-code");
-      const title = globalThis.DuomuI18n?.t("reader.noUncommitted") ?? "没有未提交的改动";
-      const btnText = globalThis.DuomuI18n?.t("reader.backFullBtn") ?? "返回全文";
-      body.innerHTML = `<div class="fv-diff-empty"><h4>${(0, shared.esc)(title)}</h4><button type="button" class="btn small" data-fv-diff-back>${(0, shared.esc)(btnText)}</button></div>`;
-      return;
+  function renderEmptyDiffState(body, titleKey, titleFallback) {
+    body.classList.remove("is-code");
+    const title = globalThis.DuomuI18n?.t(titleKey) ?? titleFallback;
+    const btnText = globalThis.DuomuI18n?.t("reader.backFullBtn") ?? "返回全文";
+    body.innerHTML = `<div class="fv-diff-empty"><h4>${(0, shared.esc)(title)}</h4><button type="button" class="btn small" data-fv-diff-back>${(0, shared.esc)(btnText)}</button></div>`;
+    return { empty: true, large: false };
+  }
+  function renderLargeDiffHtml(patch) {
+    const rawLines = patch.replace(/\r\n/g, "\n").split("\n");
+    if (rawLines.length && rawLines[rawLines.length - 1] === "") rawLines.pop();
+    const firstHunk = rawLines.findIndex((line) => line.startsWith("@@"));
+    const lines = firstHunk >= 0 ? rawLines.slice(firstHunk) : rawLines;
+    if (!lines.length) return { html: "", count: 0 };
+    const chunks = [];
+    let curRole = null, buf = [];
+    const flush = () => {
+      if (!buf.length) return;
+      const joined = (0, shared.esc)(buf.join("\n"));
+      chunks.push(curRole ? `<span class="fv-diff-${curRole}">${joined}</span>` : joined);
+      buf = [];
+    };
+    for (const line of lines) {
+      const role = line.startsWith("@@") || (firstHunk < 0 && /^(diff |index |--- |\+\+\+ )/.test(line)) ? "meta"
+        : line.startsWith("\\") ? "no-nl"
+        : line.startsWith("+") ? "add"
+        : line.startsWith("-") ? "remove"
+        : "";
+      if (role !== curRole) {
+        flush();
+        curRole = role;
+      }
+      buf.push(line);
     }
-    const { rows, maxLine } = parseUnifiedPatch(diff.patch || "");
+    flush();
+    return { html: chunks.join("\n"), count: lines.length };
+  }
+  function renderInlineDiffBody(body, diff, srcId, wrapCard = false, allRows = false) {
+    if (!diff || diff.status === "clean") {
+      return renderEmptyDiffState(body, "reader.noUncommitted", "没有未提交的改动");
+    }
+    const patch = String(diff.patch || "");
     const regionAria = globalThis.DuomuI18n?.t("reader.diffRegion") ?? "Git 改动内容";
+    const cut = diff.truncated
+      ? `<p class="fv-note muted">${(0, shared.esc)(globalThis.DuomuI18n?.t("reader.diffTruncated") ?? "改动较长，仅显示前 1 MB。")}</p>`
+      : "";
+    const maxBytes = Number(shared.HL_MAX_BYTES) || 200 * 1024;
+    const maxLines = Number(shared.HL_MAX_LINES) || 5000;
+    let rawLineCount = 0;
+    for (let i = 0; i < patch.length && rawLineCount <= maxLines + 2; i++) {
+      if (patch.charCodeAt(i) === 10) rawLineCount++;
+    }
+    if (patch.length > maxBytes || rawLineCount > maxLines) {
+      const { html, count } = renderLargeDiffHtml(patch);
+      if (count === 0 && !diff.truncated) {
+        return renderEmptyDiffState(body, "reader.emptyFileDiff", "空文件，没有文本改动");
+      }
+      body.classList.add("is-code");
+      const inner = `<pre class="fv-pre fv-large fv-diff-large" id="${srcId}" role="region" aria-label="${(0, shared.esc)(regionAria)}">${html}</pre>`;
+      body.innerHTML = wrapCard ? `<div class="rv-code-card">${inner}</div>${cut}` : `${inner}${cut}`;
+      return { empty: false, large: true };
+    }
+    const { rows, maxLine } = parseUnifiedPatch(patch);
+    if (rows.length === 0 && !diff.truncated) {
+      return renderEmptyDiffState(body, "reader.emptyFileDiff", "空文件，没有文本改动");
+    }
     const addSr = globalThis.DuomuI18n?.t("reader.diffAddedSr") ?? "新增行：";
     const delSr = globalThis.DuomuI18n?.t("reader.diffRemovedSr") ?? "删除行：";
-    const rowsHtml = rows.map((r) => {
+    const rowList = rows.map((r) => {
       if (r.kind === "hunk" || r.kind === "meta") {
         return `<span class="fv-diff-row is-${r.kind}"><span class="fv-diff-hunk-text">${(0, shared.esc)(r.text)}</span></span>`;
       }
@@ -387,13 +576,13 @@ duomuApp.register(function* (shared) {
         + `<span class="fv-diff-sign" aria-hidden="true">${sign}</span>`
         + `<span class="fv-diff-text">${sr}${(0, shared.esc)(r.text)}</span>`
         + `</span>`;
-    }).join("");
-    const cut = diff.truncated
-      ? `<p class="fv-note muted">${(0, shared.esc)(globalThis.DuomuI18n?.t("reader.diffTruncated") ?? "改动较长，仅显示前 1 MB。")}</p>`
-      : "";
+    });
+    const shown = shared.firstFileRows(rowList, allRows);
     body.classList.add("is-code");
-    const inner = `<div class="fv-code fv-diff ${diffDigitClass(maxLine)}"><pre class="fv-pre"><code id="${srcId}" role="region" aria-label="${(0, shared.esc)(regionAria)}">${rowsHtml}</code></pre></div>`;
+    const inner = `<div class="fv-code fv-diff ${diffDigitClass(maxLine)}"><pre class="fv-pre"><code id="${srcId}" role="region" aria-label="${(0, shared.esc)(regionAria)}">${rowList.slice(0, shown).join("")}</code></pre></div>`;
     body.innerHTML = wrapCard ? `<div class="rv-code-card">${inner}</div>${cut}` : `${inner}${cut}`;
+    shared.fillFileRows(body, body.querySelector("#" + srcId), rowList, shown);
+    return { empty: false, large: false };
   }
   function diffScroller(prefix) {
     return prefix === "rv" ? (0, shared.$)("#rv-scroller") : (0, shared.$)("#fv-body");
@@ -429,6 +618,10 @@ duomuApp.register(function* (shared) {
   function isDiffEligibleStatus(status) {
     return status === "modified" || status === "untracked" || status === "clean";
   }
+  // The quote tools read every row, so bind them again once the last one is in.
+  function rebindQuotes(cur, prefix) {
+    if (cur === (prefix === "rv" ? rvCur : fvCur) && cur.root?.isConnected) (0, shared.bindQuoteRoot)(cur, prefix);
+  }
   function applyFileDiffMode(prefix, cur, { trackScroll = false, preserveScroll = false } = {}) {
     if (!cur) return;
     const body = (0, shared.$)("#" + prefix + "-body");
@@ -455,16 +648,20 @@ duomuApp.register(function* (shared) {
     const syncTextBar = (extra) => syncFileBar(prefix, {
       downloadable: !!cur.canDl, wideHref, diffAvailable: available, diffOn: activeDiff, diffDirty: dirty, ...extra,
     });
+    const target = preserveScroll
+      ? { top: savedTop, left: savedLeft, inner: savedInner }
+      : normalizeDiffScroll(cur.diffScroll?.[nextKey]);
+    const allRows = ((preserveScroll || trackScroll) && (target.top > 0 || target.left > 0)) || (!activeDiff && cur.locatedLine > 0);
     if (activeDiff) {
       shared.quoteSelection?.clear?.();
       cur.root = null;
-      renderInlineDiffBody(body, diff, srcId, prefix === "rv");
+      const rendered = renderInlineDiffBody(body, diff, srcId, prefix === "rv", allRows);
       syncTextBar({
         langLabel: cur.langLabel || "",
-        copyable: Boolean(diff.patch) && !diff.truncated,
+        copyable: !rendered?.empty && Boolean(diff.patch) && !diff.truncated,
         copyTitle: globalThis.DuomuI18n?.t("reader.copyDiff") ?? "复制改动",
         copyKey: "reader.copyDiff",
-        wrapable: diff.status !== "clean",
+        wrapable: !rendered?.empty,
       });
       syncInlineDiffPathMeta(prefix, diff, true);
     } else {
@@ -479,7 +676,8 @@ duomuApp.register(function* (shared) {
         body.classList.remove("is-code");
         const tag = prefix === "rv" ? "article" : "div";
         const cls = prefix === "rv" ? "msg assistant rv-md" : "msg assistant fv-md";
-        body.innerHTML = `<${tag} class="${cls}" id="${srcId}">${renderFileMarkdown(cur.rawText, cur)}</${tag}>${cut}`;
+        shared.drawDocument(body, (html) => `<${tag} class="${cls}" id="${srcId}">${html}</${tag}>${cut}`, renderFileMarkdown(cur.rawText, cur), srcId,
+          { allRows, onFull: () => rebindQuotes(cur, prefix) });
         syncTextBar({
           langLabel: "Markdown",
           copyable: true,
@@ -487,7 +685,7 @@ duomuApp.register(function* (shared) {
           copyKey: "reader.copyMd",
         });
       } else {
-        const lang = renderCodeBody(body, cur.reqPath, cur.rawText, cut, srcId, prefix === "rv");
+        const lang = renderCodeBody(body, cur.reqPath, cur.rawText, cut, srcId, prefix === "rv", { allRows, onFull: () => rebindQuotes(cur, prefix) });
         const canWrap = true;
         syncTextBar({
           langLabel: lang ? lang.label : (cur.langLabel || ""),
@@ -503,15 +701,21 @@ duomuApp.register(function* (shared) {
     cur._lastRenderMode = nextKey;
     if (preserveScroll || trackScroll) {
       const nextHScroller = diffHScroller(prefix, body);
-      const target = preserveScroll
-        ? { top: savedTop, left: savedLeft, inner: savedInner }
-        : normalizeDiffScroll(cur.diffScroll?.[nextKey]);
       if (scroller) scroller.scrollTop = target.top;
       if (nextHScroller) nextHScroller.scrollLeft = target.left;
       restoreInnerScrolls(body, target.inner);
     }
   }
-  function probeFileDiff(prefix, cur, seq, { autoOpen = false } = {}) {
+  function isFileSurfaceVisible(prefix) {
+    if (prefix === "rv") return shared.view === "file";
+    if (shared.view === "file") return false;
+    const paneEl = (0, shared.$)("#file-view");
+    if (paneEl && paneEl.hidden) return false;
+    const appEl = (0, shared.$)("#app");
+    if (appEl?.classList) return appEl.classList.contains("has-file");
+    return true;
+  }
+  function probeFileDiff(prefix, cur, seq, { autoOpen = false, restore = null } = {}) {
     if (!cur || !cur.reqPath || typeof shared.fetchFileDiff !== "function") return;
     if (prefix === "rv") abortWideFileDiff();
     else abortFileDiff();
@@ -536,7 +740,12 @@ duomuApp.register(function* (shared) {
       const dirty = data.status === "modified" || data.status === "untracked";
       if (autoOpen) {
         cur.diffOn = true;
-        applyFileDiffMode(prefix, cur, { trackScroll: true });
+        if (restore && typeof shared.restoreSimpleScroll === "function") {
+          applyFileDiffMode(prefix, cur, { trackScroll: false });
+          (0, shared.restoreSimpleScroll)(diffScroller(prefix), restore);
+        } else {
+          applyFileDiffMode(prefix, cur, { trackScroll: true });
+        }
       } else {
         paintDiffButton((0, shared.$)("#" + prefix + "-diff"), { available: true, on: !!cur.diffOn, dirty });
       }
@@ -556,7 +765,7 @@ duomuApp.register(function* (shared) {
       if (!cur?.diffState || !isDiffEligibleStatus(cur.diffState.status)) continue;
       const dirty = cur.diffState.status === "modified" || cur.diffState.status === "untracked";
       paintDiffButton((0, shared.$)("#" + prefix + "-diff"), { available: true, on: !!cur.diffOn, dirty });
-      if (cur.diffOn) {
+      if (cur.diffOn && isFileSurfaceVisible(prefix)) {
         applyFileDiffMode(prefix, cur, { preserveScroll: true });
       }
     }
@@ -566,23 +775,24 @@ duomuApp.register(function* (shared) {
   function gutterDigits(lineCount) {
     return String(Math.max(1, lineCount)).length;
   }
-  function renderCodeBody(body, path, text, cut, srcId, wrapCard = false) {
+  function renderCodeBody(body, path, text, cut, srcId, wrapCard = false, { allRows = false, onFull } = {}) {
     const lang = (0, shared.detectCodeLang)(path, true);
     const norm = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
     let lines = 1;
     for (let i = 0; i < norm.length && lines <= shared.HL_MAX_LINES + 1; i++) if (norm.charCodeAt(i) === 10) lines++;
-    let inner = "";
+    let inner = "", rowList = [], shown = 0;
     if (lang && norm.length <= shared.HL_MAX_BYTES && lines <= shared.HL_MAX_LINES) {
       const groupAria = globalThis.DuomuI18n?.t("reader.selectLinesAria") ?? "选择代码行";
-      const lineRows = shared.splitHighlightedLines(shared.highlightCode(norm, lang.id))
+      rowList = shared.splitHighlightedLines(shared.highlightCode(norm, lang.id))
         .map((lineHtml, i) => {
           const n = i + 1;
           const lineLabel = globalThis.DuomuI18n?.t("reader.lineAria", { n }) ?? `第 ${n} 行`;
           const tabIndex = i === 0 ? "0" : "-1";
           return `<span class="fv-line" data-source-line="${n}"><span class="fv-ln"><button type="button" tabindex="${tabIndex}" aria-label="${lineLabel}">${n}</button></span><span class="fv-code-text">${lineHtml}</span></span>`;
-        }).join("");
+        });
+      shown = shared.firstFileRows(rowList, allRows);
       body.classList.add("is-code");
-      inner = `<div class="fv-code" style="--fv-ln-digits:${gutterDigits(lines)}"><pre class="fv-pre"><code id="${srcId}" role="group" aria-label="${groupAria}">${lineRows}</code></pre></div>`;
+      inner = `<div class="fv-code" style="--fv-ln-digits:${gutterDigits(lines)}"><pre class="fv-pre"><code id="${srcId}" role="group" aria-label="${groupAria}">${rowList.slice(0, shown).join("")}</code></pre></div>`;
     } else if (lang || wrapCard) {
       body.classList.add("is-code");
       inner = `<pre class="fv-pre fv-large" id="${srcId}">${(0, shared.esc)(lang ? norm : text)}</pre>`;
@@ -591,6 +801,7 @@ duomuApp.register(function* (shared) {
       inner = `<pre class="fv-pre" id="${srcId}">${(0, shared.esc)(text)}</pre>`;
     }
     body.innerHTML = wrapCard ? `<div class="rv-code-card">${inner}</div>${cut}` : `${inner}${cut}`;
+    shared.fillFileRows(body, body.querySelector("#" + srcId), rowList, shown, onFull);
     return lang;
   }
   function renderHTMLFile(body, text, cur, previewURL) {
@@ -638,7 +849,7 @@ duomuApp.register(function* (shared) {
       <p class="fv-note" hidden></p>
     </div>`;
     const video = body.querySelector("video"), note = body.querySelector(".fv-note");
-    if (poster && poster.startsWith("/api/inbox/media?")) video.poster = poster;
+    if (poster && poster.startsWith("/api/inbox/media?") && !window.duomuInboxMessage?.isPosterFailed?.(poster)) video.poster = poster;
     let triedFallback = false;
     video.addEventListener("error", () => {
       if (!triedFallback && fallbackURL && fallbackURL !== video.getAttribute("src")) {
@@ -854,7 +1065,7 @@ duomuApp.register(function* (shared) {
       const src = blob
         ? (fileUrl = URL.createObjectURL(media === "pdf" ? new Blob([blob], { type: "application/pdf" }) : blob))
         : inlineURL;
-      syncFileBar("fv", { langLabel: media.toUpperCase(), downloadable: true, wideHref: inlineURL, wideTitle: openBrowserTitle });
+      syncFileBar("fv", { langLabel: media.toUpperCase(), downloadable: true, wideHref: inlineURL, wideTitle: openBrowserTitle, wideKey: "reader.openInBrowser" });
       if (media === "video") renderVideoFile(body, src, { name: displayName, poster, ...(blob ? { fallbackURL: inlineURL } : {}) });
       else if (media === "audio") renderAudioFile(body, src, { name: displayName, duration, transcript });
       else renderPDFFile(body, src, { name: displayName, openURL: inlineURL });
@@ -948,7 +1159,7 @@ duomuApp.register(function* (shared) {
     if (renderInboxMedia(category, ct, blob)) return;
     if (category === "image" || ct.startsWith("image/")) {
       fileUrl = URL.createObjectURL(blob);
-      syncFileBar("fv", { downloadable: true, wideHref: inlineURL, wideTitle: openBrowserTitle });
+      syncFileBar("fv", { downloadable: true, wideHref: inlineURL, wideTitle: openBrowserTitle, wideKey: "reader.openInBrowser" });
       (0, shared.showFileImage)(fileUrl, displayName, ct === "image/svg+xml");
       return;
     }
@@ -956,7 +1167,7 @@ duomuApp.register(function* (shared) {
       const text = await blob.text();
       if (seq !== fileSeq) return;
       cur.rawText = text;
-      syncFileBar("fv", { langLabel: "HTML", downloadable: true, copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文" });
+      syncFileBar("fv", { langLabel: "HTML", downloadable: true, copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", copyKey: "reader.copyAll" });
       renderHTMLFile(body, text, cur);
       return;
     }
@@ -965,11 +1176,11 @@ duomuApp.register(function* (shared) {
       if (seq !== fileSeq) return;
       cur.rawText = text;
       if (shared.MD_EXT.test(displayName)) {
-        syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyMd") ?? "复制 Markdown 源码", downloadable: true });
+        syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyMd") ?? "复制 Markdown 源码", copyKey: "reader.copyMd", downloadable: true });
         body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${(0, shared.md)(text, { rich: true, copyCode: true })}</div>`;
       } else {
         const lang = renderCodeBody(body, displayName, text, "", "fv-code-src", false);
-        syncFileBar("fv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", downloadable: true, wrapable: true });
+        syncFileBar("fv", { langLabel: lang ? lang.label : "", copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", copyKey: "reader.copyAll", downloadable: true, wrapable: true });
       }
       body.scrollTop = 0;
       body.scrollLeft = 0;
@@ -993,7 +1204,7 @@ duomuApp.register(function* (shared) {
       if (!pr) throw new Error(globalThis.DuomuI18n?.t("reader.prCantRead") ?? "暂时无法读取此 PR");
       (0, shared.$)("#fv-name").textContent = pr.title || "GitHub PR";
       (0, shared.$)("#fv-path").textContent = `${pr.repository} #${pr.number}`;
-      syncFileBar("fv", { langLabel: "PR", wideHref: pr.url, wideTitle: globalThis.DuomuI18n?.t("reader.openOnGitHub") ?? "在 GitHub 上打开" });
+      syncFileBar("fv", { langLabel: "PR", wideHref: pr.url, wideTitle: globalThis.DuomuI18n?.t("reader.openOnGitHub") ?? "在 GitHub 上打开", wideKey: "reader.openOnGitHub" });
       if (pr.status === "unavailable") {
         body.innerHTML = `<p class="fv-note">${globalThis.DuomuI18n?.t("reader.prUnavailable") ?? "暂时无法读取此 PR。可在 GitHub 上打开，或返回交付重新绑定。"}</p>`;
         return;
@@ -1021,7 +1232,7 @@ duomuApp.register(function* (shared) {
       if (seq !== fileSeq) return;
       (0, shared.$)("#fv-name").textContent = actual.title || (globalThis.DuomuI18n?.t("reader.codeChanges") ?? "代码改动");
       (0, shared.$)("#fv-path").textContent = `${actual.base.slice(0, 7)} → ${actual.head.slice(0, 7)}`;
-      syncFileBar("fv", { langLabel: "Diff", copyable: !!patch, copyTitle: globalThis.DuomuI18n?.t("reader.copyDiff") ?? "复制改动", wrapable: true });
+      syncFileBar("fv", { langLabel: "Diff", copyable: !!patch, copyTitle: globalThis.DuomuI18n?.t("reader.copyDiff") ?? "复制改动", copyKey: "reader.copyDiff", wrapable: true });
       if (!patch) {
         body.innerHTML = `<p class="fv-note">${globalThis.DuomuI18n?.t("reader.noDiffChanges") ?? "当前提交范围没有文件改动。"}</p>`;
         return;
@@ -1222,7 +1433,7 @@ duomuApp.register(function* (shared) {
       const cur = fvCur, { text, version } = await (0, shared.readQuoteFile)(f);
       if (seq !== fileSeq) return;
       (0, shared.initQuoteFile)(cur, f, body, text, version, "fv");
-      syncFileBar("fv", { langLabel: "HTML", downloadable: canDl, wideHref: wHref, wideTitle: globalThis.DuomuI18n?.t("reader.openInBrowser") ?? "在浏览器中打开" });
+      syncFileBar("fv", { langLabel: "HTML", downloadable: canDl, wideHref: wHref, wideTitle: globalThis.DuomuI18n?.t("reader.openInBrowser") ?? "在浏览器中打开", wideKey: "reader.openInBrowser" });
       renderHTMLFile(body, text, cur, f.previewURL);
       (0, shared.drawFeedback)();
       return;
@@ -1244,7 +1455,7 @@ duomuApp.register(function* (shared) {
         f.kind === "pdf" ? new Blob([f.blob], { type: "application/pdf" }) : f.blob,
       ));
       const langLabel = f.kind === "video" ? "VIDEO" : f.kind === "audio" ? "AUDIO" : "PDF";
-      syncFileBar("fv", { langLabel, downloadable: canDl, wideHref: f.mediaURL || "", wideTitle: openBrowserTitle });
+      syncFileBar("fv", { langLabel, downloadable: canDl, wideHref: f.mediaURL || "", wideTitle: openBrowserTitle, wideKey: "reader.openInBrowser" });
       if (f.kind === "video") renderVideoFile(body, src, { name: baseFileName(path), fallbackURL: f.mediaURL || "" });
       else if (f.kind === "audio") renderAudioFile(body, src, { name: baseFileName(path) });
       else renderPDFFile(body, src, { name: baseFileName(path), openURL: f.mediaURL || "" });
@@ -1289,12 +1500,14 @@ duomuApp.register(function* (shared) {
     fvCur.isMarkdown = shared.MD_EXT.test(path);
     const outOfRange = !!cite && truncated && cite.a > 0 && cite.a > text.replace(/\r\n/g, "\n").split("\n").length;
     const cut = truncated ? `<p class="fv-note muted">${globalThis.DuomuI18n?.t("reader.previewTruncated", { size: (0, shared.fmtSize)(f.size) }) ?? `文件有 ${(0, shared.fmtSize)(f.size)}，这里只预览前 1 MB（点右上角下载可获取完整原件）。`}</p>` : "";
+    const allRows = line > 0 || !!cite || scrollTop > 0;
     if (fvCur.isMarkdown) {
       fvCur.langLabel = "Markdown";
       syncFileBar("fv", { langLabel: "Markdown", copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyMd") ?? "复制 Markdown 源码", copyKey: "reader.copyMd", downloadable: canDl, wideHref: wHref });
-      body.innerHTML = `<div class="msg assistant fv-md" id="fv-code-src">${renderFileMarkdown(text, cur)}</div>${cut}`;
+      shared.drawDocument(body, (html) => `<div class="msg assistant fv-md" id="fv-code-src">${html}</div>${cut}`, renderFileMarkdown(text, cur), "fv-code-src",
+        { allRows, onFull: () => rebindQuotes(cur, "fv") });
     } else {
-      const lang = renderCodeBody(body, path, text, cut, "fv-code-src", false);
+      const lang = renderCodeBody(body, path, text, cut, "fv-code-src", false, { allRows, onFull: () => rebindQuotes(cur, "fv") });
       fvCur.langLabel = lang ? lang.label : "";
       syncFileBar("fv", { langLabel: fvCur.langLabel, copyable: true, copyTitle: globalThis.DuomuI18n?.t("reader.copyAll") ?? "复制全文", copyKey: "reader.copyAll", downloadable: canDl, wideHref: wHref, wrapable: true });
     }

@@ -137,6 +137,7 @@ duomuApp.register(function* (shared) {
   const inboxTopicDrafts = new Map();
   function switchInboxTopic(threadID) {
     if (threadID === inboxTopicContext) return;
+    if (typeof shared.clearEmptyInboxDraft === "function") (0, shared.clearEmptyInboxDraft)(inboxCur);
     const draft = inboxDraft?.loading ? (inboxDraft.text ? { ...inboxDraft, loading: false } : null) : inboxDraft;
     const mentions = inboxCur ? globalThis.duomuInboxMention?.snapshot?.(inboxCur) || null : null;
     if (mentions) {
@@ -280,6 +281,7 @@ duomuApp.register(function* (shared) {
     action: (body) => (0, shared.api)("/api/inbox/lark-action", { body }),
   });
   window.duomuInboxProfile?.bind((0, shared.$)("#auto-body"), {
+    narrowMQ: shared.narrowMQ,
     esc: shared.esc,
     read: async (body) => (await (0, shared.api)("/api/inbox/lark-action", { body: { ...body, action: "get_user_profile" } })).profile,
     copy: (...args) => (0, shared.copyText)(...args),
@@ -324,14 +326,14 @@ duomuApp.register(function* (shared) {
       switchInboxTopic(threadID);
       inboxNeedTop = !!threadID;
       inboxNeedBottom = !threadID;
-      if (threadID && !fromHistory && (0, shared.narrow)()) (0, shared.layerStep)({ inboxTopic: threadID });
+      if (threadID && !fromHistory && (0, shared.inboxTakesStep)()) (0, shared.layerStep)({ inboxTopic: threadID });
     },
     topicBack: (threadID) => {
       if (shared.activeInboxLink?.topic && threadID && threadID === shared.activeInboxLink.topicThread) {
         (0, shared.leaveInboxLink)();
         return false;
       }
-      if (!threadID || !(0, shared.narrow)() || history.state?.inboxTopic !== threadID || shared.navCur <= 0) return false;
+      if (!threadID || !(0, shared.inboxTakesStep)() || history.state?.inboxTopic !== threadID || shared.navCur <= 0) return false;
       history.back();
       return true;
     },
@@ -395,5 +397,6 @@ duomuApp.register(function* (shared) {
     const opened = inboxOpen() && !!(showGitHubInbox() ? githubInbox.current() : inboxCur);
     (0, shared.$)("#v-auto")?.classList.toggle("inbox-detail-open", !workbenchInbox() && opened);
     (0, shared.$)("#v-wb")?.classList.toggle("inbox-detail-open", workbenchInbox() && opened);
+    document.body.classList.toggle("conv-detail-open", opened);
   }
 });

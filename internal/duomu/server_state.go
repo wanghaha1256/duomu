@@ -60,11 +60,12 @@ type AgentView struct {
 }
 
 type PaneState struct {
-	OK       bool        `json:"ok"`
-	Error    string      `json:"error,omitempty"`
-	Agents   []AgentView `json:"agents"`
-	Shells   []AgentView `json:"shells"`
-	Machines []Machine   `json:"machines"`
+	OK       bool                  `json:"ok"`
+	Error    string                `json:"error,omitempty"`
+	Agents   []AgentView           `json:"agents"`
+	Shells   []AgentView           `json:"shells"`
+	Machines []Machine             `json:"machines"`
+	Upgrade  *FleetUpgradeSnapshot `json:"upgrade,omitempty"`
 
 	// titleVersions pairs session metadata with its successful refresh. It is
 	// local watch metadata, not part of the state API.
@@ -74,14 +75,16 @@ type PaneState struct {
 func (s *Server) state(ctx context.Context) PaneState {
 	ctx, cancel := context.WithTimeout(withCachedLists(ctx), 5*time.Second)
 	defer cancel()
-	machines := s.herdr.Machines()
+	now := s.restartNow()
+	upgradeSnap := s.upgradeSnapshot()
+	machines := s.stateMachines(now)
 	ws, err := s.herdr.Workspaces(ctx)
 	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
+		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, Upgrade: upgradeSnap}
 	}
 	panes, answered, sampledAt, sampleVer, passEpoch, err := s.herdr.panesSnapshotTimed(ctx)
 	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
+		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, Upgrade: upgradeSnap}
 	}
 	agents, agentVer, _ := s.herdr.AgentsSnapshot(ctx)
 
@@ -112,7 +115,7 @@ func (s *Server) state(ctx context.Context) PaneState {
 		}
 	}
 
-	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines}
+	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, Upgrade: upgradeSnap}
 	topics := map[string]map[string]paneSession{}
 	st.titleVersions = map[string]uint64{}
 	titleFetched := map[string]time.Time{}
@@ -421,6 +424,8 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	wantSummary := r.URL.Query().Get("workers") == "summary"
 	allWorkers := r.URL.Query().Get("workers") == "all"
 	omitEntries := r.URL.Query().Get("entries") == "0"
+	patches := r.URL.Query().Get("patch") == "1"
+	var superPatcher, statePatcher ssePatcher
 	var lastState, lastSuper, lastLifecycle, lastTasks, lastActivityLogs, lastBookmarks, lastTimers []byte
 	listsChanged, stopLists := s.herdr.listsUpdates()
 	defer stopLists()
@@ -473,7 +478,12 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if _, err := sse.sendChangedRaw("super", data, &lastSuper); err != nil {
+		if patches {
+			err = sse.sendPatched("super", data, &superPatcher)
+		} else {
+			_, err = sse.sendChangedRaw("super", data, &lastSuper)
+		}
+		if err != nil {
 			return err
 		}
 		if _, err := sse.sendChangedJSON("tasks-version", s.tasksDigest(), &lastTasks); err != nil {
@@ -489,6 +499,15 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		return nil
+	}
+	sendState := func(st PaneState) error {
+		if patches {
+			if data, err := json.Marshal(st); err == nil {
+				return sse.sendPatched("state", data, &statePatcher)
+			}
+		}
+		_, err := sse.sendChangedJSON("state", st, &lastState)
+		return err
 	}
 	sendLifecycle := func() error {
 		_, err := sse.sendChangedJSON("session-lifecycle", s.lifecycleVersion.Load(), &lastLifecycle)
@@ -526,7 +545,7 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 			if err := sendLifecycle(); err != nil {
 				return
 			}
-			if _, err := sse.sendChangedJSON("state", st, &lastState); err != nil {
+			if err := sendState(st); err != nil {
 				return
 			}
 		case <-listsChanged:

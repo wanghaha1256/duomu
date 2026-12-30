@@ -150,6 +150,10 @@ func (s *Server) reloadFromHASnapshot(snapPath string) error {
 }
 
 func (s *Server) reloadFromHASnapshotWithSHA(snapPath, wantSHA string) error {
+	return s.reloadWithRouterSnapshot(snapPath, wantSHA, haRouterSnapshot{})
+}
+
+func (s *Server) reloadWithRouterSnapshot(snapPath, wantSHA string, router haRouterSnapshot) error {
 	if s == nil || s.ha == nil {
 		return errors.New("server HA unavailable")
 	}
@@ -187,6 +191,26 @@ func (s *Server) reloadFromHASnapshotWithSHA(snapPath, wantSHA string) error {
 		return err
 	}
 
+	// Keep the controller registered with the HTTP mux. Drain ongoing KB
+	// operations before swapping the database it reads and writes.
+	if p := s.kbPlacement; p != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if err := p.prepareHASnapshot(ctx, snapPath); err != nil {
+			return fmt.Errorf("verify knowledge-base placement: %w", err)
+		}
+	}
+
+	// Both directions are fenced until the tree and DB have been installed.
+	// Keep the old DB usable if the directory cannot be published.
+	if router.data != nil {
+		unlock := s.ha.lockRouterSnapshot()
+		defer unlock()
+		if err := installHARouterTree(ctx, realDir, router.data, router.origin); err != nil {
+			s.ha.rejectRouterSnapshot(err)
+			return fmt.Errorf("install router: %w", err)
+		}
+	}
 	// Close existing SQLite connections cleanly before swapping herd.db.
 	var closedDBs = map[any]bool{}
 	if s.sup != nil && s.sup.db != nil {
@@ -218,17 +242,30 @@ func (s *Server) reloadFromHASnapshotWithSHA(snapPath, wantSHA string) error {
 				return fmt.Errorf("%w: on-disk snapshot digest %s != %s", errHASnapMismatch, gotHex, wantSHA)
 			}
 		}
-		return verifySQLiteQuickCheck(ctx, tmpPath)
+		if err := verifySQLiteQuickCheck(ctx, tmpPath); err != nil {
+			return err
+		}
+		if router.data != nil {
+			return router.unpackDB(ctx, tmpPath)
+		}
+		return nil
 	}, os.Rename); err != nil {
 		return fmt.Errorf("install restored herd.db: %w", err)
 	}
 
-	if s.sup != nil {
+	if oldSup := s.sup; oldSup != nil {
 		newSup, err := newSuper(s, realDir)
 		if err != nil {
 			return fmt.Errorf("reload super from snapshot: %w", err)
 		}
 		s.setSuper(newSup)
+		s.resetUpgradeTracker()
+		oldSup.releaseHubLiveLock()
+		if p := s.kbPlacement; p != nil {
+			if err := p.reloadHAPlacement(newSup); err != nil {
+				return fmt.Errorf("reload knowledge-base placement: %w", err)
+			}
+		}
 		if s.ext != nil {
 			s.ext.reloadFromDB(newSup)
 			newSup.wb.ext = s.ext
@@ -439,28 +476,52 @@ func (s *Server) nodeHAHubs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "at least one valid hub URL is required"})
 		return
 	}
-	s.setNodeHubs(clean)
-
 	cfgDir := s.nodeConfigDir
 	if cfgDir == "" {
 		cfgDir = s.dataDir
 	}
 	if cfgDir != "" {
-		if realDir, err := evalExistingOrCreateDir(cfgDir); err == nil {
-			cfgPath := filepath.Join(realDir, "node.json")
-			var cfg nodeConfig
-			if b, err := os.ReadFile(cfgPath); err == nil {
-				_ = json.Unmarshal(b, &cfg)
-			}
-			if cfg.Hub == "" {
-				cfg.Hub = clean[0]
-			}
-			cfg.Hubs = clean
-			if out, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-				_ = writeAtomicVerifiedFile(realDir, "node.json", out, 0o600, nil)
-			}
+		realDir, err := evalExistingOrCreateDir(cfgDir)
+		if err != nil {
+			log.Printf("ha: resolve node config dir %q: %v", cfgDir, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to access node config directory"})
+			return
+		}
+		cfgPath := filepath.Join(realDir, "node.json")
+		b, err := os.ReadFile(cfgPath)
+		if err != nil {
+			log.Printf("ha: read node.json for hub update: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to read node.json"})
+			return
+		}
+		var cfg nodeConfig
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			log.Printf("ha: parse node.json for hub update: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to parse node.json"})
+			return
+		}
+		if strings.TrimSpace(cfg.Token) == "" {
+			log.Printf("ha: refuse to overwrite node.json without pairing token")
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "node.json missing pairing token"})
+			return
+		}
+		if cfg.Hub == "" {
+			cfg.Hub = clean[0]
+		}
+		cfg.Hubs = clean
+		out, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			log.Printf("ha: marshal node.json for hub update: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to encode node.json"})
+			return
+		}
+		if err := writeAtomicVerifiedFile(realDir, "node.json", out, 0o600, nil); err != nil {
+			log.Printf("ha: write node.json for hub update: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist node.json"})
+			return
 		}
 	}
+	s.setNodeHubs(clean)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "hubs": clean})
 }
 

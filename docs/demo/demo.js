@@ -15,6 +15,13 @@
   const now = Date.now();
   const ago = (min) => new Date(now - min * 60000).toISOString();
   const later = (min) => new Date(Date.now() + min * 60000).toISOString();
+  // Like ago, but always today, for what the page counts by the day: in the
+  // first minutes after midnight the steps shrink to fit, in the same order.
+  const TODAY_SPAN_MIN = 15;
+  const agoToday = (min) => {
+    const sinceMidnight = (now - new Date(now).setHours(0, 0, 0, 0)) / 60000;
+    return ago(min * Math.min(1, sinceMidnight / TODAY_SPAN_MIN));
+  };
 
   // A computer's last hour, the same every time for the same computer.
   function demoSysmon(machine, since) {
@@ -144,15 +151,87 @@
   const shells = [
     { pane_id: "w7:p1", workspace_id: "w7", workspace_label: "logs", name: "logs", kind: "", status: "shell", cwd: "/home/alex/code/shop-api", title: "", is_agent: false, machine: "" },
   ];
-  const state = () => ({
-    ok: true,
-    agents: agents.map((agent) => {
-      if (agent.status !== "blocked") return agent;
-      if (failoverDemo) return { ...agent, status: "idle" };
-      return mutedAsks.has(agent.pane_id) ? { ...agent, ask_muted: true } : agent;
-    }),
-    shells, machines,
-  });
+  const demoOutdated = (have, latest) => {
+    const parse = (s) => /^v\d+\.\d+\.\d+$/.test(s || "") ? s.slice(1).split(".").map(Number) : null;
+    const a = parse(have), b = parse(latest);
+    if (!a || !b) return false;
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+    return false;
+  };
+  const demoUpgradeSnapshot = () => {
+    const wave = window.__duomuDemoUpgrade;
+    if (!wave || !Array.isArray(wave.items) || !wave.items.length) return undefined;
+    const ha = window.__duomuDemoHA;
+    const items = wave.items.map((it) => {
+      const m = it.local
+        ? ha?.primary
+        : (it.standby ? ha?.warm_standbys?.find((x) => x.id === it.id) : ha?.machines?.find((x) => x.id === it.id));
+      const ver = m?.version || it.version || "";
+      const online = it.local ? (m ? m.online !== false : true) : Boolean(it.standby ? m?.reachable : m?.online);
+      let status = it.status;
+      const target = it.target_version || wave.target_version;
+      if (online && target && ver === target && ["waiting", "downloading", "restarting", "failed"].includes(status)) {
+        status = "done";
+      }
+      return { ...it, version: ver, status, ...(status === "done" ? { error: "", error_code: "" } : {}) };
+    });
+    let total = 0, done = 0, failed = 0, downloading = 0, restarting = 0, waiting = 0, skipped = 0, unknown = 0, hubBlocked = false;
+    for (const it of items) {
+      if (it.standby) continue;
+      if (it.status === "up_to_date") continue;
+      if (it.status === "skipped") { skipped++; continue; }
+      if (it.status === "unknown") { unknown++; continue; }
+      total++;
+      if (it.status === "done") done++;
+      else if (it.status === "failed") { failed++; if (it.phase === 1) hubBlocked = true; }
+      else if (it.status === "downloading") downloading++;
+      else if (it.status === "restarting") restarting++;
+      else if (it.status === "waiting") waiting++;
+    }
+    if (!total) return undefined;
+    const gapOpen = waiting > 0 && failed === 0;
+    const running = downloading > 0 || restarting > 0 || gapOpen;
+    const betweenSteps = gapOpen && downloading === 0 && restarting === 0;
+    const allDone = !running && failed === 0 && done === total && waiting === 0;
+    const active = running || failed > 0 || allDone || done > 0;
+    if (!active) return undefined;
+    return {
+      target_version: wave.target_version,
+      active,
+      running,
+      between_steps: betweenSteps,
+      done,
+      total,
+      failed,
+      skipped,
+      unknown,
+      hub_blocked: hubBlocked,
+      all_done: allDone,
+      updated_at: wave.updated_at || new Date().toISOString(),
+      items,
+    };
+  };
+  const state = () => {
+    const ha = window.__duomuDemoHA;
+    const liveMachines = machines.map((x) => {
+      if (x.local && ha?.primary) {
+        return { ...x, version: ha.primary.version || x.version, conn_state: ha.primary.conn_state || "online" };
+      }
+      const hm = ha?.machines?.find((y) => y.id === x.id);
+      return hm ? { ...x, online: !!hm.online, version: hm.version || x.version, conn_state: hm.conn_state || (hm.online ? "online" : "offline") } : x;
+    });
+    const upgrade = demoUpgradeSnapshot();
+    return {
+      ok: true,
+      agents: agents.map((agent) => {
+        if (agent.status !== "blocked") return agent;
+        if (failoverDemo) return { ...agent, status: "idle" };
+        return mutedAsks.has(agent.pane_id) ? { ...agent, ask_muted: true } : agent;
+      }),
+      shells, machines: liveMachines,
+      ...(upgrade ? { upgrade } : {}),
+    };
+  };
   const marks = {};
 
   const workers = [
@@ -1191,10 +1270,10 @@
       if (s.path === "/api/events") s.emit("super", {});
     }
   };
-  window.demoSSERestarting = (graceMs = 45000) => {
+  window.demoSSERestarting = (graceMs = 45000, reason = "upgrade") => {
     for (const s of streams) {
       if (s.path === "/api/events") {
-        s.emit("restarting", { reason: "upgrade", grace_ms: graceMs });
+        s.emit("restarting", { reason, grace_ms: graceMs });
       }
     }
   };
@@ -1313,8 +1392,8 @@
     "tasks/db-cleanup.md": [shopAPI],
   };
   const demoCompletedTasks = [
-    { path: "tasks/done/dark-mode-fix.md", title: "首页暗色模式修复", projects: [shopWeb], at: ago(5) },
-    { path: "tasks/done/ci-cache.md", title: "CI 缓存提速", projects: [shopAPI], at: ago(10) },
+    { path: "tasks/done/dark-mode-fix.md", title: "首页暗色模式修复", projects: [shopWeb], at: agoToday(5) },
+    { path: "tasks/done/ci-cache.md", title: "CI 缓存提速", projects: [shopAPI], at: agoToday(10) },
   ];
   const taskDecision = entries.find((e) => e.options?.includes("直接开 PR"));
   const taskFollowup = {
@@ -1375,11 +1454,12 @@
 
   // ───────────────────────────── streams
   const streams = new Set();
+  let streamOpened = false;
   class FakeES {
     constructor(url) {
       this.url = String(url); this.readyState = 0; this.ls = {}; this.onopen = null; this.onerror = null; this.onmessage = null;
       streams.add(this);
-      setTimeout(() => { if (this.readyState === 2) return; this.readyState = 1; this.onopen?.({}); this.prime(); }, 30);
+      setTimeout(() => { if (this.readyState === 2) return; this.readyState = 1; this.onopen?.({}); streamOpened = true; this.prime(); }, 30);
     }
     addEventListener(t, f) { (this.ls[t] ||= []).push(f); }
     removeEventListener(t, f) { this.ls[t] = (this.ls[t] || []).filter((x) => x !== f); }
@@ -2299,7 +2379,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     try { body = init.body ? JSON.parse(init.body) : {}; } catch {}
     await wait(60);
     let m;
-    if (p === "/api/session") return json({ ok: true });
+    if (p === "/api/session") return json({ ok: true, account: "demo" });
     if (p === "/api/state") return json(state());
     if (p === "/api/session-lifecycle" || p === "/api/session-lifecycle/counts") {
       const sessions = [...demoArchives.values()].filter((row) => !q.get("kind") || row.kind === q.get("kind"));
@@ -3941,7 +4021,7 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         const offset = Number(body.cursor) || 0, limit = Number(body.limit) || 40;
         const next = offset + limit;
         return json({
-          query: qStr, total: results.length, has_more: next < results.length, next_cursor: String(next),
+          query: qStr, total: results.length, has_more: next < results.length, next_cursor: next < results.length ? String(next) : "",
           results: results.sort((a, b) => b.at - a.at).slice(offset, next), sessions,
           coverage: { indexed_sessions: sessions.length, matched_sessions: matchedKeys.size, offline_machines: 0 },
         });
@@ -4012,8 +4092,8 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
     }
     if (/^\/api\/sessions\/[^/]+\/(rename|archive|unarchive)$/.test(p)) return json({ ok: true });
     if (p === "/api/hubs") return json({ hubs: [] });
-    if (p.startsWith("/api/ha/")) {
-      const haModeParam = new URLSearchParams(location.search).get("ha") || "";
+    const haModeParam = new URLSearchParams(location.search).get("ha") || "";
+    const ensureDemoHA = () => {
       if (!window.__duomuDemoHA) {
         const isSingle = haModeParam === "single";
         const isLagging = haModeParam === "lagging";
@@ -4047,7 +4127,10 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
           ],
         };
       }
-      const ha = window.__duomuDemoHA;
+      return window.__duomuDemoHA;
+    };
+    if (p.startsWith("/api/ha/")) {
+      const ha = ensureDemoHA();
       const haStatus = () => {
         const warm = ha.warm_standbys.find((w) => w.id === ha.active_warm_id) || null;
         const coldM = ha.machines.find((x) => x.id === ha.cold_machine_id) || null;
@@ -4202,7 +4285,107 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
       const start = (page - 1) * size;
       return json({ items: demoReleases.slice(start, start + size), has_more: start + size < demoReleases.length });
     }
-    if (p === "/api/version") return json({ version: "v0.2.41", latest: "v0.2.41", outdated: [] });
+    if (p === "/api/version") {
+      const ha = ensureDemoHA();
+      const latest = ha?.primary?.latest || (new URLSearchParams(location.search).get("ha") === "update" ? "v0.2.42" : "v0.2.41");
+      const hubVer = ha?.primary?.version || "v0.2.41";
+      const list = [
+        { id: "", name: ha?.primary?.name || "hub-primary", version: hubVer, local: true, online: ha ? ha.primary.online !== false : true, conn_state: ha?.primary?.conn_state || "online", is_router: false, outdated: demoOutdated(hubVer, latest) },
+        ...(ha?.machines || [
+          { id: "macbook", name: "macbook", online: true, version: "v0.2.41" },
+          { id: "studio", name: "studio", online: false, version: "v0.2.41" },
+        ]).map((x) => ({
+          id: x.id,
+          name: x.name,
+          version: x.version || "v0.2.41",
+          local: false,
+          online: !!x.online,
+          conn_state: x.conn_state || (x.online ? "online" : "offline"),
+          is_router: !!x.is_router,
+          outdated: !!x.online && demoOutdated(x.version || "v0.2.41", latest),
+        })),
+      ];
+      const upSnap = demoUpgradeSnapshot();
+      return json({ version: hubVer, latest, outdated: list.filter((x) => x.outdated).map((x) => x.name), machines: list, ...(upSnap ? { upgrade: upSnap } : {}) });
+    }
+    if (p === "/api/update/dismiss" && method === "POST") {
+      window.__duomuDemoUpgrade = null;
+      pushAll();
+      return json({ ok: true });
+    }
+    if (p === "/api/update" && method === "POST") {
+      const ha = ensureDemoHA();
+      const mid = q.get("machine") || "";
+      const tag = q.get("tag") || ha.primary.latest || "v0.2.42";
+      const delayMs = Number(window.__duomuDemoUpdateDelayMs) || 220;
+      const dlMs = Number(window.__duomuDemoDownloadMs) || 40;
+      const ensureWave = () => {
+        const cur = window.__duomuDemoUpgrade;
+        const curSnap = demoUpgradeSnapshot();
+        if (!cur || cur.dismissed || (cur.target_version && cur.target_version !== tag) || curSnap?.all_done) {
+          const all = [
+            { id: "", name: ha.primary.name || "hub-primary", local: true, is_router: false, phase: 1, online: ha.primary.online !== false, version: ha.primary.version || "v0.2.41" },
+            ...(ha.machines || []).map((x) => ({ id: x.id, name: x.name, local: false, is_router: !!x.is_router, phase: x.is_router ? 3 : 2, online: !!x.online, version: x.version || "v0.2.41" })),
+          ];
+          window.__duomuDemoUpgrade = {
+            target_version: tag,
+            updated_at: new Date().toISOString(),
+            items: all.map((m) => ({
+              id: m.id,
+              name: m.name,
+              local: m.local,
+              is_router: m.is_router,
+              phase: m.phase,
+              from_version: m.version,
+              version: m.version,
+              status: !m.online ? "skipped" : (m.id === mid || demoOutdated(m.version, tag)) ? "waiting" : (!m.version ? "unknown" : "up_to_date"),
+              error: "",
+              error_code: "",
+            })),
+          };
+        }
+        return window.__duomuDemoUpgrade;
+      };
+      const wave = ensureWave();
+      const it = wave.items.find((x) => x.id === mid);
+      if (it) { it.status = "downloading"; it.error = ""; it.error_code = ""; wave.updated_at = new Date().toISOString(); }
+      pushAll();
+      if (dlMs > 0) await new Promise((r) => setTimeout(r, dlMs));
+      if (window.__duomuDemoUpdateFail && window.__duomuDemoUpdateFail.has(mid)) {
+        window.__duomuDemoUpdateFail.delete(mid);
+        if (it) { it.status = "failed"; it.error = "checksum mismatch"; wave.updated_at = new Date().toISOString(); }
+        pushAll();
+        return json({ error: "checksum mismatch" }, 502);
+      }
+      if (!mid) {
+        ha.primary.conn_state = "restarting";
+        if (it) { it.status = "restarting"; wave.updated_at = new Date().toISOString(); }
+        pushAll();
+        setTimeout(() => {
+          ha.primary.version = tag;
+          ha.primary.conn_state = "online";
+          if (it) { it.version = tag; it.status = "done"; wave.updated_at = new Date().toISOString(); }
+          pushAll();
+        }, delayMs);
+        return json({ ok: true, from: ha.primary.version || "v0.2.41", version: tag });
+      }
+      const m = ha.machines.find((x) => x.id === mid);
+      if (!m || !m.online) {
+        if (it) { it.status = "failed"; it.error = "machine offline"; it.error_code = "offline"; wave.updated_at = new Date().toISOString(); }
+        pushAll();
+        return json({ error: "machine offline" }, 503);
+      }
+      m.conn_state = "restarting";
+      if (it) { it.status = "restarting"; wave.updated_at = new Date().toISOString(); }
+      pushAll();
+      setTimeout(() => {
+        m.version = tag;
+        m.conn_state = "online";
+        if (it) { it.version = tag; it.status = "done"; wave.updated_at = new Date().toISOString(); }
+        pushAll();
+      }, delayMs);
+      return json({ ok: true, from: m.version, version: tag });
+    }
     if (p === "/api/local-app") return json({ url: "" });
     if (p === "/api/models") return json(models[q.get("kind")] || { models: [], efforts: [] });
     if (p === "/api/commands") {
@@ -4439,15 +4622,21 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
         pending_over_24h: 0,
       });
     }
-    if (p === "/api/devices") return json({
-      devices: [
-        { id: "macbook", kind: "machine", diagnostics: true, disk_scan: true, name: "macbook", os: "darwin/arm64", online: true, home: "/Users/alex", version: "v0.2.41", agents: ["claude", "codex"], cores: 8, workers_running: 2, workers_limit: 16, guard: "ok", created_at: ago(60 * 24 * 3), last_seen: ago(0) },
-        { id: "studio", kind: "machine", diagnostics: true, disk_scan: true, name: "studio", os: "darwin/arm64", online: false, home: "/Users/alex", version: "v0.2.41", agents: ["claude"], cores: 16, workers_running: 0, workers_limit: 32, guard: "ok", created_at: ago(60 * 24 * 9), last_seen: ago(60 * 26) },
-        { id: "iphone", kind: "browser", name: "iPhone · Safari", current: false, created_at: ago(60 * 24 * 3), last_seen: ago(12) },
-        { id: "chrome", kind: "browser", name: "Mac · Chrome", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
-      ],
-      hub: { name: "hub-primary", home: "/home/alex", herdr: true, version: "v0.2.41", agents: ["claude", "codex", "agy"], cores: 16, workers_running: 5, workers_limit: 32, guard: "ok" }, addresses: ["https://hub.example.com"], latest: new URLSearchParams(location.search).get("ha") === "update" ? "v0.2.42" : "v0.2.41",
-    });
+    if (p === "/api/devices") {
+      const ha = ensureDemoHA();
+      const latestVer = ha?.primary?.latest || (new URLSearchParams(location.search).get("ha") === "update" ? "v0.2.42" : "v0.2.41");
+      const macM = ha?.machines?.find((x) => x.id === "macbook");
+      const stuM = ha?.machines?.find((x) => x.id === "studio");
+      return json({
+        devices: [
+          { id: "macbook", kind: "machine", diagnostics: true, disk_scan: true, name: "macbook", os: "darwin/arm64", online: macM ? !!macM.online : true, conn_state: macM?.conn_state || "online", home: "/Users/alex", version: macM?.version || "v0.2.41", agents: ["claude", "codex"], cores: 8, workers_running: 2, workers_limit: 16, guard: "ok", created_at: ago(60 * 24 * 3), last_seen: ago(0) },
+          { id: "studio", kind: "machine", diagnostics: true, disk_scan: true, name: "studio", os: "darwin/arm64", online: stuM ? !!stuM.online : false, conn_state: stuM?.conn_state || "offline", home: "/Users/alex", version: stuM?.version || "v0.2.41", agents: ["claude"], cores: 16, workers_running: 0, workers_limit: 32, guard: "ok", created_at: ago(60 * 24 * 9), last_seen: ago(60 * 26) },
+          { id: "iphone", kind: "browser", name: "iPhone · Safari", current: false, created_at: ago(60 * 24 * 3), last_seen: ago(12) },
+          { id: "chrome", kind: "browser", name: "Mac · Chrome", current: true, created_at: ago(60 * 24 * 2), last_seen: ago(0) },
+        ],
+        hub: { name: "hub-primary", home: "/home/alex", herdr: true, conn_state: ha?.primary?.conn_state || "online", version: ha?.primary?.version || "v0.2.41", agents: ["claude", "codex", "agy"], cores: 16, workers_running: 5, workers_limit: 32, guard: "ok" }, addresses: ["https://hub.example.com"], latest: latestVer,
+      });
+    }
     if (p === "/api/pair/new") return json({ code: "DEMO2026", expires: new Date(Date.now() + 600000).toISOString(), kind: body.kind });
     if ((m = /^\/api\/panes\/([^/]+)\/ask$/.exec(p))) {
       const id = decodeURIComponent(m[1]), approval = approvals[id];
@@ -4643,7 +4832,12 @@ func List(ctx context.Context, db *sql.DB, userID int64, page, size int) ([]Orde
   const haParamInit = new URLSearchParams(location.search).get("ha") || "";
   if (haParamInit === "outage" || haParamInit === "outage-arbiter") {
     addEventListener("DOMContentLoaded", () => {
-      setTimeout(() => window.dispatchEvent(new CustomEvent("duomu:ha-outage", { detail: { active: true } })), 250);
+      // A hub can only go away once the page has connected to it and knows its standby.
+      const timer = setInterval(() => {
+        if (!streamOpened || localStorage.getItem("duomu.ha.lastSnapshot") === null) return;
+        clearInterval(timer);
+        window.dispatchEvent(new CustomEvent("duomu:ha-outage", { detail: { active: true } }));
+      }, 50);
     });
   }
 

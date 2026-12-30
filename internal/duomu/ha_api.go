@@ -26,6 +26,7 @@ func (s *Server) haRoutes(mux *http.ServeMux) {
 	// User/UI HA control plane (read allowed for authenticated users; mutations
 	// restricted to master or paired browser — rejects machine node tokens).
 	read("GET /api/ha/status", s.getHAStatus)
+	admin("POST /api/ha/router/verify", s.verifyHARouter)
 	admin("POST /api/ha/warm/probe", s.probeHAWarm)
 	admin("POST /api/ha/warm", s.addHAWarm)
 	admin("PUT /api/ha/warm/active", s.setHAWarmActive)
@@ -41,9 +42,13 @@ func (s *Server) haRoutes(mux *http.ServeMux) {
 	peer("GET "+haUploadsPath, s.haPeerUploads)
 	peer("GET /api/ha/health", s.haPeerHealth)
 	peer("GET /api/ha/sync/snapshot", s.haPeerSyncSnapshot)
-	peer("POST /api/ha/sync/push", s.haPeerSyncPush)
-	peer("POST /api/ha/promote", s.haPeerPromote)
-	peer("POST /api/ha/demote", s.haPeerDemote)
+	// A downgrade between the health probe and the command must fail closed.
+	// DB-only peers implement only POST and would silently ignore a new header.
+	peer("PUT /api/ha/sync/push", s.haPeerSyncPush)
+	peer("PUT /api/ha/promote", s.haPeerPromote)
+	peer("PUT /api/ha/demote", s.haPeerDemote)
+	peer("PUT /api/ha/policy", s.haPeerPolicy)
+	// Rollouts must still be able to revoke a legacy authorization.
 	peer("POST /api/ha/policy", s.haPeerPolicy)
 }
 
@@ -111,7 +116,7 @@ func (s *Server) ensureHA() *haManager {
 
 func writeHAError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, errHALeaseLocked), errors.Is(err, errHANeedCatchup), errors.Is(err, errHASwitchBusy),
+	case errors.Is(err, errHANotStandby), errors.Is(err, errHALeaseLocked), errors.Is(err, errHANeedCatchup), errors.Is(err, errHASwitchBusy),
 		errors.Is(err, errHAStaleConfig), errors.Is(err, errHAUncertainState), errors.Is(err, errHANoVerifiedSnap),
 		errors.Is(err, errHALeaseHeld), errors.Is(err, errHAOutOfBandReq), errors.Is(err, errHASnapMismatch):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
@@ -330,33 +335,46 @@ func (s *Server) haOutagePromote(w http.ResponseWriter, r *http.Request) {
 		Action          string `json:"action"`
 		OutOfBandFenced bool   `json:"out_of_band_fenced"`
 	}
-	_ = decodeOptional(w, r, &body)
+	if !decodeOptional(w, r, &body) {
+		return
+	}
 
-	// Confirm configured primary is actually unreachable before promoting to prevent split-brain.
-	if primaryURL := strings.TrimSpace(ha.opts.PrimaryURL); primaryURL != "" {
-		if probe, err := ha.ProbeStandby(r.Context(), primaryURL); err == nil && probe.Reachable && probe.Role == "primary" {
+	// Read the role and epoch together, before probing. Concurrent retries
+	// that both see standby will request the same transition.
+	ha.mu.RLock()
+	lease := ha.cfg.Lease
+	adv := ha.opts.AdvertiseURL
+	standby := ha.role == "standby"
+	writable := ha.acceptsBusinessWritesLocked()
+	ha.mu.RUnlock()
+	if !standby && !writable {
+		writeHAError(w, errHANotStandby)
+		return
+	}
+	if standby {
+		// Confirm configured primary is actually unreachable before promoting to prevent split-brain.
+		if primaryURL := strings.TrimSpace(ha.opts.PrimaryURL); primaryURL != "" {
+			if probe, err := ha.ProbeStandby(r.Context(), primaryURL); err == nil && probe.Reachable && probe.Role == "primary" {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": "primary hub is still reachable as primary; use normal failover from primary",
+					"code":  "primary_still_alive",
+				})
+				return
+			}
+		}
+		if strings.TrimSpace(ha.opts.LeaseURL) == "" && !body.OutOfBandFenced {
 			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": "primary hub is still reachable as primary; use normal failover from primary",
-				"code":  "primary_still_alive",
+				"error": errHAOutOfBandReq.Error(),
+				"code":  "out_of_band_isolation_required",
 			})
 			return
 		}
-	}
-	if strings.TrimSpace(ha.opts.LeaseURL) == "" && !body.OutOfBandFenced {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": errHAOutOfBandReq.Error(),
-			"code":  "out_of_band_isolation_required",
-		})
-		return
-	}
-	ha.mu.RLock()
-	nextEpoch := ha.cfg.Lease.Epoch + 1
-	adv := ha.opts.AdvertiseURL
-	ha.mu.RUnlock()
-	lease, err := ha.PromoteLocalWithExpect(nextEpoch, "outage-promote", ha.primaryName(), adv, "", 0)
-	if err != nil {
-		writeHAError(w, err)
-		return
+		var err error
+		lease, err = ha.PromoteLocalWithExpect(lease.Epoch+1, "outage-promote", ha.primaryName(), adv, "", 0)
+		if err != nil {
+			writeHAError(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
@@ -376,7 +394,9 @@ func (s *Server) haPeerHealth(w http.ResponseWriter, r *http.Request) {
 	holder := ha.cfg.Lease.Holder
 	lastSync := ha.standbySyncAt
 	uploads := ha.uploadStatus
+	router := ha.routerStatusLocked()
 	syncBytes := ha.standbySyncBytes
+	snapshotOwner := ha.kbSnapshotOwnerLocked()
 	snapSHA := ha.standbySnapSHA
 	snapSeq := ha.standbySyncSeq
 	snapEpoch := ha.standbySnapEpoch
@@ -385,7 +405,8 @@ func (s *Server) haPeerHealth(w http.ResponseWriter, r *http.Request) {
 	policyVer := ha.policyVersion
 	ha.mu.RUnlock()
 
-	synced := !lastSync.IsZero() && snapSHA != "" && (epoch == 0 || snapEpoch >= epoch)
+	synced := !lastSync.IsZero() && snapSHA != "" && (epoch == 0 || snapEpoch >= epoch) &&
+		(role != "standby" || router.Verified)
 	lagSec := -1
 	if synced {
 		lagSec = max(0, int(ha.now().Sub(lastSync).Seconds()))
@@ -412,8 +433,10 @@ func (s *Server) haPeerHealth(w http.ResponseWriter, r *http.Request) {
 		"sync_lag_sec":    lagSec,
 		"last_sync_at":    lastSync,
 		"snap_sha256":     snapSHA,
+		"kb_owner":        snapshotOwner,
 		"snap_seq":        snapSeq,
 		"uploads":         uploads,
+		"router":          router,
 		"db_bytes":        syncBytes,
 		"connected_nodes": connectedNodes,
 		"total_nodes":     totalNodes,
@@ -425,6 +448,11 @@ func (s *Server) haPeerHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) haPeerSyncSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get(haRouterCapabilityHeader) != haRouterCapability {
+		writeHAError(w, errHARouterUpgrade)
+		return
+	}
+	w.Header().Set(haRouterCapabilityHeader, haRouterCapability)
 	ha := s.ensureHA()
 	haveEpoch, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-Duomu-HA-Have-Epoch")), 10, 64)
 	snap, notModified, err := ha.buildVersionedDBSnapshotFile(r.Context(), r.Header.Get("If-None-Match"), haveEpoch)
@@ -558,7 +586,10 @@ func (s *Server) haPeerSyncPush(w http.ResponseWriter, r *http.Request) {
 		pVer, _ := strconv.ParseUint(rawVer, 10, 64)
 		elig := strings.TrimSpace(r.Header.Get("X-Duomu-HA-Auto-Eligible")) == "1"
 		grace, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get("X-Duomu-HA-Grace-Min")))
-		_ = ha.ApplyStandbyPolicy(pVer, elig, grace)
+		if err := ha.ApplyStandbyPolicy(pVer, elig, grace); err != nil {
+			writeHAError(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size_bytes": n, "sync_lag_sec": 0})
 }
@@ -572,7 +603,9 @@ func (s *Server) haPeerPromote(w http.ResponseWriter, r *http.Request) {
 		ExpectedSnapSHA string `json:"expected_snap_sha"`
 		ExpectedSnapSeq uint64 `json:"expected_snap_seq"`
 	}
-	_ = decode(w, r, &body)
+	if !decode(w, r, &body) {
+		return
+	}
 	ha := s.ensureHA()
 	lease, err := ha.PromoteLocalWithExpect(body.Epoch, body.Action, body.Holder, body.HolderURL, body.ExpectedSnapSHA, body.ExpectedSnapSeq)
 	if err != nil {
@@ -592,6 +625,10 @@ func (s *Server) haPeerPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ha := s.ensureHA()
+	if body.AutoEligible && r.Method != http.MethodPut {
+		writeHAError(w, errHARouterUpgrade)
+		return
+	}
 	if err := ha.ApplyStandbyPolicy(body.PolicyVersion, body.AutoEligible, body.GraceMin); err != nil {
 		writeHAError(w, err)
 		return
@@ -605,7 +642,9 @@ func (s *Server) haPeerDemote(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 		Holder string `json:"holder"`
 	}
-	_ = decode(w, r, &body)
+	if !decode(w, r, &body) {
+		return
+	}
 	ha := s.ensureHA()
 	lease, err := ha.DemoteLocal(body.Epoch, body.Action, body.Holder)
 	if err != nil {

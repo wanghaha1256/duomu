@@ -10,6 +10,17 @@
 #prefs-body .pref .seg[data-pref="dockBadge"] { height: max(32px, var(--seg-h)); }
 #prefs-body .pref .seg[data-pref="dockBadge"] button { height: calc(max(32px, var(--seg-h)) - 4px); }
 
+/* Stands in for the first card of #settings-form: a label line over a control. */
+.set-sec[aria-busy="true"] header .spinner { width: 16px; height: 16px; }
+.skel-field { display: grid; gap: 6px; }
+.skel-field > .skel-line { width: 48px; margin-block: 3px; }
+.skel-field > .skel-box { width: 100%; height: var(--input-h); border-radius: calc(8px * var(--round)); }
+.skel-field:last-child > .skel-box { width: 68px; }
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  .set-grid.skel-grid { grid-template-columns: minmax(0, 1fr); }
+  .skel-field > .skel-box, .skel-field:last-child > .skel-box { width: 100%; height: 44px; }
+}
+
 .shortcut-board { container: shortcuts / inline-size; }
 .shortcut-platform { width: fit-content; margin-bottom: 14px; }
 .shortcut-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
@@ -39,7 +50,7 @@
     .shortcut-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 }
-@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+@media (max-width: 599.98px), (pointer: coarse) {
   #settings-tabs a, .shortcut-platform button, #shortcuts-dialog .sheet-head .icon-btn {
     min-height: 44px; min-width: 44px;
   }
@@ -48,8 +59,12 @@
   #prefs-body .pref .seg button { flex: 1; min-height: 44px; }
   #prefs-body .pref .seg[data-pref="dockBadge"] button { flex: 1 1 auto; height: auto; min-height: 44px; }
   .shortcut-platform { height: auto; }
+}
+@media (max-width: 599.98px), (max-height: 500px) and (pointer: coarse) {
   #shortcuts-dialog { width: 100vw; }
   #shortcuts-dialog .sheet-body { padding-inline: 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  #settings-tabs { overflow-x: auto; scrollbar-width: none; }
+  #settings-tabs a { flex: none; white-space: nowrap; }
 }
 @container shortcuts (max-width: 350px) {
   .shortcut-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }

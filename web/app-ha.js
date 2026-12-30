@@ -4,6 +4,7 @@ duomuApp.register(function* (shared) {
     get haStatus() { return haStatus; },
     get loadHAStatus() { return loadHAStatus; },
     get renderHaCardHTML() { return renderHaCardHTML; },
+    get renderHaPopover() { return renderHaPopover; },
     get openHaPopover() { return openHaPopover; },
     get closeHaPopover() { return closeHaPopover; },
     get syncHaFooterStatus() { return syncHaFooterStatus; },
@@ -23,7 +24,11 @@ duomuApp.register(function* (shared) {
   let popOpen = false;
   let lastPopTrigger = null;
   let popRestoreBodyAction = false;
+  const haSheetMQ = typeof matchMedia === "function"
+    ? matchMedia("(max-width: 760px), (max-height: 500px) and (pointer: coarse)")
+    : { matches: false };
   let probingHealth = false;
+  let verifyingRouter = false;
   let coldSnapping = false;
   let bannerDismissed = false;
   let outageActive = false;
@@ -214,18 +219,39 @@ duomuApp.register(function* (shared) {
       || !!document.activeElement?.closest?.("#ha-warm-form");
   }
 
+  function isValidHAStatus(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    if (data.error) return false;
+    if (data.mode !== "single" && data.mode !== "ha") return false;
+    if (data.role !== "primary" && data.role !== "standby" && data.role !== "fenced") return false;
+    if (!data.primary || typeof data.primary !== "object" || Array.isArray(data.primary)) return false;
+    return true;
+  }
+
   async function loadHAStatus(opts = {}) {
-    if (haFetchInFlight && !opts.force) return haFetchInFlight;
+    if (haFetchInFlight && !opts.force && !opts.throwOnError) return haFetchInFlight;
     const qs = opts.refresh ? "?refresh=1" : "";
     const req = (0, shared.api)("/api/ha/status" + qs).then((data) => {
+      if (!isValidHAStatus(data)) {
+        if (opts.throwOnError) {
+          const msg = (data && typeof data === "object" && !Array.isArray(data) && typeof data.error === "string" && data.error.trim())
+            ? data.error.trim()
+            : "";
+          throw Object.assign(new Error(msg || "invalid HA status"), msg ? { data } : {});
+        }
+        return haStatus;
+      }
       haStatus = data;
       writeCachedHA(data);
       syncHaUI();
       return data;
-    }).catch(() => haStatus).finally(() => {
+    }).catch((err) => {
+      if (opts.throwOnError) throw err;
+      return haStatus;
+    }).finally(() => {
       if (haFetchInFlight === req) haFetchInFlight = null;
     });
-    haFetchInFlight = req;
+    if (!opts.throwOnError) haFetchInFlight = req;
     return req;
   }
 
@@ -379,6 +405,61 @@ duomuApp.register(function* (shared) {
     return `<select id="ha-cold-select" data-pick="compact" data-title="${esc(t("ha.coldPickTitle"))}" aria-label="${esc(t("ha.coldRowTitle"))}" ${isSwitching ? "disabled" : ""}>${opts}</select>`;
   }
 
+  function canVerifyRouter(st) {
+    return st?.role === "primary" && !isWarmLocked(st) && !st.lease?.fenced && st.router?.read_only;
+  }
+
+  async function verifyRouter() {
+    if (verifyingRouter || !canVerifyRouter(haStatus)) return;
+    verifyingRouter = true;
+    syncHaUI();
+    const verify = body => (0, shared.api)("/api/ha/router/verify", { method: "POST", body });
+    try {
+      let result;
+      try {
+        result = await verify({});
+      } catch (err) {
+        const archive = err.status === 409 && err.data?.archive;
+        if (!archive) throw err;
+        const ok = await (0, shared.ask)({
+          title: t("ha.archiveTitle"), text: t("ha.archiveText", { path: archive }),
+          ok: t("ha.archiveOK"), warn: true,
+        });
+        if (!ok) return;
+        result = await verify({ confirm_archive: archive });
+      }
+      applyHAStatus(result.status);
+      (0, shared.toast)(t("ha.routerRestored"));
+    } catch (err) {
+      (0, shared.toast)(err.message, "attn");
+      await loadHAStatus({ force: true });
+    } finally {
+      verifyingRouter = false;
+      syncHaUI();
+    }
+  }
+
+  function renderRouterStatus(router) {
+    if (!router || typeof router.supported !== "boolean") return "";
+    const parts = ["Router"];
+    if (router.read_only) parts.push(t("ha.routerReadOnly"));
+    if (!router.supported) {
+      parts.push(t("ha.routerUnsupported"));
+    } else {
+      parts.push(router.verified ? t("ha.routerVerified") : t("ha.routerUnverified"));
+      if (router.epoch > 0 && router.seq > 0) {
+        parts.push(t("ha.routerGeneration", { epoch: router.epoch, seq: router.seq }));
+      }
+      if (Number.isInteger(router.files) && router.files >= 0) parts.push(t("ha.routerFiles", { n: router.files }));
+      parts.push(Number.isFinite(router.lag_sec) && router.lag_sec >= 0
+        ? t("ha.routerLag", { sec: router.lag_sec })
+        : t("ha.routerLagUnknown"));
+    }
+    if (router.error) parts.push(router.error);
+    const warn = router.read_only || !router.supported || !router.verified || router.error;
+    return `<div class="ha-subline ha-kv ha-router-status${warn ? " attn" : ""}">${esc(parts.join(" · "))}</div>`;
+  }
+
   function renderHaCardHTML(devResp) {
     const st = effectiveStatus(devResp);
     const warm = activeWarmOf(st);
@@ -464,6 +545,8 @@ duomuApp.register(function* (shared) {
             <div>
               <div class="meta"><b>${esc(pName)}</b><span class="tag">${esc(primaryRole)}</span></div>
               <div class="text mono">${esc(pHost)}</div>
+              ${st.mode !== "single" || warm || st.router?.read_only || st.router?.error ? renderRouterStatus(st.router) : ""}
+              ${canVerifyRouter(st) ? `<button type="button" class="btn small" data-ha-act="verify-router"${verifyingRouter ? ' disabled aria-busy="true"' : ""}>${esc(verifyingRouter ? t("ha.checking") : t("ha.verifyRouter"))}</button>` : ""}
             </div>
             <div class="ha-node-end">${primaryRight}</div>
           </li>
@@ -474,6 +557,7 @@ duomuApp.register(function* (shared) {
           <div class="pl">
             <b>${esc(t("ha.warmTitle"))}</b>
             ${warmSubline}
+            ${renderRouterStatus(warm?.router)}
           </div>
           <div class="ha-pref-val">
             <div class="ha-pick-wrap">
@@ -534,14 +618,49 @@ duomuApp.register(function* (shared) {
       </div>`;
   }
 
+  function syncHaPopDialogMode(pop, scrim) {
+    if (!pop) return;
+    if (!popOpen) {
+      if (pop.open && typeof pop.close === "function") pop.close();
+      pop.hidden = true;
+      if (scrim) scrim.hidden = true;
+      return;
+    }
+    pop.hidden = false;
+    const wantModal = Boolean(haSheetMQ.matches);
+    const isDialog = pop.tagName === "DIALOG" && typeof pop.showModal === "function";
+    if (!isDialog) {
+      if (scrim) scrim.hidden = false;
+      return;
+    }
+    let isModal = false;
+    try { isModal = pop.open && pop.matches(":modal"); } catch {}
+    if (wantModal) {
+      if (scrim) scrim.hidden = true;
+      if (pop.open && !isModal) pop.close();
+      if (!pop.open) pop.showModal();
+    } else {
+      if (scrim) scrim.hidden = false;
+      const beforeShow = document.activeElement;
+      const restoreOutsideFocus = beforeShow && beforeShow !== document.body && !pop.contains(beforeShow);
+      if (pop.open && isModal) pop.close();
+      if (!pop.open && typeof pop.show === "function") {
+        pop.show();
+        // Keep desktop keyboard focus on the opener (e.g. #nav-devices) so Enter toggles cleanly, matching main.
+        if (restoreOutsideFocus && document.activeElement !== beforeShow && beforeShow.isConnected) {
+          try { beforeShow.focus({ preventScroll: true }); } catch {}
+        }
+      }
+    }
+  }
+
   // ───────────────────────────── Bottom-Left 3-Section Connection Popover
   function renderHaPopover() {
     const pop = (0, shared.$)("#ha-pop");
     const scrim = (0, shared.$)("#ha-pop-scrim");
     if (!pop || !scrim) return;
     if (!popOpen) {
-      pop.hidden = true;
-      scrim.hidden = true;
+      syncHaPopDialogMode(pop, scrim);
       return;
     }
 
@@ -550,8 +669,7 @@ duomuApp.register(function* (shared) {
     const prevAct = wasInPop ? prevFocus.dataset?.haAct : null;
     const prevId = wasInPop ? prevFocus.id : null;
 
-    pop.hidden = false;
-    scrim.hidden = false;
+    syncHaPopDialogMode(pop, scrim);
 
     const st = effectiveStatus();
     const warm = activeWarmOf(st);
@@ -562,35 +680,62 @@ duomuApp.register(function* (shared) {
     const isStandby = st.sys === "standby";
     const isLagging = st.sys === "lagging";
     const machines = st.machines || [];
-    const on = machines.filter((m) => m.online).length;
-    const total = machines.length;
+    const sseMachines = Array.isArray(shared.state?.machines) ? shared.state.machines : [];
+    const sseById = new Map(sseMachines.map((m) => [m.local ? "" : String(m.id || ""), m]));
+    const connModel = globalThis.duomuConnState;
+    const connSum = typeof shared.getFleetConnSummary === "function" ? shared.getFleetConnSummary(st) : null;
+    const on = connSum ? connSum.activeTotal : (machines.filter((m) => m.online).length + (st.primary?.online !== false ? 1 : 0));
+    const total = connSum ? connSum.total : (machines.length + 1);
+    const ratioText = connSum ? connSum.popoverRatioText : t("haPop.onlineRatio", { on, total });
     const pName = st.primary?.name || "hub";
     const pHost = st.primary?.host || hostOfUrl(st.primary?.url || location.origin);
     const pMs = st.primary?.latency_ms || 1;
+    const pLive = sseById.get("");
+    const pBaseFallback = {
+      online: st.primary?.online !== false && shared.state?.ok !== false,
+      conn_state: st.primary?.conn_state || pLive?.conn_state || "",
+    };
+    const pConnState = typeof shared.getMachineConnState === "function"
+      ? shared.getMachineConnState("", pBaseFallback)
+      : (connModel ? connModel.normalizeConnState(pBaseFallback) : (pBaseFallback.online ? "online" : "offline"));
+    const pRollout = shared.isFleetRolloutActive?.() ? shared.getActiveRolloutItem?.("") : null;
 
     // Section 1: Primary Hub
-    const pDot = isSwitching ? (st.failover?.action === "failback" ? "working" : "offline") : "online";
+    let pDot = isSwitching ? (st.failover?.action === "failback" ? "working" : "offline") : "online";
+    if (!isSwitching && !isStandby) {
+      if (pRollout?.status === "failed") pDot = "bad";
+      else if (pRollout?.status === "done") pDot = "online";
+      else pDot = shared.connDotClass ? shared.connDotClass(pConnState, "online") : "online";
+    }
     const pRole = !showStandbySec ? t("ha.singleMode") : isStandby ? t("ha.roleRecovered") : t("ha.rolePrimary");
-    const pRight = isSwitching
-      ? (st.failover?.action === "failback" ? t("ha.pillSwitching", { n: st.failover?.step || 1 }) : t("ha.statusFenced"))
-      : isStandby ? t("ha.statusPrimaryStandby", { ms: pMs }) : t("ha.statusOnline", { ms: pMs });
-    const pRightCls = isSwitching ? (st.failover?.action === "failback" ? "info" : "") : isStandby ? "" : "ok";
+    const pRightHTML = isSwitching
+      ? esc(st.failover?.action === "failback" ? t("ha.pillSwitching", { n: st.failover?.step || 1 }) : t("ha.statusFenced"))
+      : isStandby
+        ? esc(t("ha.statusPrimaryStandby", { ms: pMs }))
+        : typeof shared.renderConnRightHTML === "function"
+          ? shared.renderConnRightHTML("", pConnState, pMs, true)
+          : esc(`${pMs}ms`);
+    const pRightCls = isSwitching ? (st.failover?.action === "failback" ? "info" : "") : "";
+    const pErrHTML = !isSwitching && !isStandby && typeof shared.renderConnSubErrorHTML === "function"
+      ? shared.renderConnSubErrorHTML("", true)
+      : "";
 
     const primarySec = `
       <div class="ha-pop-sec" id="ha-pop-sec-primary">
         <div class="ha-pop-sec-head">
           <span>${esc(t("haPop.secPrimary"))}</span>
-          ${total > 0 ? `<span class="ha-pop-sec-meta">${esc(t("haPop.onlineRatio", { on, total }))}</span>` : ""}
+          ${total > 0 ? `<span class="ha-pop-sec-meta" data-pop-ratio data-conn-cat="${esc(connSum?.category || "online")}" data-conn-transit="${connSum?.transit || 0}">${esc(ratioText)}</span>` : ""}
         </div>
-        <div class="ha-pop-hub-row">
+        <div class="ha-pop-hub-row" data-pop-primary>
           <div class="ha-pop-hub-l">
             <span class="dot ${pDot}"></span>
             <div class="ha-pop-hub-text">
               <div class="ha-pop-hub-title"><b>${esc(pName)}</b><span class="tag">${esc(pRole)}</span></div>
               <small class="mono">${esc(pHost)}</small>
+              ${pErrHTML}
             </div>
           </div>
-          <span class="ha-pop-hub-r ${pRightCls}">${esc(pRight)}</span>
+          <span class="ha-pop-hub-r${pRightCls ? " " + pRightCls : ""}">${pRightHTML}</span>
         </div>
       </div>`;
 
@@ -601,7 +746,11 @@ duomuApp.register(function* (shared) {
       const graceMeta = warm ? (graceMin === 0 ? t("ha.graceManual") : t("ha.graceShortAuto", { min: graceMin })) : "";
       let warmRow = "";
       if (warm) {
-        const wDot = isSwitching ? (st.failover?.action === "failback" ? "offline" : "working") : !warm.reachable ? "bad" : isLagging ? "attn" : "online";
+        const wRi = shared.isFleetRolloutActive?.() ? shared.getActiveRolloutItem?.(warm.id) : null;
+        const wUpd = Boolean(wRi && wRi.status !== "up_to_date" && wRi.status !== "skipped");
+        const wDot = wUpd
+          ? (wRi.status === "failed" ? "bad" : wRi.status === "done" ? "online" : (shared.connDotClass?.(wRi.status, "online") || "online"))
+          : (isSwitching ? (st.failover?.action === "failback" ? "offline" : "working") : !warm.reachable ? "bad" : isLagging ? "attn" : "online");
         const wRole = isStandby ? t("ha.roleActive") : t("ha.roleStandby");
         const wUnsynced = warm.synced === false || (warm.sync_lag_sec ?? 0) < 0;
         const wSub = isSwitching
@@ -611,10 +760,12 @@ duomuApp.register(function* (shared) {
           : wUnsynced ? t("ha.statusUnsyncedNoMs")
           : isLagging ? t("ha.statusSyncLagNoMs", { sec: warm.sync_lag_sec || 0 })
           : t("ha.statusSyncOkNoMs", { sec: warm.sync_lag_sec || 0 });
-        const wRight = isSwitching ? "" : warm.reachable && warm.latency_ms > 0 ? `${warm.latency_ms}ms` : t("ha.statusUnreachable");
-        const wRightCls = !warm.reachable ? "bad" : isLagging ? "attn" : isStandby ? "ok" : "";
+        const wRightHTML = wUpd && typeof shared.renderConnRightHTML === "function"
+          ? shared.renderConnRightHTML(warm.id, wRi.status === "restarting" ? "restarting" : (warm.reachable ? "online" : "offline"), warm.latency_ms, false)
+          : (isSwitching ? "" : esc(warm.reachable && warm.latency_ms > 0 ? `${warm.latency_ms}ms` : t("ha.statusUnreachable")));
+        const wRightCls = wUpd ? "" : (!warm.reachable ? "bad" : isLagging ? "attn" : isStandby ? "ok" : "");
         warmRow = `
-          <div class="ha-pop-hub-row" id="ha-pop-warm-row">
+          <div class="ha-pop-hub-row" id="ha-pop-warm-row" data-pop-warm="${esc(warm.id)}">
             <div class="ha-pop-hub-l">
               <span class="dot ${wDot}"></span>
               <div class="ha-pop-hub-text">
@@ -622,7 +773,7 @@ duomuApp.register(function* (shared) {
                 <small class="${!warm.reachable ? "bad" : isLagging ? "attn" : ""}">${esc(wSub)}</small>
               </div>
             </div>
-            ${wRight ? `<span class="ha-pop-hub-r ${wRightCls}">${esc(wRight)}</span>` : ""}
+            ${wRightHTML ? `<span class="ha-pop-hub-r ${wRightCls}">${wRightHTML}</span>` : ""}
           </div>`;
       }
 
@@ -675,11 +826,34 @@ duomuApp.register(function* (shared) {
 
     // Section 3: Connected Working Machines Real-Time Latency (strictly working machines, never standby VPS)
     const machineRows = machines.length
-      ? `<ul class="ha-pop-machines">${machines.map((m) => `
-          <li class="ha-pop-m-row${m.online ? "" : " off"}" data-pop-machine="${esc(m.id)}">
-            <span class="ha-pop-m-l"><span class="dot ${m.online ? "online" : "offline"}"></span><span class="ha-pop-m-name">${esc(m.name)}</span></span>
-            <span class="ha-pop-m-ms">${esc(m.online ? (m.latency_ms > 0 ? `${m.latency_ms}ms` : t("dev.online")) : t("dev.offline"))}</span>
-          </li>`).join("")}</ul>`
+      ? `<ul class="ha-pop-machines">${machines.map((m) => {
+          const sse = sseById.get(String(m.id || ""));
+          const mFallback = {
+            online: sse ? Boolean(sse.online) : Boolean(m.online),
+            conn_state: sse?.conn_state || m.conn_state || "",
+          };
+          const mConn = typeof shared.getMachineConnState === "function"
+            ? shared.getMachineConnState(m.id, mFallback)
+            : (connModel ? connModel.normalizeConnState(mFallback) : (m.online ? "online" : "offline"));
+          const ri = shared.isFleetRolloutActive?.() ? shared.getActiveRolloutItem?.(m.id) : null;
+          let mDot = shared.connDotClass ? shared.connDotClass(mConn, m.online ? "online" : "offline") : (m.online ? "online" : "offline");
+          if (ri?.status === "failed") mDot = "bad";
+          else if (ri?.status === "done") mDot = "online";
+          const mOff = mConn === "offline";
+          const mRight = typeof shared.renderConnRightHTML === "function"
+            ? shared.renderConnRightHTML(m.id, mConn, m.latency_ms, false)
+            : esc(m.online ? (m.latency_ms > 0 ? `${m.latency_ms}ms` : t("dev.online")) : t("dev.offline"));
+          const mErrHTML = typeof shared.renderConnSubErrorHTML === "function"
+            ? shared.renderConnSubErrorHTML(m.id, false)
+            : "";
+          const routerTag = m.is_router ? `<span class="ha-pop-m-name-tag">${esc(t("ha.roleRouter"))}</span>` : "";
+          return `
+          <li class="ha-pop-m-row${mOff ? " off" : ""}${mErrHTML ? " has-err" : ""}" data-pop-machine="${esc(m.id)}" data-conn-state="${esc(mConn)}">
+            <span class="ha-pop-m-l"><span class="dot ${mDot}"></span><span class="ha-pop-m-name">${esc(m.name)}</span>${routerTag}</span>
+            <span class="ha-pop-m-ms">${mRight}</span>
+            ${mErrHTML}
+          </li>`;
+        }).join("")}</ul>`
       : `<div class="ha-pop-empty">${esc(t("haPop.noMachines"))}</div>`;
 
     const machinesSec = `
@@ -692,11 +866,18 @@ duomuApp.register(function* (shared) {
     const bodyEl = (0, shared.$)("#ha-pop-body");
     if (bodyEl) bodyEl.innerHTML = primarySec + standbySec + machinesSec;
 
-    const verEl = (0, shared.$)("#ha-pop-ver");
+    const footEl = (0, shared.$)("#ha-pop-foot");
     const hasUpdate = !(0, shared.$)("#update-note")?.hidden;
-    if (verEl) {
-      const verText = st.primary?.version || shared.lastDevices?.hub?.version || "";
-      verEl.innerHTML = `<span>${esc(verText)}</span>${hasUpdate ? `<button type="button" class="ha-pop-ver-new" data-ha-act="pop-goto-machines">${esc(t("side.updateNote"))}</button>` : ""}`;
+    if (footEl && typeof shared.renderHaPopFooterHTML === "function") {
+      const footView = shared.renderHaPopFooterHTML(st, hasUpdate);
+      footEl.classList.toggle("is-progress", Boolean(footView.progress));
+      footEl.innerHTML = footView.html;
+    } else {
+      const verEl = (0, shared.$)("#ha-pop-ver");
+      if (verEl) {
+        const verText = st.primary?.version || shared.lastDevices?.hub?.version || "";
+        verEl.innerHTML = `<span>${esc(verText)}</span>${hasUpdate ? `<button type="button" class="ha-pop-ver-new" data-ha-act="pop-goto-machines">${esc(t("side.updateNote"))}</button>` : ""}`;
+      }
     }
 
     // Focus preservation (R1 P2-2): never steal keyboard focus if user Tabbed to another live control inside #ha-pop
@@ -753,14 +934,43 @@ duomuApp.register(function* (shared) {
     popRestoreBodyAction = false;
     const pop = (0, shared.$)("#ha-pop");
     const scrim = (0, shared.$)("#ha-pop-scrim");
-    if (pop) pop.hidden = true;
-    if (scrim) scrim.hidden = true;
+    syncHaPopDialogMode(pop, scrim);
     if (typeof shared.untrackOverlay === "function" && pop) shared.untrackOverlay(pop);
     syncHaFooterStatus();
     if (restoreFocus && lastPopTrigger) {
       try { lastPopTrigger.focus({ preventScroll: true }); } catch {}
     }
   }
+
+  const haPopEl = (0, shared.$)("#ha-pop");
+  if (haPopEl) {
+    let popBackdropDown = false;
+    haPopEl.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      closeHaPopover(true);
+    });
+    haPopEl.addEventListener("pointerdown", (e) => {
+      if (!haSheetMQ.matches || e.target !== haPopEl) { popBackdropDown = false; return; }
+      const r = haPopEl.getBoundingClientRect();
+      popBackdropDown = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    });
+    haPopEl.addEventListener("click", (e) => {
+      if (!haSheetMQ.matches || e.target !== haPopEl) return;
+      const r = haPopEl.getBoundingClientRect();
+      const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      if (outside && (popBackdropDown || e.detail === 0)) closeHaPopover(true);
+      popBackdropDown = false;
+    });
+    haPopEl.addEventListener("close", () => {
+      // Dialog "close" fires asynchronously after pop.close(); during a breakpoint
+      // modal <-> non-modal switch the dialog is already re-opened synchronously.
+      if (popOpen && !haPopEl.open) closeHaPopover(true);
+    });
+  }
+  haSheetMQ.addEventListener?.("change", () => {
+    if (!popOpen) return;
+    syncHaPopDialogMode((0, shared.$)("#ha-pop"), (0, shared.$)("#ha-pop-scrim"));
+  });
 
   // ───────────────────────────── Footer Status & Top Alert Bar
   function syncHaFooterStatus() {
@@ -772,10 +982,14 @@ duomuApp.register(function* (shared) {
     anchor.setAttribute("aria-haspopup", "dialog");
     anchor.setAttribute("aria-expanded", String(popOpen));
     anchor.classList.toggle("active", popOpen || shared.view === "devices");
-    anchor.classList.remove("is-attn", "is-bad", "is-info");
+    anchor.classList.remove("is-bad", "is-info");
 
     const st = haStatus;
-    if (!st || st.mode === "single" || st.sys === "healthy" || st.sys === "single") return;
+    if (!st || st.mode === "single" || st.sys === "healthy" || st.sys === "single") {
+      if (typeof shared.syncConnUpdateFooterUI === "function") shared.syncConnUpdateFooterUI();
+      return;
+    }
+    anchor.classList.remove("is-attn");
 
     const machines = st.machines || [];
     const on = machines.filter((m) => m.online).length;
@@ -807,9 +1021,23 @@ duomuApp.register(function* (shared) {
   }
 
   function renderHaTopAlert() {
+    const st = haStatus;
+    const alert = (0, shared.$)("#ha-router-alert");
+    if (alert) {
+      alert.hidden = !canVerifyRouter(st);
+      alert.innerHTML = alert.hidden ? "" : `<div class="ha-ta-row warn">
+        <span class="ha-ta-ico">${ico("triangle-alert")}</span>
+        <div class="ha-ta-main">
+          <span class="ha-ta-title">${esc(t("ha.routerAlert"))}</span>
+          ${st.router.error ? `<span class="ha-ta-reason">${esc(st.router.error)}</span>` : ""}
+        </div>
+        <div class="ha-ta-acts">
+          <button type="button" class="btn small" data-ha-act="pop-goto-connect">${esc(t("haBanner.gotoConnect"))}</button>
+        </div>
+      </div>`;
+    }
     const slot = (0, shared.$)("#dev-top-alert");
     if (!slot) return;
-    const st = haStatus;
     const warm = activeWarmOf(st);
     if (!st || !warm || bannerDismissed || st.sys === "healthy" || st.sys === "single") {
       slot.innerHTML = "";
@@ -1081,6 +1309,31 @@ duomuApp.register(function* (shared) {
     }
   }
 
+  function classifyWarmSaveError(err) {
+    const msg = String(err?.message || "").trim();
+    const code = String(err?.code || err?.data?.code || "").trim();
+    if (code === "ha_fenced" || /\bfenced\b/i.test(msg)) {
+      return t("ha.warmSaveErrFenced");
+    }
+    if (code === "ha_peer_auth" || /standby peer authentication|HA peer token|peer token/i.test(msg)) {
+      return t("ha.warmSaveErrAuth");
+    }
+    if (/must use https:\/\/|plaintext http:\/\//i.test(msg)) {
+      return t("ha.warmSaveErrHttps");
+    }
+    if (code === "ha_lease_unavailable" || /exclusive HA lease arbiter|lease arbiter|arbiter unavailable/i.test(msg)) {
+      return t("ha.warmSaveErrArbiter");
+    }
+    if (err?.status === 409) {
+      if (/changed concurrently|stale/i.test(msg)) return t("ha.warmSaveErrStale");
+      if (/holds active lease|fail back/i.test(msg)) return t("ha.warmSaveErrLeaseLocked");
+      if (msg) return t("ha.warmSaveErrOther", { err: msg });
+      return t("ha.warmSaveErrConflict");
+    }
+    if (msg) return t("ha.warmSaveErrOther", { err: msg });
+    return t("ha.warmSaveFailed");
+  }
+
   async function submitWarmForm() {
     const st = effectiveStatus();
     const name = String(warmForm.name || "").trim();
@@ -1120,10 +1373,16 @@ duomuApp.register(function* (shared) {
       if (isEdit) (0, shared.toast)(t("ha.warmUpdatedToast", { name }));
       else (0, shared.toast)(t("ha.warmSavedToast", { name, ms: res.standby?.latency_ms || 1 }));
     } catch (err) {
-      warmForm.probeState = "fail";
-      warmForm.probeUrl = parsed.cleanUrl;
-      rerenderHaCardInPlace();
-      (0, shared.toast)(t("ha.warmProbeBlockSave"), "attn");
+      if (err?.status === 401) return;
+      const isProbeFail = err?.status === 422 || err?.data?.reachable === false;
+      if (isProbeFail) {
+        warmForm.probeState = "fail";
+        warmForm.probeUrl = parsed.cleanUrl;
+        rerenderHaCardInPlace();
+        (0, shared.toast)(t("ha.warmProbeBlockSave"), "attn");
+      } else {
+        (0, shared.toast)(classifyWarmSaveError(err), "attn");
+      }
     } finally {
       if (btn && btn.isConnected) { btn.disabled = false; btn.removeAttribute("aria-busy"); }
     }
@@ -1442,6 +1701,7 @@ duomuApp.register(function* (shared) {
     const actEl = e.target.closest("[data-ha-act]");
     if (!actEl) return;
     const act = actEl.dataset.haAct;
+    if (shared.handleConnUpdateAction?.(act, actEl)) return;
     const st = effectiveStatus();
 
     switch (act) {
@@ -1524,6 +1784,9 @@ duomuApp.register(function* (shared) {
         } catch (err) { (0, shared.toast)(err.message, "attn"); }
         break;
       }
+      case "verify-router":
+        void verifyRouter();
+        break;
       case "health-check":
         void runHealthCheck(!!actEl.closest("#ha-pop"));
         break;
@@ -1539,12 +1802,24 @@ duomuApp.register(function* (shared) {
       case "rec-promote":
         void runFailoverAction("promote");
         break;
-      case "rec-retry":
+      case "rec-retry": {
+        const retryBtn = actEl;
+        if (retryBtn) { retryBtn.disabled = true; retryBtn.setAttribute("aria-busy", "true"); }
         try {
-          const res = await loadHAStatus({ refresh: true, force: true });
-          if (res) setHaOutageActive(false);
-        } catch {}
+          const res = await loadHAStatus({ refresh: true, force: true, throwOnError: true });
+          if (isValidHAStatus(res)) setHaOutageActive(false);
+        } catch (err) {
+          const pName = effectiveStatus().primary?.name || "hub";
+          const serverMsg = typeof err?.data?.error === "string" ? err.data.error.trim() : "";
+          (0, shared.toast)(serverMsg || t("haRec.retryFailed", { primary: pName }), "attn");
+        } finally {
+          if (retryBtn && retryBtn.isConnected) {
+            retryBtn.disabled = false;
+            retryBtn.removeAttribute("aria-busy");
+          }
+        }
         break;
+      }
     }
   });
 
@@ -1564,7 +1839,7 @@ duomuApp.register(function* (shared) {
   // Periodic background refresh of HA status & latency when visible
   setInterval(() => {
     if (document.hidden) return;
-    if (popOpen || (shared.view === "devices" && shared.devTab === "connect")) {
+    if (popOpen || canVerifyRouter(haStatus) || (shared.view === "devices" && shared.devTab === "connect")) {
       void loadHAStatus();
     }
   }, 15_000);

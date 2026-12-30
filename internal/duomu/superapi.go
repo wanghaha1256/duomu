@@ -27,6 +27,11 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/receipts", s.superReceiptAction)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/reply-files", s.stageReplyFile)
+	api("POST "+replyFilesXferPath+"sessions", s.stageReplyFileXfer)
+	api("GET "+replyFilesXferPath+"sessions/{id}", s.stageReplyFileXfer)
+	api("PUT "+replyFilesXferPath+"sessions/{id}", s.stageReplyFileXfer)
+	api("DELETE "+replyFilesXferPath+"sessions/{id}", s.stageReplyFileXfer)
+	api("POST "+replyFilesXferPath+"sessions/{id}/commit", s.stageReplyFileXfer)
 	api("POST /api/super/dismiss", s.superDismiss)
 	api("POST /api/super/clear-pending", s.superClearPending)
 	api("POST /api/super/unmute-ask", s.superUnmuteAsk)
@@ -59,6 +64,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/show/{id}", s.superShow)
 	api("GET /api/super/context", s.superContext)
 	api("POST "+ledgerAliasesPath, s.superLedgerAliases)
+	api("POST "+ledgerWritePath, s.superLedgerWrite)
 	api("GET /api/super/worker/{name}", s.superWorkerDetail)
 	api("GET /api/super/list", s.superList)
 	api("GET /api/super/worktrees", s.superWorktreesList)
@@ -274,6 +280,10 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 // capability tokens with 403 Forbidden rather than 401 Unauthorized.
 func (s *Server) superSearchAuth(w http.ResponseWriter, r *http.Request) {
 	if status := s.authorizeRequest(r); status != 0 {
+		if status == http.StatusServiceUnavailable {
+			writeRouterAuthUnavailable(w)
+			return
+		}
 		if status == http.StatusForbidden {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前会话无权检索历史与记忆"})
 			return
@@ -416,6 +426,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range ns.RouterFailover.Chain {
 			ns.RouterFailover.Chain[i].Machine = s.machineByName(ns.RouterFailover.Chain[i].Machine)
+		}
+		if _, ok := fields["auto_memory_recall"]; !ok {
+			ns.AutoMemoryRecall = sp.st.Settings.AutoMemoryRecall
 		}
 		if _, ok := fields["promise_check"]; !ok {
 			ns.PromiseCheck = sp.st.Settings.PromiseCheck

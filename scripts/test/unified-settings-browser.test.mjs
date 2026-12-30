@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { installDemoRoute } from "./activity-log-browser-harness.mjs";
+import { assertTappable } from "./touch-hit-assert.mjs";
 
 const playwright = process.env.COLLIE_TEST_PLAYWRIGHT;
 const screenshots = process.env.DUOMU_SETTINGS_SCREENSHOTS;
@@ -59,8 +60,8 @@ test("settings entrances, canonical URLs, history, and all general controls", { 
   assert.equal(await page.locator("#nav-prefs.active").evaluate((el) => getComputedStyle(el).backgroundColor !== "rgba(0, 0, 0, 0)"), true);
   assert.deepEqual(await page.locator("#prefs-body .card").evaluateAll((cards) =>
     cards.map((card) => [...card.querySelectorAll(".pref [data-pref]")].map((item) => item.dataset.pref))),
-  [["lang", "theme", "skin", "text"], ["mode2", "sendKey", "fold", "leaderAutoPin"], ["showReadOnly"], ["notify"]]);
-  assert.equal(await page.locator("#prefs-body .pref").count(), 11);
+  [["lang", "theme", "skin", "text"], ["mode2", "sendKey", "fold", "leaderAutoPin"], ["showReadOnly"], ["notify", "dockBadge"]]);
+  assert.equal(await page.locator("#prefs-body .pref").count(), 12);
   await page.locator('#prefs-body [data-pref="sendKey"] [data-v="mod"]').click();
   await page.locator("#foot-more").click();
   await page.locator("#foot-menu a[href='#/settings/shortcuts']").click();
@@ -106,7 +107,7 @@ test("question mark opens one modal and respects editing, modifiers, and confirm
   await confirmation.waitFor({ state: "hidden" });
   await page.keyboard.press("Shift+Slash");
   await dialog.waitFor();
-  assert.equal(await dialog.locator(".shortcut-row").count(), 29);
+  assert.equal(await dialog.locator(".shortcut-row").count(), 28);
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   await active(page, "duomu");
@@ -129,9 +130,10 @@ test("Duomu omits section shortcuts and keeps settings and launch edits working"
     "failover_enabled", "failover_primary_mode", "failover_primary_retry", "failover_base_cooldown",
     "failover_auto_restore", "worker_kind", "worker_cwd", "worker_machine", "worker_alias", "worker_model",
     "worker_effort", "reply_chars", "quiet_chat", "notify_stash", "mobile_quickview", "stall_minutes",
-    "rotate_pct", "dream_at", "notify_webhook", "notify_lark", "notify_level", "paused", "bypass",
+    "rotate_pct", "dream_at", "auto_memory_recall", "notify_webhook", "notify_lark", "notify_level", "paused", "bypass",
     "auto_approve_command", "worker_title", "auto_archive", "auto_archive_hours", "auto_pick_seconds",
   ]) assert.equal(await form.locator(`[name="${field}"]`).count(), 1, field);
+  assert.equal(await form.locator('[name="auto_memory_recall"]').isChecked(), false);
   assert.equal(await form.locator('[name="auto_pick_seconds"] option').count(), 12);
   assert.equal(await form.locator("#leader-mode-switch, #leader-max-children, #alias-list, [data-act='alias-refresh']").count(), 4);
   await form.locator("#alias-list .alias-row").first().waitFor();
@@ -273,22 +275,29 @@ for (const viewport of cases) {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
     };
     await fit("#prefs-body");
-    const tab = await page.locator("#settings-tabs [aria-current]").boundingBox();
-    assert.equal(tab.height, viewport.mobile ? 44 : 32);
+    const sized = async (control, label) => {
+      if (viewport.mobile) await assertTappable(control, label);
+      else assert.equal((await control.boundingBox()).height, 32, label);
+    };
+    await sized(page.locator("#settings-tabs [aria-current]"), "current tab");
     await capture("general");
     await page.locator('#settings-tabs [data-settings-tab="duomu"]').click();
     await active(page, "duomu");
     const ops = page.locator(".fb-ops button");
     await ops.first().waitFor({ state: "attached" });
-    for (const box of await ops.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().toJSON()))) {
-      assert.equal(box.height, viewport.mobile ? 44 : 32);
-      assert.equal(box.width, viewport.mobile ? 44 : 32);
+    for (const op of await ops.all()) {
+      await op.scrollIntoViewIfNeeded();
+      const box = await op.boundingBox();
+      assert.equal(box.width, box.height, JSON.stringify(box));
+      if (await op.isEnabled()) await sized(op, "order button"); // nothing takes taps for a disabled one
     }
     await fit("#duomu-settings-body");
     const bar = await page.locator(".set-actions").boundingBox();
-    assert.ok(Math.abs(bar.y + bar.height - viewport.height) <= 1, "save actions stay at the scrollport bottom");
-    const button = await page.locator(".set-actions .primary").boundingBox();
-    assert.equal(button.height, viewport.mobile ? 44 : 32);
+    // On phones the scrollport ends at the bottom navigation.
+    const nav = viewport.mobile ? await page.locator("#mob-tabbar").boundingBox() : null;
+    if (nav) assert.ok(nav.height > 0 && Math.abs(nav.y + nav.height - viewport.height) <= 1, "bottom navigation sits on the screen edge");
+    assert.ok(Math.abs(bar.y + bar.height - (nav ? nav.y : viewport.height)) <= 1, "save actions stay at the scrollport bottom");
+    await sized(page.locator(".set-actions .primary"), "save");
     await capture("duomu");
     if (viewport.mobile) {
       await page.locator("#router-failover-settings").evaluate((el) => el.scrollIntoView({ block: "start" }));
@@ -297,7 +306,7 @@ for (const viewport of cases) {
     await page.locator('#settings-tabs [data-settings-tab="shortcuts"]').click();
     await active(page, "shortcuts");
     const list = page.locator("#shortcuts-body");
-    assert.equal(await list.locator(".shortcut-row").count(), 29);
+    assert.equal(await list.locator(".shortcut-row").count(), 28);
     assert.equal(await list.locator(".shortcut-grid").evaluate((el) =>
       getComputedStyle(el).gridTemplateColumns.split(" ").length), viewport.width === 1440 ? 2 : 1);
     await list.getByRole("button", { name: /Mac/ }).click();
@@ -312,7 +321,7 @@ for (const viewport of cases) {
     const bounds = await dialog.boundingBox();
     assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1);
     assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= viewport.height + 1);
-    assert.equal(await dialog.locator(".shortcut-row").count(), 29);
+    assert.equal(await dialog.locator(".shortcut-row").count(), 28);
     await fit("#shortcuts-dialog .sheet-body");
     await capture("quick-reference");
     const last = dialog.locator(".shortcut-row").last();

@@ -19,30 +19,34 @@ test("5-Tab bottom bar: exact order, 44px hit targets, SafeArea, >=16px inputs, 
   for (const vp of [
     { name: "344-cover-zh-light", width: 344, height: 748, lang: "zh", theme: "light", safeBottom: 20 },
     { name: "360-android-zh-dark", width: 360, height: 780, lang: "zh", theme: "dark", safeBottom: 0 },
-    { name: "390-ios-zh-light", width: 390, height: 844, lang: "zh", theme: "light", safeBottom: 34 },
-    { name: "390-ios-en-dark", width: 390, height: 844, lang: "en", theme: "dark", safeBottom: 34 },
+    { platform: "ios", name: "390-ios-zh-light", width: 390, height: 844, lang: "zh", theme: "light", safeBottom: 34 },
+    { platform: "ios", name: "390-ios-en-dark", width: 390, height: 844, lang: "en", theme: "dark", safeBottom: 34 },
+    { platform: "ios", name: "344-ios-en-dark", width: 344, height: 748, lang: "en", theme: "dark", safeBottom: 0 },
     { name: "412-android-en-light", width: 412, height: 915, lang: "en", theme: "light", safeBottom: 16 },
   ]) {
     const { page } = await openDemo(t, vp, "#/collie");
     await page.locator("#mob-tabbar").waitFor({ state: "visible" });
-    const metrics = await page.evaluate(() => {
+    const ios = vp.platform === "ios";
+    const metrics = await page.evaluate((platform) => {
+      document.documentElement.dataset.mobilePlatform = platform;
       const bar = document.getElementById("mob-tabbar");
       const tabs = [...bar.querySelectorAll(".mob-tab")];
       const input = document.getElementById("super-input");
       return {
         overflowX: document.documentElement.scrollWidth > window.innerWidth,
         order: tabs.map((el) => el.dataset.mobTab),
-        labels: tabs.map((el) => el.querySelector(".mob-tab-lbl")?.textContent.trim() || ""),
+        labels: tabs.map((el) => el.getAttribute("aria-label")),
         active: tabs.find((el) => el.getAttribute("aria-current") === "page")?.dataset.mobTab || "",
         boxes: tabs.map((el) => {
           const r = el.getBoundingClientRect();
           return { w: r.width, h: r.height };
         }),
+        bottomPadding: parseFloat(getComputedStyle(bar).paddingBottom),
         barBottom: Math.round(bar.getBoundingClientRect().bottom),
         barHeight: Math.round(bar.getBoundingClientRect().height),
         inputFontSize: input ? parseFloat(getComputedStyle(input).fontSize) : 0,
       };
-    });
+    }, vp.platform || "android");
     assert.equal(metrics.overflowX, false, `${vp.name}: zero horizontal overflow`);
     assert.deepEqual(metrics.order, ["today", "tasks", "chat", "inbox", "more"], `${vp.name}: exact 5-Tab order`);
     assert.deepEqual(
@@ -54,10 +58,10 @@ test("5-Tab bottom bar: exact order, 44px hit targets, SafeArea, >=16px inputs, 
     for (const box of metrics.boxes) {
       assert.ok(box.w >= 44 && box.h >= 44, `${vp.name}: tab hit target >= 44x44 (got ${box.w}x${box.h})`);
     }
-    assert.ok(Math.abs(metrics.barBottom - vp.height) <= 1, `${vp.name}: tabbar flush with bottom`);
-    if (vp.safeBottom > 0) {
-      assert.ok(metrics.barHeight >= 52 + vp.safeBottom, `${vp.name}: tabbar includes safe-area-inset-bottom (${metrics.barHeight})`);
-    }
+    const inset = ios ? 0 : vp.safeBottom;
+    assert.equal(metrics.barBottom, vp.height - (ios ? Math.max(6, vp.safeBottom) : 0), vp.name);
+    assert.equal(metrics.bottomPadding, 1 + inset, vp.name);
+    assert.equal(metrics.barHeight - inset, 48, vp.name);
     assert.ok(metrics.inputFontSize >= 16, `${vp.name}: composer textarea >= 16px (got ${metrics.inputFontSize})`);
     if (vp.lang === "en") {
       assert.equal(/[\u4e00-\u9fff]/.test(metrics.labels.join(" ")), false, `${vp.name}: 0 Han in EN tab labels`);
@@ -65,10 +69,47 @@ test("5-Tab bottom bar: exact order, 44px hit targets, SafeArea, >=16px inputs, 
   }
 });
 
+test("Phone tabs show only icons, with accessible names and room for counts and dots", async (t) => {
+  const { page } = await openDemo(t, { width: 360, lang: "en" });
+  for (const width of [344, 360, 390, 430]) for (const platform of ["android", "ios"]) {
+    await page.setViewportSize({ width, height: 844 });
+    const tabs = await page.evaluate((platform) => {
+      document.documentElement.dataset.mobilePlatform = platform;
+      const bar = document.getElementById("mob-tabbar").getBoundingClientRect();
+      return [...document.querySelectorAll(".mob-tab")].map((link) => {
+        const hit = link.getBoundingClientRect();
+        const badge = link.querySelector(".mob-tab-badge");
+        const dot = link.dataset.mobTab === "more";
+        badge.hidden = false;
+        badge.classList.toggle("is-dot", dot);
+        badge.textContent = dot ? "" : "99+";
+        const icon = link.querySelector("svg").getBoundingClientRect();
+        const mark = badge.getBoundingClientRect();
+        badge.hidden = true;
+        return {
+          text: link.innerText.trim(), name: link.getAttribute("aria-label"),
+          current: link.getAttribute("aria-current"), height: hit.height,
+          size: [icon.width, icon.height],
+          clear: mark.left > icon.right && mark.top >= bar.top + 6 && mark.bottom <= hit.bottom &&
+            mark.right <= hit.right - 1.5,
+          menu: link.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })),
+        };
+      });
+    }, platform);
+    assert.deepEqual(tabs.map(tab => tab.text), ["", "", "", "", ""]);
+    assert.deepEqual(tabs.map(tab => tab.name), ["Today", "Tasks", "Chat", "Inbox", "More"]);
+    assert.deepEqual(tabs.map(tab => tab.current), [null, null, "page", null, null]);
+    for (const tab of tabs) {
+      assert.deepEqual(tab.size, [19, 19]);
+      assert.ok(tab.height >= 44 && tab.clear && !tab.menu, `${width} ${platform}: ${JSON.stringify(tab)}`);
+    }
+  }
+});
+
 test("Foldable unfolded (720px / 768px) and desktop (1440px): 0 bottom bar and untouched layout", async (t) => {
   for (const vp of [
     { name: "720-foldable-portrait", width: 720, height: 800, mobile: true, expectSide: false },
-    { name: "768-foldable-landscape", width: 768, height: 670, mobile: true, expectSide: true },
+    { name: "768-foldable-landscape", width: 768, height: 670, mobile: true, expectSide: false },
     { name: "1440-desktop", width: 1440, height: 900, mobile: false, expectSide: true },
   ]) {
     const { page } = await openDemo(t, vp, "#/collie");
@@ -90,6 +131,12 @@ test("Foldable unfolded (720px / 768px) and desktop (1440px): 0 bottom bar and u
     assert.equal(state.overflowX, false, `${vp.name}: 0 overflow`);
     if (vp.expectSide) {
       assert.ok(state.sideWidth >= 200, `${vp.name}: sidebar intact (w=${state.sideWidth})`);
+    } else {
+      assert.equal(state.sideWidth, 0, `${vp.name}: foldable sidebar hidden by default (w=${state.sideWidth})`);
+      await page.locator("#v-duomu .sidebar-toggle").tap();
+      await page.locator("#session-sidebar").waitFor({ state: "visible" });
+      const openW = await page.locator("#session-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().width));
+      assert.ok(openW >= 200, `${vp.name}: sidebar opens to >=200px (w=${openW})`);
     }
     if (!vp.mobile) {
       assert.ok(state.taskBtnW >= 30 && state.taskBtnW <= 36, `${vp.name}: desktop icon button stays 32-34px (got ${state.taskBtnW})`);
@@ -177,6 +224,7 @@ test("Mobile quickview 4-form compatibility + 768->1440 resize closes quickview 
   }
   {
     const { page } = await openDemo(t, { width: 768, height: 670, mobile: true, quickview: true }, "#/collie");
+    await page.locator("#v-duomu .sidebar-toggle").tap();
     await page.locator("#quickview-btn").waitFor({ state: "visible" });
     await page.locator("#quickview-btn").click();
     await page.locator("#quickview-dialog[open]").waitFor();
@@ -223,7 +271,7 @@ test("Live zh -> en language switch leaves zero Han characters across More and 5
   const { page } = await openDemo(t, { width: 390, height: 844, mobile: true, lang: "zh" }, "#/more");
   await page.locator("#v-more").waitFor({ state: "visible" });
   await page.evaluate(() => window.DuomuI18n.setLang("en"));
-  await page.waitForFunction(() => document.querySelector('#mob-tabbar [data-mob-tab="more"] .mob-tab-lbl')?.textContent.trim() === "More");
+  await page.waitForFunction(() => document.querySelector('#mob-tabbar [data-mob-tab="more"]')?.getAttribute("aria-label") === "More");
   const text = await page.evaluate(() => {
     const more = document.getElementById("v-more")?.innerText || "";
     const bar = document.getElementById("mob-tabbar")?.innerText || "";
@@ -261,7 +309,7 @@ test("Chat uses the Duomu mark in all skins, themes and selection states", async
               Math.abs(box.y + box.height / 2 - slot.y - slot.height / 2) < 0.1,
             coral: getComputedStyle(logo.querySelector(".boot-logo-coral")).fill,
             ink: getComputedStyle(logo.querySelector("path")).fill,
-            label: getComputedStyle(chat.querySelector(".mob-tab-lbl")).color,
+            tabColor: getComputedStyle(chat).color,
           });
         }
       }
@@ -274,10 +322,151 @@ test("Chat uses the Duomu mark in all skins, themes and selection states", async
       assert.deepEqual(row.size, [19, 19], id);
       assert.equal(row.stroke, "none", id);
       assert.equal(row.coral, "rgb(227, 93, 66)", id);
-      assert.equal(row.ink, row.label, id);
+      assert.equal(row.ink, row.tabColor, id);
     }
   }
   await page.setViewportSize({ width: 720, height: 844 });
   await page.locator("#mob-tabbar").waitFor({ state: "hidden" });
   assert.equal(await page.locator(".mob-logo:visible").count(), 0);
 });
+
+test("drawer keeps project actions under sticky filters and moves the same search trigger on unfold", async (t) => {
+  const { page } = await openDemo(t, { width: 390, height: 844, quickview: true });
+  await page.locator("#v-duomu .back").tap();
+  const search = page.locator("#side-search-fulltext");
+  const head = page.locator(".side-head-actions button:visible");
+  assert.deepEqual(await head.evaluateAll(nodes => nodes.slice(-3).map(b => b.id)),
+    ["new-btn", "side-search-fulltext", "mob-drawer-close"]);
+  assert.equal(await page.locator("[data-proj-add]:visible").count(), 0);
+  const filtersFit = await page.evaluate(() => {
+    const counts = document.querySelectorAll("#side-only .k");
+    counts[0].textContent = "16";
+    counts[1].textContent = "38";
+    return [".side-scroll", ".side-head", ".side-tools", ".side-filter-row"].every(selector => {
+      const el = document.querySelector(selector);
+      return el.clientWidth > 0 && el.scrollWidth <= el.clientWidth;
+    });
+  });
+  assert.ok(filtersFit, "two-digit counts scroll inside the strips without widening the drawer");
+  await page.evaluate(() => {
+    const scroller = document.querySelector(".side-scroll");
+    const more = document.querySelector("[data-proj-more]");
+    const batch = document.querySelector("#side-batch-read");
+    scroller.scrollTop += more.getBoundingClientRect().top - batch.getBoundingClientRect().top;
+  });
+  assert.ok(await page.evaluate(() => {
+    const tools = document.querySelector(".side-tools");
+    const rect = tools.getBoundingClientRect();
+    const buttons = [...document.querySelectorAll("[data-proj-more]")];
+    return buttons.some(button => {
+      const b = button.getBoundingClientRect();
+      const x = b.x + b.width / 2, y = b.y + b.height / 2;
+      return y > rect.top && y < rect.bottom && tools.contains(document.elementFromPoint(x, y));
+    });
+  }), "a project scrolled behind the toolbar cannot intercept a tap");
+  for (const lang of ["zh", "en"]) {
+    await page.evaluate(lang => window.DuomuI18n.setLang(lang), lang);
+    const label = await search.getAttribute("aria-label");
+    assert.equal(label, lang === "zh" ? "搜全文" : "Full text");
+    assert.equal(await page.locator("#side-search-fulltext-tip strong").textContent(), label);
+    await search.tap();
+    await page.locator("#super-search[open]").waitFor();
+    await page.keyboard.press("Escape");
+  }
+  let openedOnUnfold = false;
+  for (const [width, height] of [[600, 800], [680, 800], [712, 790], [800, 680]]) {
+    await page.setViewportSize({ width, height });
+    if (!openedOnUnfold) {
+      await page.locator("#v-duomu .sidebar-toggle").tap();
+      openedOnUnfold = true;
+    }
+    await page.locator(".side-search-row #side-search-fulltext").waitFor();
+    assert.equal(await page.locator("[data-proj-add]:visible").count(), 0);
+    assert.ok(await page.locator("[data-proj-more]").first().isVisible());
+    assert.equal(await page.locator("#mob-tabbar").isVisible(), false);
+    assert.ok(await page.evaluate(() => document.querySelector(".side").offsetWidth >= 220
+      && document.querySelector(".main").offsetWidth >= 370 && document.documentElement.scrollWidth === innerWidth));
+  }
+  await page.setViewportSize({ width: 599, height: 844 });
+  await page.locator("#v-duomu .back").tap();
+  await page.locator(".side-head-actions #side-search-fulltext").waitFor();
+});
+
+for (const mobile of [false, true]) {
+  test(`fold boundaries keep search, status and assistant interactive with ${mobile ? "touch" : "mouse"}`, async t => {
+    const widths = [599, 600, 680, 712, 760, 761];
+    const { page } = await openDemo(t, { width: 680, height: 800, mobile });
+    if (mobile) await page.locator("#v-duomu .sidebar-toggle").tap();
+    const resize = async width => {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForFunction(phone => document.body.classList.contains("mob-5tab") === phone, width < 600);
+    };
+    const status = page.locator("#duomu-hdr-slots [data-hs-toggle]").first();
+    const panel = page.locator("#duomu-hdr-slots .hs-panel:visible");
+    for (const width of widths) {
+      await resize(width);
+      const phone = width < 600;
+      if (phone) await page.locator("#v-duomu .back").click();
+      await page.fill("#side-search-input", "a");
+      const [clear, field, icon] = await page.evaluate(() =>
+        ["#side-search-clear", ".side-search-field", "#v-duomu .d-head .icon-btn:not([hidden])"]
+          .map(selector => [...document.querySelectorAll(selector)].find(el => el.offsetHeight)?.offsetHeight));
+      assert.ok(clear <= field, `${width}: clear control fits the input`);
+      for (const size of [field, icon]) {
+        assert.ok(phone || mobile ? size >= 44 : size >= 32 && size <= 34, `${width}: control height ${size}`);
+      }
+      await page.click("#side-search-clear");
+      if (width === 680) {
+        const more = page.locator("#side-groups [data-proj-more]").first();
+        await more.click();
+        const menu = page.locator("#proj-more-pop");
+        await menu.waitFor();
+        assert.equal(await menu.evaluate(el => el.classList.contains("sheet")), false);
+        await resize(599);
+        await menu.waitFor({ state: "hidden" });
+        await resize(width);
+      }
+      if (phone) await page.click("#mob-drawer-close");
+      if (mobile || phone) await status.click();
+      else await status.hover();
+      await panel.waitFor();
+      assert.equal(await panel.evaluate(el => getComputedStyle(el).position), phone ? "fixed" : "absolute");
+      assert.equal(await page.evaluate(() => !!history.state?.hs), phone);
+      const rect = await panel.boundingBox();
+      assert.ok(rect.x >= 0 && rect.x + rect.width <= width && (phone || rect.width < width));
+      await page.mouse.move(0, 0);
+      if (width <= 600) await resize(phone ? 600 : 599);
+      else await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => !history.state?.hs);
+      await resize(width);
+      await page.keyboard.press("Control+Shift+F");
+      await page.fill("#super-search-input", "边界用例");
+      await page.locator("#super-search-list [role=option]").first().click();
+      await page.locator("#tr-body [data-tr-target]").first().waitFor();
+      assert.equal(await page.locator(".search-results").isVisible(), !phone);
+      if (phone) {
+        await resize(600);
+        await page.locator(".search-results").waitFor();
+        await page.locator("#search-preview").waitFor();
+        await resize(599);
+        await page.locator("#search-preview").waitFor({ state: "hidden" });
+      }
+      await page.keyboard.press("Escape");
+      await page.locator("#super-search").waitFor({ state: "hidden" });
+    }
+    await page.goto("http://collie-test.local/?clean#/wb/books");
+    await page.click("[data-wb-assist]");
+    await page.fill("#wb-assistant-question", "draft");
+    for (const width of [...widths, 680, 599, 600]) {
+      await resize(width);
+      await page.waitForFunction(modal => document.querySelector("#wb-assistant[open]")?.matches(":modal") === modal, width <= 760);
+      assert.equal(await page.locator(".wb-sidebar").isVisible(), width >= 600);
+      assert.equal(await page.inputValue("#wb-assistant-question"), "draft");
+      const box = await page.locator("#wb-assistant").boundingBox();
+      assert.ok(width < 600 ? box.width === width : box.x > 0 && box.x + box.width <= width);
+    }
+    await page.mouse.click(10, 10);
+    await page.locator("#wb-assistant").waitFor({ state: "hidden" });
+  });
+}

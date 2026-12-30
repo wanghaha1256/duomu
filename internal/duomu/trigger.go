@@ -50,9 +50,10 @@ type Trigger struct {
 	CancelReason string `json:"cancel_reason,omitempty"`
 	Targets    []string  `json:"targets,omitempty"`
 	// Deliveries records each target whose prompt may already be in its terminal.
-	Deliveries   map[string]deliveryAttempt `json:"deliveries,omitempty"`
-	Receipt      *deliveryReceipt           `json:"delivery_receipt,omitempty"`
-	RouterRecall *routerRecallAttempt       `json:"router_recall,omitempty"`
+	Deliveries       map[string]deliveryAttempt `json:"deliveries,omitempty"`
+	Receipt          *deliveryReceipt           `json:"delivery_receipt,omitempty"`
+	DeliveryFailures map[string]deliveryFailure `json:"delivery_failures,omitempty"`
+	RouterRecall     *routerRecallAttempt       `json:"router_recall,omitempty"`
 	// FirstDeliveryAttemptAt is permanent: Deliveries may be cleared by completion or retry.
 	FirstDeliveryAttemptAt time.Time           `json:"first_delivery_attempt_at,omitzero"`
 	AutoPickTimerID        string              `json:"auto_pick_timer_id,omitempty"`
@@ -216,6 +217,11 @@ func (t *Trigger) effectiveExtThread() string {
 	return t.Thread
 }
 
+const (
+	deliveryOutcomeUnreached = "unreached"
+	deliveryOutcomeAmbiguous = "ambiguous"
+)
+
 type deliveryAttempt struct {
 	Pane                  string               `json:"pane"`
 	At                    time.Time            `json:"at"`
@@ -225,6 +231,8 @@ type deliveryAttempt struct {
 	ReadBack              *deliveryReadBack    `json:"read_back,omitempty"`
 	Baseline              *deliveryBaseline    `json:"baseline,omitempty"`
 	Recall                *routerRecallAttempt `json:"recall,omitempty"`
+	Outcome               string               `json:"outcome,omitempty"`
+	OutcomeAt             time.Time            `json:"outcome_at,omitempty"`
 }
 
 // deliveryBaseline records the pre-submit terminal and log state for a retry
@@ -242,4 +250,31 @@ type deliveryReadBack struct {
 	Until     time.Time  `json:"until"`
 	Reason    string     `json:"reason"`
 	EnterSent bool       `json:"enter_sent,omitempty"`
+}
+
+// deliveryFailure persists an unconfirmed delivery outcome for one target of a
+// trigger without a tracked deliveryReceipt (such as ordinary timers or
+// webhook/worker events) so failure status and late confirmation remain tracked
+// per target.
+type deliveryFailure struct {
+	Target    string     `json:"target"`
+	TriggerID string     `json:"trigger_id,omitempty"`
+	Machine   string     `json:"machine,omitempty"`
+	PaneID    string     `json:"pane_id,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	FailedAt  time.Time  `json:"failed_at,omitzero"`
+	EntryID   string     `json:"entry_id,omitempty"`
+	Confirmed *time.Time `json:"confirmed,omitempty"`
+}
+
+func (t *Trigger) hasUnconfirmedDeliveryFailure() bool {
+	if t == nil {
+		return false
+	}
+	for _, df := range t.DeliveryFailures {
+		if df.Confirmed == nil {
+			return true
+		}
+	}
+	return false
 }

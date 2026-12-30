@@ -104,6 +104,7 @@ function composer({
     describeFeedback: () => null, feedbackContext: () => "",
     send, console, onEmpty,
     localShareStateReady: false,
+    openDrafts: () => context.duomuShareStorage.epoch(),
     sharePicker: { refresh() {} },
     store: { get() {}, set() {}, del() {} },
     localStorage: {},
@@ -331,6 +332,8 @@ test("attach menu stays open on sibling scroll and repositions across keyboard r
     $$: () => [],
     closePick() {},
     closeCtx() {},
+    trackOverlay() {},
+    untrackOverlay() {},
     syncToastPos() {},
   });
   const frames = [];

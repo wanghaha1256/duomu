@@ -97,6 +97,25 @@
             <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>
           </button>
           <div class="menu foot-menu" id="foot-menu" role="menu" data-i18n-aria="common.more" aria-label="更多" hidden>
+            <div class="foot-menu-folded" data-foot-folded>
+              <a class="foot-menu-item" role="menuitem" href="#/wb" id="menu-fold-wb">
+                <svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>
+                <span data-i18n="side.workbench">工作台</span>
+              </a>
+              <a class="foot-menu-item" role="menuitem" href="#/changelog" id="menu-fold-changelog">
+                <svg viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+                <span data-i18n="side.changelog">更新日志</span>
+              </a>
+              <a class="foot-menu-item" role="menuitem" href="#/devices/machines" id="menu-fold-machines">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="13" height="10" rx="1.5"/><path d="M7 18h5M9.5 14v4"/><rect x="17" y="9" width="5" height="11" rx="1.2"/></svg>
+                <span data-i18n="dev.tabMachines">电脑</span>
+              </a>
+              <a class="foot-menu-item" role="menuitem" href="#/settings/general" id="menu-fold-prefs">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+                <span data-i18n="settings.title">设置</span>
+              </a>
+            </div>
+            <hr class="foot-menu-folded-sep">
             <a class="foot-menu-item" role="menuitem" href="#/devices/connect" id="menu-connect">
               <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
               <span data-i18n="dev.tabConnect">连接</span>
@@ -165,7 +184,7 @@
       <div class="auto-body" id="devices-body"></div>
     </section>
 
-    <!-- ── mobile 5-tab root views (<720px only) ── -->
+    <!-- ── mobile 5-tab root views (<600px only) ── -->
     <section class="view" id="v-tasks" hidden>
       <div class="v-tasks-host" id="v-tasks-host"></div>
     </section>
@@ -204,7 +223,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
           </button>
           <div class="menu" id="x-more-menu" hidden>
-            <button type="button" data-handover-open="ext" data-i18n="collie.menuSwitchAgent">切换 Agent</button>
+            <button type="button" data-handover-open="ext"><span data-menu-icon="arrow-left-right"></span><span data-i18n="collie.menuSwitchAgent">切换 Agent</span></button>
           </div>
         </div>
         <div class="cwd-tip" id="x-cwd-tip" role="tooltip" hidden></div>
@@ -321,13 +340,13 @@
             <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
           </button>
           <div class="menu" id="more-menu" hidden>
-            <button data-handover-open="pane" hidden data-i18n="collie.menuSwitchAgent">切换 Agent</button>
-            <button data-act="interrupt" data-i18n="pane.menuInterrupt">中断 (Ctrl-C)</button>
-            <button data-act="shell-here" data-i18n="pane.menuShellHere">在这个目录开个终端</button>
-            <button data-act="copy" data-i18n="pane.menuCopyId">复制 pane ID</button>
+            <button data-handover-open="pane" hidden><span data-menu-icon="arrow-left-right"></span><span data-i18n="collie.menuSwitchAgent">切换 Agent</span></button>
+            <button data-act="interrupt"><span data-menu-icon="pause"></span><span data-i18n="pane.menuInterrupt">中断 (Ctrl-C)</span></button>
+            <button data-act="shell-here"><span data-menu-icon="terminal"></span><span data-i18n="pane.menuShellHere">在这个目录开个终端</span></button>
+            <button data-act="copy"><span data-menu-icon="copy"></span><span data-i18n="pane.menuCopyId">复制 pane ID</span></button>
             <hr>
-            <button type="button" data-act="stop-worker" class="danger" hidden data-i18n="pane.stopSession">停止会话</button>
-            <button data-act="close" class="danger" data-i18n="pane.menuCloseWs">关闭工作区</button>
+            <button type="button" data-act="stop-worker" class="danger" hidden><span data-menu-icon="circle-x"></span><span data-i18n="pane.stopSession">停止会话</span></button>
+            <button data-act="close" class="danger"><span data-menu-icon="x"></span><span data-i18n="pane.menuCloseWs">关闭工作区</span></button>
           </div>
         </div>
         <div class="cwd-tip" id="d-cwd-tip" role="tooltip" hidden></div>
@@ -517,17 +536,17 @@
     </div>
   </aside>
   <div class="ha-pop-scrim" id="ha-pop-scrim" data-ha-act="close-pop" hidden></div>
-  <section class="ha-pop" id="ha-pop" role="dialog" aria-modal="true" aria-labelledby="ha-pop-title" tabindex="-1" hidden>
-    <div class="ha-pop-handle" aria-hidden="true"></div>
-    <div class="ha-pop-mobile-head">
-      <span id="ha-pop-title" data-i18n="haPop.title">连接与主备状态</span>
+  <dialog class="sheet ha-pop" id="ha-pop" aria-labelledby="ha-pop-title" tabindex="-1" hidden>
+    <div class="sheet-handle ha-pop-handle" aria-hidden="true"></div>
+    <header class="sheet-head ha-pop-mobile-head">
+      <h3 id="ha-pop-title" data-i18n="haPop.title">连接与主备状态</h3>
       <button type="button" class="icon-btn" id="ha-pop-close" data-ha-act="close-pop" data-i18n-aria="common.close" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-    </div>
-    <div class="ha-pop-body" id="ha-pop-body"></div>
-    <div class="ha-pop-foot">
+    </header>
+    <div class="sheet-body ha-pop-body" id="ha-pop-body"></div>
+    <footer class="sheet-foot ha-pop-foot" id="ha-pop-foot">
       <span class="ha-pop-ver" id="ha-pop-ver"></span>
       <button type="button" class="ha-pop-link" data-ha-act="pop-goto-connect"><span data-i18n="haPop.openConnect">连接设置</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
-    </div>
-  </section>
+    </footer>
+  </dialog>
   <section class="ha-recovery-shell" id="ha-recovery-shell" role="alertdialog" aria-live="polite" hidden></section>`);
 })();

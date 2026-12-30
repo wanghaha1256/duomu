@@ -15,6 +15,7 @@
   });
   const SNOOZE_MODES = Object.freeze(["15m", "1h", "today", "change"]);
   const MAX_SNOOZE_RECORDS = 64;
+  const NON_MUTABLE_KINDS = new Set(["extension", "router_launch_fail", "router_problem", "delivery_fail", "kb_generation"]);
 
   function normalizeSeverity(value) {
     const raw = String(value || "").toLowerCase();
@@ -223,6 +224,8 @@
       if (!alert || alert.dismissed) continue;
       const sev = resourceSeverity(alert);
       const id = alert.id || alert.dismiss_id || `resource:${alert.kind || "alert"}:${alert.machine_id || "hub"}:${order}`;
+      const extension = alert.kind === "extension" && alert.extension_id;
+      const i18n = globalThis.DuomuI18n;
       const mutedUntil = alert.muted_until ? Date.parse(alert.muted_until) : 0;
       items.push({
         id,
@@ -231,16 +234,19 @@
         rank: SEV_RANK[sev],
         icon: SEV_ICON[sev],
         order: order++,
-        title: localize(alert.summary || ""),
-        reason: alert.reason ? localize(alert.reason) : "",
-        titleAttr: "",
+        title: extension ? (i18n?.extensionSummary?.(alert.summary, extension) ?? alert.summary) : localize(alert.summary || ""),
+        reason: !extension && alert.reason ? localize(alert.reason) : "",
+        titleAttr: extension ? (i18n?.extensionReason?.(alert.reason) ?? alert.reason) : "",
+        href: extension ? "#/auto/hooks/ext/" + encodeURIComponent(extension) : "",
         muted: Number.isFinite(mutedUntil) && mutedUntil > nowMs,
         mutedUntil: alert.muted_until || "",
-        canMute: Boolean(alert.machine_id || alert.kind),
+        canMute: Boolean((alert.machine_id || alert.kind) && !NON_MUTABLE_KINDS.has(alert.kind)),
         canDismiss: Boolean(alert.dismiss_id),
         dismissId: alert.dismiss_id || "",
         kind: alert.kind || "",
         machineId: alert.machine_id || "hub",
+        since: alert.since || "",
+        entryId: alert.entry_id || "",
         signature: resourceSignature(alert, sev),
         baseSignature: resourceBaseSignature(alert, sev),
         raw: alert,
@@ -453,9 +459,15 @@
   }
 
   function resourceActionsHTML(item, { esc, tx }) {
+    if (item.href) return "";
     const actions = [];
     if (item.kind === "small_model_fail") {
       actions.push(`<a class="btn small ghost ta-biz" href="#/auto/hooks/ext/small-model">${esc(tx("alert.switchModel", "去换模型"))}</a>`);
+    }
+    if (item.entryId || NON_MUTABLE_KINDS.has(item.kind)) {
+      const href = item.entryId ? `#/collie?entry=${encodeURIComponent(item.entryId)}` : "#/collie";
+      actions.push(`<a class="btn small ghost ta-biz" href="${esc(href)}">${esc(tx("wb.view", "查看"))}</a>`);
+      return actions.join("");
     }
     const logClass = item.sev === "fatal" ? "btn small primary danger" : "btn small ghost ta-biz";
     actions.push(`<a class="${logClass}" href="#/auto/events/logs?cat=alert">${esc(tx("alert.viewLogs", "查看日志"))}</a>`);
@@ -517,13 +529,16 @@
     const mutedBadge = item.muted
       ? `<span class="ta-muted-badge">${ico("bell-off")}<span>${esc(tx("alert.mutedTag", "已静音"))}</span></span>`
       : "";
+    const titleHTML = item.href
+      ? `<a class="ta-title" href="${esc(item.href)}">${esc(tx("alert.extensionTitle", "{summary}，点击查看设置", { summary: item.title }))}</a>`
+      : `<strong class="ta-title">${esc(item.title)}</strong>`;
     const reasonHTML = item.reason ? `<span class="ta-reason">${esc(item.reason)}</span>` : "";
     const titleAttr = item.titleAttr ? ` title="${esc(item.titleAttr)}"` : "";
     const iconHTML = item.icon ? ico(item.icon, "ta-ico") : "";
     return `<div class="ta-row" data-sev="${esc(item.sev)}" data-alert-id="${esc(item.id)}" data-alert-source="${esc(item.source)}">
       <div class="ta-main"${titleAttr}>
         ${iconHTML}
-        <div class="ta-text"><strong class="ta-title">${esc(item.title)}</strong>${reasonHTML}${mutedBadge}</div>
+        <div class="ta-text">${titleHTML}${reasonHTML}${mutedBadge}</div>
       </div>
       <div class="ta-acts">${rowActionsHTML(item, ctx)}</div>
     </div>`;
@@ -547,6 +562,8 @@
     reconcileSnoozed,
     reconcileLiveState,
     formatRemaining,
+    inlineSnoozeHTML,
+    rowActionsHTML,
     renderRowHTML,
     snoozeItem,
     unsnoozeItem,

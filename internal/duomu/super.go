@@ -149,7 +149,7 @@ type Super struct {
 	routerLiveKnown           bool      // whether routerLiveKnownAt applies to current gen/closeSeq
 	routerLiveSampleAt        time.Time // source timestamp for ordering observations
 	routerViewProbe           routerViewProbe
-	routerAuthProbe           chan struct{}
+	routerAuthProbe           *routerAuthRead
 	lastRouterLive            *routerLiveCache // most recently confirmed live Router for current identity
 	closingRetiredRouters     map[string]*retiredRouter
 	// The model and effort the running router was launched with (unknown after a hub restart).
@@ -240,6 +240,7 @@ type Super struct {
 	watchPruneAt            time.Time
 	semanticHook            IngressSemanticHook // optional Layer-1 small-model classifier hook
 	superGuard
+	runtimeAlerts         runtimeAlertTracker
 
 	snapshotSeq           atomic.Uint64
 	resourceDismissMu     sync.Mutex
@@ -370,6 +371,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, err
 	}
 	sp.wb = newWorkbench(db, dir, sp.routerDir())
+	sp.wb.owner = sp
 	if sp.kb, err = newKBEngine(sp); err != nil {
 		return nil, err
 	}
@@ -478,6 +480,14 @@ func (sp *Super) addEntryReplyLocked(role, thread, text, ref, tone string, re *Q
 }
 
 func (sp *Super) appendEntryLocked(e *Entry) *Entry {
+	return sp.appendEntryWithNotifyLocked(e, true)
+}
+
+func (sp *Super) appendEntrySilentLocked(e *Entry) *Entry {
+	return sp.appendEntryWithNotifyLocked(e, false)
+}
+
+func (sp *Super) appendEntryWithNotifyLocked(e *Entry, notify bool) *Entry {
 	sp.tagEntryLocked(e)
 	if e != nil && e.Topic != "" && !e.Removed && isMainThread(e.Thread) {
 		// Any fresh main-thread activity on a manually closed topic reopens it;
@@ -499,11 +509,13 @@ func (sp *Super) appendEntryLocked(e *Entry) *Entry {
 		}
 		sp.mainRead.Unread++
 	}
-	if e.Role == "collie" || e.Tone == "blocked" || e.Tone == "error" || e.Tone == toneRemind {
-		sp.queueNotifyLocked(e)
-	}
-	if e.Tone == "done" || e.Tone == "error" {
-		sp.queueAPNSCompletionLocked(e)
+	if notify {
+		if e.Role == "collie" || e.Tone == "blocked" || e.Tone == "error" || e.Tone == toneRemind {
+			sp.queueNotifyLocked(e)
+		}
+		if e.Tone == "done" || e.Tone == "error" {
+			sp.queueAPNSCompletionLocked(e)
+		}
 	}
 	sp.changed()
 	return e

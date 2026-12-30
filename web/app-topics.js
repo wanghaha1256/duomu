@@ -164,7 +164,9 @@ duomuApp.register(function* (shared) {
     if (typeof shared.syncComposerTopic === "function") shared.syncComposerTopic();
     if (typeof shared.renderTopicReader === "function") shared.renderTopicReader();
     const box = $("#super-thread");
-    if (!box || shared.view !== "collie") { clearWashObserver(); shared.refreshMainRail?.(); return; }
+    if (!box) { clearWashObserver(); shared.refreshMainRail?.(); return; }
+    // Also while another tab is open: the chat is drawn ahead there, and only
+    // the washes wait until it is on screen.
     applyFilter();
     shared.refreshMainRail?.();
   }
@@ -265,6 +267,7 @@ duomuApp.register(function* (shared) {
   function renderBar({ reveal = false, prevFilter = filter, skipFocus = false } = {}) {
     if (!bar) return;
     bar.hidden = topics.size === 0;
+    shared.syncBackLayer?.(bar, barOpen && !bar.hidden, () => closeBar());
     bar.classList.toggle("has-filter", !!filter);
     const html = T.barHTML(topics, { filter, open: barOpen, washes, shown: filter ? topics.get(filter)?.ids.length || 0 : 0, formatTime: shared.sepTime }, esc);
     if (bar._html === html) {
@@ -307,7 +310,13 @@ duomuApp.register(function* (shared) {
       }
       lastAppliedFilter = filter;
     }
+    markAfterTopic(box);
     placeWashes();
+  }
+  function markAfterTopic(box) {
+    let last = box.lastElementChild;
+    while (last?.classList.contains("pt-hide")) last = last.previousElementSibling;
+    $("#super-working")?.toggleAttribute?.("data-after-topic", !!last?.hasAttribute("data-pt-end"));
   }
   const inWindow = (name) => $$("#super-thread > [data-pt-topic]").some((el) => el.dataset.ptTopic === name);
   const closePending = () => { if (shared.pendingOpen) { shared.pendingOpen = false; shared.renderPendingBar?.(); } };

@@ -1,16 +1,22 @@
 import contextlib
 import io
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
 import check
+import ci_reuse
+import ci_runs
 import go_test_shards as shards
+import release_gate
 
 
 def package(import_path, *imports):
@@ -96,7 +102,7 @@ class PlanTests(unittest.TestCase):
             (Path(root) / "docs" / "demo" / "i18n-en.js").write_text("old", encoding="utf-8")
             with mock.patch.object(check, "ROOT", Path(root)):
                 with self.assertRaisesRegex(check.CheckError, "i18n-en.js"):
-                    check.run_frontend()
+                    check.run_frontend_unit()
 
     def test_gate_script_change_forces_full_validation(self):
         plan = check.make_plan(["scripts/check.py"], self.packages)
@@ -113,19 +119,113 @@ class BrowserGateTests(unittest.TestCase):
     def test_browser_suites_use_fresh_demo_and_explicit_playwright(self):
         with (
             mock.patch.object(check, "run") as run,
-            mock.patch.object(check, "capture") as capture,
+            mock.patch.object(check, "run_browser_suites") as run_suites,
+            mock.patch.object(check, "capture", return_value="Noto Sans CJK SC") as capture,
             mock.patch.object(check, "playwright_module", return_value="/installed/playwright"),
+            contextlib.redirect_stdout(io.StringIO()),
         ):
             check.run_browser_tests()
 
-        build, test = run.call_args_list
+        (build,), (test,) = run.call_args_list, run_suites.call_args_list
         demo = build.kwargs["env"]["DUOMU_DEMO_OUTPUT"]
         self.assertEqual(build.args[0], ["sh", "scripts/demo.sh"])
-        self.assertEqual(test.args[0], ["node", "--test", *check.BROWSER_TESTS])
+        self.assertEqual(sorted(test.args[0]), sorted(check.BROWSER_TESTS))
         self.assertEqual(test.kwargs["env"]["DUOMU_TEST_DEMO_DIR"], demo)
         self.assertEqual(test.kwargs["env"]["COLLIE_TEST_PLAYWRIGHT"], "/installed/playwright")
-        capture.assert_called_once_with(["diff", "-qr", str(check.ROOT / "docs" / "demo"), demo])
+        self.assertEqual(capture.call_args_list[0].args[0], ["diff", "-qr", str(check.ROOT / "docs" / "demo"), demo])
         self.assertFalse(Path(demo).parent.exists())
+
+    def test_browser_and_shard_env_strip_live_hub_variables(self):
+        polluted = {
+            "PATH": os.environ.get("PATH", ""),
+            "DUOMU_HUB_URL": "http://127.0.0.1:7788",
+            "DUOMU_CALLER_TOKEN": "live-token",
+            "COLLIE_HUB_URL": "http://127.0.0.1:7788",
+            "COLLIE_CALLER_TOKEN": "live-legacy-token",
+            "DUOMU_LEADER_CAPABILITY": "run1.secret",
+            "COLLIE_LEADER_CAPABILITY": "run1.secret",
+            "DUOMU_WORKER_INSTANCE_ID": "live-instance",
+            "COLLIE_WORKER_INSTANCE_ID": "live-instance",
+            "DUOMU_HOME": "/live/.duomu",
+            "COLLIE_HOME": "/live/.collie",
+            "HERDR_PANE_ID": "w1:p1",
+            "HERDR_SOCKET_PATH": "/tmp/live-herdr.sock",
+            "ZDOTDIR": "/live/zsh",
+            "CODEX_HOME": "/live/.codex",
+            "CLAUDE_CONFIG_DIR": "/live/.claude",
+            "APNS_RELAY_AUTH_TOKEN": "live-apns-token",
+            "COLLIE_TEST_PLAYWRIGHT": "/installed/playwright",
+            "GITHUB_ACTIONS": "true",
+        }
+        cleaned = shards.isolated_test_env(polluted, temp_home="/tmp/isolated-home")
+        for forbidden in (
+            "DUOMU_HUB_URL",
+            "DUOMU_CALLER_TOKEN",
+            "COLLIE_HUB_URL",
+            "COLLIE_CALLER_TOKEN",
+            "DUOMU_LEADER_CAPABILITY",
+            "COLLIE_LEADER_CAPABILITY",
+            "DUOMU_WORKER_INSTANCE_ID",
+            "COLLIE_WORKER_INSTANCE_ID",
+            "DUOMU_HOME",
+            "HERDR_PANE_ID",
+            "HERDR_SOCKET_PATH",
+            "ZDOTDIR",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "APNS_RELAY_AUTH_TOKEN",
+        ):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertEqual(cleaned["COLLIE_HOME"], "/tmp/isolated-home")
+        self.assertEqual(cleaned["COLLIE_TEST_PLAYWRIGHT"], "/installed/playwright")
+        self.assertEqual(cleaned["GITHUB_ACTIONS"], "true")
+
+        with (
+            mock.patch.dict(os.environ, polluted, clear=True),
+            mock.patch.object(check, "run") as run,
+            mock.patch.object(check, "run_browser_suites") as run_suites,
+            mock.patch.object(check, "capture", return_value="Noto Sans CJK SC"),
+            mock.patch.object(check, "playwright_module", return_value="/installed/playwright"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            check.run_browser_tests()
+        for call in [*run.call_args_list, *run_suites.call_args_list]:
+            env = call.kwargs["env"]
+            self.assertNotIn("DUOMU_HUB_URL", env)
+            self.assertNotIn("DUOMU_CALLER_TOKEN", env)
+            self.assertNotIn("DUOMU_HOME", env)
+            self.assertNotIn("HERDR_PANE_ID", env)
+            self.assertNotIn("APNS_RELAY_AUTH_TOKEN", env)
+            self.assertNotEqual(env.get("COLLIE_HOME"), "/live/.collie")
+
+        with (
+            mock.patch.dict(os.environ, polluted, clear=True),
+            mock.patch.object(check, "run") as run,
+        ):
+            check.execute({"build": True, "internal_duomu": False, "go_packages": [], "frontend": False}, "build")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["go", "test", "-count=1", "./internal/testenv"], commands)
+
+    def test_another_chinese_font_is_named_locally_and_fails_in_ci(self):
+        with (
+            mock.patch.object(check, "capture", return_value="Droid Sans Fallback"),
+            contextlib.redirect_stderr(io.StringIO()) as warned,
+        ):
+            self.assertIn("Droid Sans Fallback", check.check_cjk_font({}))
+            self.assertIn("Droid Sans Fallback", warned.getvalue())
+            with self.assertRaisesRegex(check.CheckError, "Droid Sans Fallback"):
+                check.check_cjk_font({"GITHUB_ACTIONS": "true"})
+
+    def test_a_browser_failure_repeats_that_the_font_differs(self):
+        with (
+            mock.patch.object(check, "run"),
+            mock.patch.object(check, "capture", return_value="PingFang SC"),
+            mock.patch.object(check, "playwright_module", return_value="/installed/playwright"),
+            mock.patch.object(check, "run_browser_suites", side_effect=check.CheckError("bad.mjs failed")),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(check.CheckError, "(?s)bad.mjs failed.*PingFang SC"),
+        ):
+            check.run_browser_tests(base_env={"PATH": os.environ.get("PATH", "")})
 
     def test_stale_demo_fails_without_starting_browser(self):
         with (
@@ -142,16 +242,37 @@ class BrowserGateTests(unittest.TestCase):
 class ShardTests(unittest.TestCase):
     def test_shards_are_stable_disjoint_and_complete(self):
         names = [f"TestExample{index}" for index in range(1000)]
-        selected = [
-            [name for name in names if shards.shard_for(name, 4) == index]
-            for index in range(4)
-        ]
-        self.assertEqual(sorted(name for shard in selected for name in shard), sorted(names))
-        self.assertTrue(all(shard for shard in selected))
-        self.assertEqual(
-            [shards.shard_for(f"TestExample{index}", 4) for index in range(4)],
-            [1, 3, 0, 0],
-        )
+        weights = {"TestExample3": 20, "TestExample7": 10, "TestRemoved": 99}
+        groups = shards.assign(names, 16, weights)
+        self.assertEqual(sorted(name for group in groups for name in group), sorted(names))
+        self.assertTrue(all(groups))
+        self.assertEqual(shards.assign(list(reversed(names)), 16, weights), groups)
+
+    def test_slow_tests_are_spread_and_shards_cover_every_process(self):
+        names = [f"TestSlow{index}" for index in range(8)] + [f"TestFast{index}" for index in range(8)]
+        weights = {name: 10 for name in names[:8]}
+        groups = shards.assign(names, 8, weights)
+        self.assertEqual([sum(name in weights for name in group) for group in groups], [1] * 8)
+        covered = [group for index in range(4) for group in groups[index::4]]
+        self.assertEqual(sorted(map(tuple, covered)), sorted(map(tuple, groups)))
+
+    def test_recorded_weights_are_positive_seconds(self):
+        self.assertTrue(all(value > 0 for value in shards.load_weights().values()))
+        browser = json.loads(check.BROWSER_WEIGHTS.read_text())
+        self.assertLessEqual(set(browser), {Path(name).name for name in check.BROWSER_TESTS})
+
+    def test_browser_shards_cover_every_suite_once(self):
+        for count in (1, 3, 4):
+            selected = [name for index in range(count) for name in check.browser_shard(index, count)]
+            self.assertEqual(sorted(selected), sorted(check.BROWSER_TESTS))
+
+    def test_ci_matrix_covers_every_shard(self):
+        workflow = (check.ROOT / ".github/workflows/go.yml").read_text()
+        matrices = re.findall(r"shard: \[([\d, ]+)\].*?--shard-count (\d+)", workflow, re.S)
+        self.assertEqual(len(matrices), 2)
+        for indexes, count in matrices:
+            self.assertEqual([int(index) for index in indexes.split(",")], list(range(int(count))))
+        self.assertEqual(matrices[1][1], "6", "the browser suites need six runners to stay within the time limit")
 
     def test_run_pattern_is_anchored_and_escaped(self):
         self.assertEqual(shards.test_pattern(["TestA", "Test.B"]), "^(TestA|Test\\.B)$")
@@ -199,13 +320,299 @@ class ShardTests(unittest.TestCase):
 
 
 class ParallelTests(unittest.TestCase):
-    def test_other_packages_share_the_retry_runner_in_single_shard_mode(self):
-        with mock.patch.object(check, "run_parallel_tests") as run_jobs:
-            check.run_other_packages(["example.com/one", "example.com/two"])
-        run_jobs.assert_called_once_with([
-            ("example.com/one", 0, 1, True, "example.com/one"),
-            ("example.com/two", 0, 1, True, "example.com/two"),
-        ])
+    def test_other_packages_share_the_retry_runner_and_all_failures_are_reported(self):
+        def run(command, **kwargs):
+            self.assertIn("--allow-empty", command)
+            package = command[command.index("--package") + 1]
+            return subprocess.CompletedProcess(command, int(package != "example.com/ok"), stdout="")
+
+        with mock.patch.object(check.subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            check.run_other_packages(["example.com/ok"])
+            with self.assertRaisesRegex(check.CheckError, "example.com/one, example.com/two"):
+                check.run_other_packages(["example.com/two", "example.com/ok", "example.com/one"])
+
+    def test_failed_browser_suite_fails_the_gate_after_the_others_ran(self):
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, int(command[-1] == "bad.mjs"), stdout="# pass 1\n# skipped 0\n")
+
+        with (
+            mock.patch.object(check.subprocess, "run", side_effect=run) as started,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(check.CheckError, "bad.mjs"),
+        ):
+            check.run_browser_suites(["bad.mjs", "good.mjs"], env={})
+        self.assertEqual(started.call_count, 2)
+
+    def test_a_suite_that_skipped_itself_fails_the_gate(self):
+        for output, reason in (("", "ran no test"), ("# pass 0\n# skipped 3\n", "ran no test"), ("ℹ pass 1\nℹ skipped 2\n", "skipped 2")):
+            with (
+                self.subTest(output),
+                mock.patch.object(check.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(check.CheckError, f"idle.mjs {reason}"),
+            ):
+                check.run_browser_suites(["idle.mjs"], env={})
+        allowed = next(iter(check.ALLOWED_BROWSER_SKIPS))
+        self.assertEqual(check.idle_browser_suite(allowed, "# pass 1\n# skipped 1\n"), "")
+
+    def test_an_unregistered_browser_suite_fails_the_gate(self):
+        with tempfile.TemporaryDirectory() as root:
+            tests = Path(root) / "scripts" / "test" / "nested"
+            tests.mkdir(parents=True)
+            (tests / "helper.mjs").write_text("process.env.COLLIE_TEST_PLAYWRIGHT;\n")
+            (tests / "plain.test.mjs").write_text('import "node:test";\n')
+            with mock.patch.object(check, "ROOT", Path(root)):
+                check.check_browser_registration()
+                for source in ('import { chromium } from "playwright";', 'require("playwright-core")', "await import('@playwright/test')"):
+                    with self.subTest(source):
+                        direct = tests / "direct.test.mjs"
+                        direct.write_text(source + "\n")
+                        with self.assertRaisesRegex(check.CheckError, "scripts/test/nested/direct.test.mjs"):
+                            check.check_browser_registration()
+                        direct.unlink()
+                (tests / "panel.test.mjs").write_text('import { open } from "./helper.mjs";\n')
+                with self.assertRaisesRegex(check.CheckError, "scripts/test/nested/panel.test.mjs"):
+                    check.check_browser_registration()
+                with mock.patch.dict(check.UNREGISTERED_BROWSER_TESTS, {"scripts/test/nested/panel.test.mjs": "reason"}):
+                    check.check_browser_registration()
+
+    def test_every_browser_suite_is_registered_once_and_exists(self):
+        check.check_browser_registration()
+        self.assertEqual(len(set(check.BROWSER_TESTS)), len(check.BROWSER_TESTS))
+        for name in (*check.BROWSER_TESTS, *check.UNREGISTERED_BROWSER_TESTS):
+            self.assertTrue((check.ROOT / name).is_file(), name)
+        self.assertLessEqual(check.CDP_BROWSER_TESTS | set(check.ALLOWED_BROWSER_SKIPS), set(check.BROWSER_TESTS) | set(check.UNREGISTERED_BROWSER_TESTS))
+        self.assertFalse(set(check.BROWSER_TESTS) & set(check.UNREGISTERED_BROWSER_TESTS))
+        self.assertTrue(all(check.UNREGISTERED_BROWSER_TESTS.values()))
+
+
+class ReuseTests(unittest.TestCase):
+    TREE = "a" * 40
+    REPO = "example/project"
+
+    def plan(self, **changes):
+        return {**check.full_plan([], [package("example.com/other")]), **changes}
+
+    def green_run(self, **changes):
+        return {
+            "id": 7, "html_url": "https://example.com/runs/7", "path": ci_reuse.WORKFLOW_PATH,
+            "event": "push", "status": "completed", "conclusion": "success",
+            "head_repository": {"full_name": self.REPO}, "head_commit": {"tree_id": self.TREE},
+            **changes,
+        }
+
+    def find(self, run, earlier, needed=None, expired=False):
+        def gh(*args):
+            if args[0] == "run":
+                Path(args[args.index("--dir") + 1], ci_reuse.PLAN_FILE).write_text(json.dumps(earlier))
+                return ""
+            if "/artifacts?" in args[1]:
+                self.assertIn(ci_reuse.artifact_name(self.TREE), args[1])
+                return json.dumps({"artifacts": [{"expired": expired, "workflow_run": {"id": 7}}]})
+            return json.dumps(run)
+
+        with mock.patch.object(ci_reuse, "gh", side_effect=gh):
+            return ci_reuse.find(self.REPO, self.TREE, needed or self.plan())
+
+    def test_green_run_of_the_same_tree_is_reused(self):
+        self.assertEqual(self.find(self.green_run(), self.plan()), "https://example.com/runs/7")
+
+    def test_only_a_whole_green_push_run_of_this_tree_counts(self):
+        for changes in (
+            {"conclusion": "failure"},
+            {"conclusion": "cancelled"},
+            {"status": "in_progress", "conclusion": None},
+            {"event": "workflow_dispatch"},
+            {"path": ".github/workflows/other.yml"},
+            {"head_repository": {"full_name": "someone/fork"}},
+            {"head_commit": {"tree_id": "b" * 40}},
+        ):
+            with self.subTest(changes):
+                self.assertEqual(self.find(self.green_run(**changes), self.plan()), "")
+        self.assertEqual(self.find(self.green_run(), self.plan(), expired=True), "")
+
+    def test_a_narrower_earlier_plan_is_not_reused(self):
+        for changes in ({"build": False}, {"internal_duomu": False}, {"frontend": False}, {"go_packages": []}):
+            with self.subTest(changes):
+                self.assertEqual(self.find(self.green_run(), self.plan(**changes)), "")
+        needed = self.plan(frontend=False, go_packages=[])
+        self.assertTrue(self.find(self.green_run(), self.plan(frontend=False), needed))
+
+    def test_lookup_failure_runs_the_checks(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="go-reuse-test-") as directory:
+            plan = Path(directory) / "plan.json"
+            plan.write_text(json.dumps(self.plan()))
+            with (
+                mock.patch.object(ci_reuse, "gh", side_effect=subprocess.TimeoutExpired("gh", 30)),
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors),
+            ):
+                self.assertEqual(ci_reuse.main(["--repo", self.REPO, "--tree", self.TREE, "--plan", str(plan)]), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("running the checks", errors.getvalue())
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """Real repositories; only the GitHub answers are simulated."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="release-gate-test-")
+        self.addCleanup(scratch.cleanup)
+        self.origin, self.work = Path(scratch.name, "origin"), Path(scratch.name, "work")
+        self.git("init", "--quiet", "--bare", "--initial-branch=main", str(self.origin), cwd=scratch.name)
+        self.git("clone", "--quiet", str(self.origin), str(self.work), cwd=scratch.name)
+        self.commits = [self.commit(f"change {index}") for index in range(4)]
+        self.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.states = {"go.yml": ["success"], "web-e2e.yml": ["success"]}
+        self.asked = []
+        self.on_wait = lambda seconds: None
+
+    def change(self, path):
+        target = self.work / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(target.name + str(len(list(self.work.rglob("*")))), encoding="utf-8")
+        self.git("add", "-A")
+        commit = self.commit(f"change {path}")
+        self.git("push", "--quiet", "origin", "HEAD:refs/heads/main")
+        return commit
+
+    def git(self, *args, cwd=None):
+        identity = ("-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                    "-c", "tag.gpgsign=false", "-c", "core.hooksPath=/dev/null")
+        return subprocess.run(["git", *identity, *args], cwd=cwd or self.work, check=True, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def release(self, revision):
+        self.git("push", "--quiet", "origin", f"{revision}:refs/heads/release")
+
+    def tag(self, name, revision):
+        self.git("tag", "-a", name, revision, "-m", name)
+        self.git("push", "--quiet", "origin", f"refs/tags/{name}")
+
+    def decide(self, revision, wait_seconds=0):
+        def runs(repo, workflow):
+            self.asked.append(workflow)
+            answers = self.states[workflow]
+            answer = answers.pop(0) if len(answers) > 1 else answers[0]
+            if isinstance(answer, str):
+                answer = {revision: answer}
+            return {commit: (state, "https://example.com/run") for commit, state in answer.items()}
+
+        previous = os.getcwd()
+        os.chdir(self.work)
+        try:
+            with (
+                mock.patch.object(release_gate, "main_runs", side_effect=runs),
+                mock.patch.object(release_gate, "time", mock.Mock(monotonic=time.monotonic, sleep=self.on_wait)),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                return release_gate.decide("example/project", revision, wait_seconds)
+        finally:
+            os.chdir(previous)
+
+    def test_an_older_green_main_commit_can_be_released_while_main_moves_on(self):
+        self.tag("v2026.0101.9", self.commits[0])
+        self.tag("v2026.0101.10", self.commits[1])
+        self.release(self.commits[2])
+        self.assertTrue(self.decide(self.commits[2]))
+        self.assertEqual(self.asked, ["go.yml", "web-e2e.yml"])
+
+    def test_a_replaced_tip_is_left_to_the_newer_run(self):
+        self.release(self.commits[2])
+        self.release(self.commits[3])
+        self.assertFalse(self.decide(self.commits[2]))
+        self.assertEqual(self.asked, [])
+
+    def test_commits_outside_main_are_refused(self):
+        outside = self.commit("never merged")
+        self.release(outside)
+        with self.assertRaisesRegex(release_gate.Refused, "not on main"):
+            self.decide(outside)
+
+    def test_going_back_behind_the_last_release_is_refused(self):
+        self.tag("v2026.0101.9", self.commits[0])
+        self.tag("v2026.0101.10", self.commits[2])
+        self.release(self.commits[1])
+        with self.assertRaisesRegex(release_gate.Refused, "v2026.0101.10"):
+            self.decide(self.commits[1])
+
+    def test_an_interrupted_release_of_the_same_commit_can_resume(self):
+        self.tag("v2026.0101.1", self.commits[2])
+        self.release(self.commits[2])
+        self.assertTrue(self.decide(self.commits[2]))
+
+    def test_every_check_must_be_green_on_main(self):
+        self.release(self.commits[2])
+        for workflow, state in (
+            ("go.yml", "failure"), ("go.yml", "cancelled"), ("go.yml", {}), ("go.yml", "running"),
+            ("web-e2e.yml", "failure"), ("web-e2e.yml", "cancelled"), ("web-e2e.yml", {}), ("web-e2e.yml", "running"),
+        ):
+            with self.subTest(workflow=workflow, state=state):
+                self.states = {"go.yml": ["success"], "web-e2e.yml": ["success"], workflow: [state]}
+                with self.assertRaisesRegex(release_gate.Refused, workflow):
+                    self.decide(self.commits[2], wait_seconds=-1)
+
+    def test_a_later_documentation_commit_does_not_vouch_for_unfinished_code(self):
+        code = self.change("web/app.js")
+        docs = self.change("docs/guide.md")
+        self.release(docs)
+        for state, accepted in (("failure", False), ("running", False), ("success", True)):
+            with self.subTest(state):
+                self.states = {"go.yml": [{docs: "success"}], "web-e2e.yml": [{code: state}]}
+                if accepted:
+                    self.assertTrue(self.decide(docs, wait_seconds=-1))
+                else:
+                    with self.assertRaisesRegex(release_gate.Refused, "web-e2e.yml"):
+                        self.decide(docs, wait_seconds=-1)
+        # The code changed again, but nothing replayed it.
+        latest = self.change("web/app.js")
+        self.release(latest)
+        self.states = {"go.yml": ["success"], "web-e2e.yml": [{code: "success"}]}
+        with self.assertRaisesRegex(release_gate.Refused, "no run covers the latest changes"):
+            self.decide(latest)
+
+    def test_waiting_ends_when_a_newer_tip_arrives(self):
+        self.release(self.commits[2])
+        self.states["go.yml"] = ["running"]
+        self.on_wait = lambda seconds: self.release(self.commits[3])
+        self.assertFalse(self.decide(self.commits[2], wait_seconds=60))
+        self.assertEqual(self.asked, ["go.yml"])
+
+    def test_main_checks_start_from_the_newest_green_commit(self):
+        first, broken, docs = self.change("a.go"), self.change("b.go"), self.change("docs/c.md")
+        # Main was fast-forwarded to a merge that has the old tip as its second parent.
+        self.git("checkout", "--quiet", "-b", "side", self.commits[0])
+        self.git("merge", "--quiet", "--no-ff", "--no-edit", docs)
+        merged = self.git("rev-parse", "HEAD")
+        previous = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, previous)
+        states = {first: "success", broken: "failure", docs: "running", merged: "success"}
+        for revision, expected in ((merged, first), (docs, first), (first, "")):
+            with mock.patch.object(ci_runs, "main_runs", return_value={c: (s, "") for c, s in states.items()}):
+                self.assertEqual(ci_runs.proven_base("example/project", revision), expected)
+        states[docs] = "success"
+        with mock.patch.object(ci_runs, "main_runs", return_value={c: (s, "") for c, s in states.items()}):
+            self.assertEqual(ci_runs.proven_base("example/project", merged), docs)
+
+    def test_the_signing_job_runs_nothing_before_the_gate(self):
+        workflow = (check.ROOT / ".github/workflows/publish-release.yml").read_text(encoding="utf-8")
+        gate = workflow[workflow.index("  gate:"):workflow.index("  publish:")]
+        publish = workflow[workflow.index("  publish:"):workflow.index("  backfill:")]
+        for forbidden in ("secrets.", "environment:", ": write", "ref: ${{ github.event.workflow_run.head_sha }}"):
+            self.assertNotIn(forbidden, gate)
+        self.assertIn("ref: ${{ github.event.repository.default_branch }}", gate)
+        self.assertIn("    needs: gate\n    if: needs.gate.outputs.state == 'ready'\n", publish)
+        self.assertIn("internal/duomu/**", release_gate.covered_paths("web-e2e.yml"))
+
+    def test_running_checks_are_awaited(self):
+        self.release(self.commits[2])
+        self.states = {"go.yml": ["running", "running", "success"], "web-e2e.yml": ["running", "success"]}
+        self.assertTrue(self.decide(self.commits[2], wait_seconds=60))
 
 
 class RetryIntegrationTests(unittest.TestCase):
@@ -264,6 +671,40 @@ func TestStable(t *testing.T) {
             self.assertIn("flaky Go tests passed on retry", output)
             self.assertNotIn("::warning", output)
             self.assertEqual((root / "stable.log").read_text(), "ran\n")
+
+    def test_all_processes_of_a_shard_run_and_failures_are_retried_together(self):
+        source = "package shardtest\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n" + "".join(f"""
+func TestFlaky{index}(t *testing.T) {{
+\tif _, err := os.Stat("attempt{index}"); err != nil {{
+\t\tos.WriteFile("attempt{index}", nil, 0o600)
+\t\tt.Fatal("first attempt fails")
+\t}}
+}}
+""" for index in range(3))
+        with tempfile.TemporaryDirectory(prefix="go-shard-test-") as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/shardtest\n\ngo 1.25.0\n")
+            (root / "shard_test.go").write_text(source)
+            returncode, output = self.run_shards(root, ["--procs", "3"])
+            self.assertEqual(returncode, 0, output)
+            self.assertIn("3 of 3 test(s) in 3 process(es)", output)
+            self.assertIn("Retrying 3 failed test(s) once: TestFlaky0, TestFlaky1, TestFlaky2", output)
+
+    def test_panic_in_one_process_is_not_retried(self):
+        source = """package shardtest
+
+import "testing"
+
+func TestPanics(t *testing.T) { panic("boom") }
+func TestStable(t *testing.T) {}
+"""
+        with tempfile.TemporaryDirectory(prefix="go-shard-test-") as directory:
+            root = Path(directory)
+            (root / "go.mod").write_text("module example.com/shardtest\n\ngo 1.25.0\n")
+            (root / "shard_test.go").write_text(source)
+            returncode, output = self.run_shards(root, ["--procs", "2"])
+            self.assertNotEqual(returncode, 0)
+            self.assertIn("not retrying", output)
 
     def test_parallel_processes_keep_retry_state_and_output_isolated(self):
         source = r'''package shardtest

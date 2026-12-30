@@ -27,6 +27,7 @@ duomuApp.register(function* (shared) {
   function ask({ title, text = "", value, ok = globalThis.DuomuI18n?.t("common.ok") ?? "确定", warn = false, compact = false }) {
     askEnd?.("");
     if (askDlg.open) askDlg.close("");
+    shared.resetSheetEdits?.(askDlg);
     (0, shared.$)("#ask-title").textContent = title;
     (0, shared.$)("#ask-text").textContent = text;
     (0, shared.$)("#ask-text").hidden = !text;
@@ -132,9 +133,9 @@ duomuApp.register(function* (shared) {
   // A running Claude Code renames itself by its /rename; the others by their own API.
   const typesRename = (r) => r.src === "pane" && r.kind === "claude";
   function positionCtx(x, y, returnSel, focusIdx = 0) {
-    // A phone or a touch screen (an unfolded phone is wider than narrow())
-    // gets it in the middle, as the app's confirm; a mouse, at the pointer.
-    const center = (0, shared.narrow)() || shared.touchMQ.matches;
+    // A phone gets it in the middle, as the app's confirm; a mouse, at the
+    // pointer; an unfolded phone, beside the row that was held.
+    const center = (0, shared.narrow)();
     ctxPop.classList.toggle("center", center);
     ctxBack.hidden = !center;
     ctxPop.hidden = false;
@@ -144,7 +145,9 @@ duomuApp.register(function* (shared) {
       ctxPop.style.cssText = "";
       ctxPop.style.minWidth = ctxMode === "project" ? "224px" : "200px";
       let px = x, py = y;
-      if (!px && !py && returnSel) {
+      const held = returnSel && shared.touchMQ.matches ? document.querySelector(returnSel)?.getBoundingClientRect() : null;
+      if (held && (held.width || held.height)) { px = held.right - 4; py = held.top; }
+      else if (!px && !py && returnSel) {
         const anchor = document.querySelector(returnSel)?.getBoundingClientRect();
         if (anchor) { px = anchor.left + 16; py = anchor.bottom + 4; }
       }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { after, before, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { demoDir, installDemoRoute } from "./activity-log-browser-harness.mjs";
 
 const playwright = process.env.COLLIE_TEST_PLAYWRIGHT;
@@ -237,6 +237,8 @@ test("main chat labels only Feishu messages at desktop and mobile widths", async
   }
 });
 
+// Every scenario owns its browser context, and most of its time is pointer delays.
+describe("scenarios", { concurrency: 2 }, () => {
 for (const scenario of cases) {
   test(`message toolbar: ${scenario.name}`, async t => {
     const { width, theme, washes, rich, shortcuts, mobile = false, coarse = mobile } = scenario;
@@ -360,3 +362,4 @@ for (const scenario of cases) {
     assert.match(await page.locator("#re-draft").innerText(), /把报告重新上传一下/);
   });
 }
+});

@@ -2,9 +2,13 @@ duomuApp.register(function* (shared) {
   "use strict";
   yield {
     get renderResourceAlerts() { return renderResourceAlerts; },
+    get closeResourceAlertPop() { return closePop; },
     get allAlertItems() { return lastItems; },
     get activeAlertItems() { return lastVisibleItems; },
+    get snoozedAlertItems() { return lastSnoozed; },
     get hasComputedAlerts() { return hasComputedAlerts; },
+    get topAlertInlineSnoozeId() { return inlineSnoozeScope === "wb" ? inlineSnoozeId : null; },
+    get handleTopAlertClick() { return handleTopAlertClick; },
   };
 
   const tx = (key, zh, vars) => (0, shared.tx)(key, zh, vars);
@@ -25,13 +29,20 @@ duomuApp.register(function* (shared) {
   };
 
   let lastSignature = "";
+  let lastWbSignature = "";
   let lastItems = [];
   let lastVisibleItems = [];
   let lastSnoozed = [];
   let hasComputedAlerts = false;
   let inlineSnoozeId = null;
+  let inlineSnoozeScope = null;
   let expiryTimer = null;
   const seenActiveIds = new Set();
+
+  function clearInlineSnooze() {
+    inlineSnoozeId = null;
+    inlineSnoozeScope = null;
+  }
 
   // Recall list popover/sheet reusing web/app-pickers.css (.pick-pop, .pick-pop.sheet, .pick-back).
   let pop = null;
@@ -57,7 +68,7 @@ duomuApp.register(function* (shared) {
         closePop(false);
       }
       if (inlineSnoozeId && !event.target.closest?.(".ta-inline-snooze") && !event.target.closest?.("[data-ta-snooze-open]")) {
-        inlineSnoozeId = null;
+        clearInlineSnooze();
         lastSignature = "";
         renderResourceAlerts();
       }
@@ -72,11 +83,15 @@ duomuApp.register(function* (shared) {
       if (inlineSnoozeId) {
         event.preventDefault();
         const prevId = inlineSnoozeId;
-        inlineSnoozeId = null;
+        const prevScope = inlineSnoozeScope;
+        clearInlineSnooze();
         lastSignature = "";
         renderResourceAlerts();
         const safeId = globalThis.CSS?.escape ? globalThis.CSS.escape(prevId) : prevId;
-        (0, shared.$)(`#resource-alert-bar [data-ta-snooze-open="${safeId}"]`)?.focus?.({ preventScroll: true });
+        const target = prevScope === "wb"
+          ? (0, shared.$)(`#v-wb [data-ta-snooze-open="${safeId}"]`)
+          : (0, shared.$)(`#resource-alert-bar [data-ta-snooze-open="${safeId}"]`);
+        target?.focus?.({ preventScroll: true });
       }
     });
     globalThis.addEventListener?.("resize", () => {
@@ -299,7 +314,8 @@ duomuApp.register(function* (shared) {
   }
 
   function renderRow(item) {
-    return model()?.renderRowHTML?.(item, { inlineSnoozeId, esc, ico, tx }) || "";
+    const barSnoozeId = inlineSnoozeScope === "wb" ? null : inlineSnoozeId;
+    return model()?.renderRowHTML?.(item, { inlineSnoozeId: barSnoozeId, esc, ico, tx }) || "";
   }
 
   function syncHeadRecallButton(snoozed) {
@@ -395,17 +411,20 @@ duomuApp.register(function* (shared) {
     if (typeof shared.syncDockBadge === "function") shared.syncDockBadge();
 
     if (inlineSnoozeId && !reconciled.visible.some((i) => i.id === inlineSnoozeId)) {
-      inlineSnoozeId = null;
+      clearInlineSnooze();
     }
 
     const lang = globalThis.DuomuI18n?.getLang?.() || "zh";
-    const signature = JSON.stringify([
+    const dataSignature = JSON.stringify([
       lang,
-      inlineSnoozeId,
       reconciled.visible.map((i) => [i.id, i.sev, i.title, i.reason, i.titleAttr, i.muted, i.canMute, i.canDismiss, i.actions || null]),
       reconciled.snoozed.map((i) => [i.id, i.sev, i.title, i.snooze?.mode, i.snooze?.until]),
     ]);
+    const signature = JSON.stringify([inlineSnoozeScope, inlineSnoozeId, dataSignature]);
     if (signature === lastSignature) return;
+    const wbSignature = JSON.stringify([inlineSnoozeScope === "wb" ? inlineSnoozeId : null, dataSignature]);
+    const wbChanged = wbSignature !== lastWbSignature;
+    lastWbSignature = wbSignature;
     lastSignature = signature;
 
     syncHeadRecallButton(reconciled.snoozed);
@@ -418,20 +437,29 @@ duomuApp.register(function* (shared) {
       bar.hidden = true;
       bar.replaceChildren();
       shared.taskDock?.syncPanel?.();
+      if (shared.view === "wb") shared.workbench?.refreshAgenda?.();
+      else if (wbChanged) shared.tabShell?.parkedStale?.("today");
       return;
     }
 
     bar.innerHTML = reconciled.visible.map(renderRow).join("");
     bar.hidden = false;
     shared.taskDock?.syncPanel?.();
+    if (shared.view === "wb") shared.workbench?.refreshAgenda?.();
+    else if (wbChanged) shared.tabShell?.parkedStale?.("today");
   }
 
-  const barEl = (0, shared.$)("#resource-alert-bar");
-  barEl?.addEventListener("click", async (event) => {
+  async function handleTopAlertClick(event) {
+    const scope = event.currentTarget || event.target?.closest?.("#resource-alert-bar, #v-wb") || barEl;
+    const title = event.target.closest('#resource-alert-bar .ta-row[data-alert-source="failover"] .ta-title');
+    if (title && title.scrollHeight > title.clientHeight && getComputedStyle(title).webkitLineClamp === "2") {
+      (0, shared.toast)(title.textContent);
+      return true;
+    }
     const restartBtn = event.target.closest("[data-ta-router-restart]");
     if (restartBtn) {
       event.stopPropagation();
-      if (restartBtn.disabled || restartBtn.getAttribute("aria-busy") === "true") return;
+      if (restartBtn.disabled || restartBtn.getAttribute("aria-busy") === "true") return true;
       (0, shared.busy)(restartBtn, true);
       try {
         await (0, shared.api)("/api/super/router/restart", { method: "POST", body: {} });
@@ -441,33 +469,35 @@ duomuApp.register(function* (shared) {
       } finally {
         (0, shared.busy)(restartBtn, false);
       }
-      return;
+      return true;
     }
     const reconnectBtn = event.target.closest("[data-ta-reconnect]");
     if (reconnectBtn) {
       event.stopPropagation();
       shared.connect?.();
-      return;
+      return true;
     }
     const openBtn = event.target.closest("[data-ta-snooze-open]");
     if (openBtn) {
       event.stopPropagation();
       ensurePop();
+      const inWb = Boolean(openBtn.closest?.("#v-wb") || (!openBtn.closest?.("#resource-alert-bar") && shared.view === "wb"));
+      inlineSnoozeScope = inWb ? "wb" : "bar";
       inlineSnoozeId = openBtn.dataset.taSnoozeOpen;
       lastSignature = "";
       renderResourceAlerts();
-      const capsule = barEl?.querySelector?.(".ta-inline-snooze");
+      const capsule = scope?.querySelector?.(".ta-inline-snooze") || barEl?.querySelector?.(".ta-inline-snooze");
       capsule?.scrollIntoView?.({ block: "nearest" });
       capsule?.querySelector?.(".ta-dur-btn")?.focus?.({ preventScroll: true });
-      return;
+      return true;
     }
     const cancelBtn = event.target.closest("[data-ta-snooze-cancel]");
     if (cancelBtn) {
       event.stopPropagation();
-      inlineSnoozeId = null;
+      clearInlineSnooze();
       lastSignature = "";
       renderResourceAlerts();
-      return;
+      return true;
     }
     const pickBtn = event.target.closest("[data-ta-pick]");
     if (pickBtn) {
@@ -475,29 +505,36 @@ duomuApp.register(function* (shared) {
       const M = model();
       const item = lastItems.find((entry) => entry.id === pickBtn.dataset.itemId);
       const dur = pickBtn.dataset.taPick;
-      inlineSnoozeId = null;
-      if (!M || !item) return;
+      clearInlineSnooze();
+      if (!M || !item) return true;
       const next = M.snoozeItem(M.readSnoozed(), item, dur, Date.now());
       M.writeSnoozed(next);
       lastSignature = "";
       renderResourceAlerts();
-      return;
+      return true;
     }
     const muteBtn = event.target.closest("[data-resource-mute]");
     if (muteBtn) {
-      if (muteBtn.disabled) return;
+      event.stopPropagation?.();
+      if (muteBtn.disabled) return true;
       const id = muteBtn.dataset.resourceMute;
       const item = lastItems.find((entry) => entry.id === id);
       if (item) await muteAlertItem(item, muteBtn);
-      return;
+      return true;
     }
     const dismissBtn = event.target.closest("[data-ta-dismiss], [data-resource-dismiss]");
     if (dismissBtn) {
+      event.stopPropagation?.();
       const id = dismissBtn.dataset.taDismiss || dismissBtn.dataset.resourceDismiss;
       const item = lastItems.find((entry) => entry.id === id || entry.dismissId === id);
       if (item) await dismissAlertItem(item, dismissBtn);
+      return true;
     }
-  });
+    return false;
+  }
+
+  const barEl = (0, shared.$)("#resource-alert-bar");
+  barEl?.addEventListener("click", handleTopAlertClick);
 
   const headRecallBtn = (0, shared.$)("#top-alert-recall-btn");
   headRecallBtn?.addEventListener?.("click", (event) => {
@@ -507,7 +544,7 @@ duomuApp.register(function* (shared) {
 
   globalThis.DuomuI18n?.onChange?.(() => {
     closePop(false);
-    inlineSnoozeId = null;
+    clearInlineSnooze();
     lastSignature = "";
     renderResourceAlerts();
   });
@@ -517,7 +554,7 @@ duomuApp.register(function* (shared) {
     if (!key) return;
     if (event.key !== null && event.key !== key) return;
     closePop(false);
-    inlineSnoozeId = null;
+    clearInlineSnooze();
     lastSignature = "";
     renderResourceAlerts({ readOnlySnooze: true });
   });

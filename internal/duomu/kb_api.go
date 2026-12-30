@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -21,8 +22,10 @@ func (s *Server) kbRoutes(mux *http.ServeMux) {
 	// Retry must stay outside kbOnly: it is the recovery path from the error
 	// state, where kbOn() is false and every resource endpoint answers 409.
 	mux.Handle("POST /api/super/kb/retry", s.auth(http.HandlerFunc(s.retryKB)))
+	mux.Handle("POST /api/super/kb/outbox/reingest", s.auth(http.HandlerFunc(s.reingestKBFailed)))
 
 	if s.kbPlacement != nil {
+		mux.Handle("POST /api/super/kb/recovery", s.auth(http.HandlerFunc(s.recoverKBPlacement)))
 		mux.Handle("POST /api/super/kb/machine", s.auth(http.HandlerFunc(s.moveKBMachine)))
 	}
 	s.kbResourceRoutes(mux)
@@ -94,22 +97,36 @@ func (s *Server) getKBSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings := kb.currentSettings()
-	_, status, lastErr, rev := s.sup.kbStateView()
-	out := map[string]any{"settings": settings, "status": status, "status_error": lastErr, "rev": rev}
-	var placementGeneration *kbGenerationStatus
+	out := map[string]any{}
+	var owner *kbOwnerView
+	var status, lastErr string
+	var rev uint64
 	if p := s.kbPlacement; p != nil {
-		placement := p.uiStatus()
+		view := p.view.Load()
+		placement := p.statusFor(view)
 		settings.Machine = placement.Machine
-		out["settings"], out["placement"] = settings, placement
-		observed := p.view.Load().Owner.Generation
-		if observed.State == "" {
-			observed.State = "paused"
-		}
-		placementGeneration = &observed
+		out["placement"] = placement
+		status, lastErr, rev = view.Status, view.Owner.Error, view.Rev
+		owner = &view.Owner
+	} else {
+		_, status, lastErr, rev = s.sup.kbStateView()
 	}
+	out["settings"], out["status"], out["status_error"], out["rev"] = settings, status, lastErr, rev
 	if master, device := s.identity(r); master || device != nil && device.Kind == "browser" {
-		if placementGeneration != nil {
-			out["generation"] = *placementGeneration
+		if owner != nil {
+			// No owner observation is not evidence of an empty queue.
+			out["ingestion"] = nil
+			if owner.Ingestion.Known {
+				out["ingestion"] = owner.Ingestion
+			}
+			switch {
+			case !settings.Enabled:
+				out["generation"] = kbGenerationStatus{State: "paused"}
+			case status != kbStatusOn || owner.Generation.State == "":
+				out["generation"] = map[string]string{"state": "unknown"}
+			default:
+				out["generation"] = owner.Generation
+			}
 		} else {
 			generation, err := kb.generationStatus(r.Context(), settings, status)
 			if err != nil {
@@ -117,6 +134,16 @@ func (s *Server) getKBSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out["generation"] = generation
+			out["ingestion"] = nil
+			// The local catalog is initialized lazily on first enable.
+			if status == kbStatusOn {
+				ingestion, err := kb.ingestionStatus(r.Context())
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				out["ingestion"] = ingestion
+			}
 		}
 		if s.herdr != nil {
 			out["machines"] = s.extMachineViews()
@@ -232,6 +259,9 @@ func (s *Server) kbOverview(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	status, lastErr, rev, _ := s.kbResourceEngine().snapshot()
+	if _, warning := s.kbResourceEngine().generationWarning(); status == kbStatusOn && warning != "" {
+		lastErr = warning
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": status, "status_error": lastErr, "rev": rev,
@@ -300,21 +330,25 @@ func (s *Server) kbEntryDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	links, err := (&kbCorrect{db: db}).detailedLinks(view.ID)
+	links, linksErr := (&kbCorrect{db: db}).detailedLinks(view.ID)
+	if linksErr != nil {
+		// An unavailable relationship graph must not expose unverified links.
+		links = []kbLinkView{}
+	}
+	notes, err := s.kbResourceEngine().store.readNote(view.ID)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	notes := ""
-	if view.Status != kbObjectTrashed {
-		notes, err = s.kbResourceEngine().store.readNote(view.ID)
-		if err != nil {
-			fail(w, err)
-			return
-		}
+	// The browser's removed-links drawer needs handles for reallow.
+	if !s.kbCanManageLinks(r) {
+		links = kbActiveLinks(links)
 	}
 	targets := []kbPortraitTarget{{view.ID, view.Kind}}
 	for _, link := range links {
+		if link.State == kbLinkExcluded {
+			continue
+		}
 		targets = append(targets, kbPortraitTarget{link.TargetID, link.Kind})
 	}
 	portraits, portraitsErr := s.loadKBPortraits(r.Context(), targets)
@@ -332,6 +366,7 @@ func (s *Server) kbEntryDetail(w http.ResponseWriter, r *http.Request) {
 			logKBPresentationError(part, err)
 		}
 	}
+	markPartial("links", linksErr)
 	markPartial("portraits", portraitsErr)
 	if item != nil {
 		resp["item"] = item
@@ -358,4 +393,16 @@ func (s *Server) kbEntryDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) kbCanManageLinks(r *http.Request) bool {
+	if s.kbOwnerEngine != nil {
+		return kbResourceCallerFromRequest(r).human
+	}
+	master, device := s.identity(r)
+	return master || device != nil && device.Kind == "browser"
+}
+
+func kbActiveLinks(links []kbLinkView) []kbLinkView {
+	return slices.DeleteFunc(links, func(l kbLinkView) bool { return l.State == kbLinkExcluded })
 }

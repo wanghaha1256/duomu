@@ -7,7 +7,7 @@ duomuApp.register(function* (shared) {
 
   const t = (key, fallback, vars) => shared.tx(key, fallback, vars);
   const esc = (value) => shared.esc(String(value ?? ""));
-  const quickMQ = matchMedia("(max-width: 760px), (max-width: 1100px) and (pointer: coarse), (max-height: 500px) and (pointer: coarse)");
+  const quickMQ = matchMedia("(max-width: 599.98px), (max-width: 1100px) and (pointer: coarse), (max-height: 500px) and (pointer: coarse)");
   const entry = (0, shared.$)("#quickview-btn");
   if (!entry) return;
 
@@ -226,6 +226,8 @@ duomuApp.register(function* (shared) {
     (0, shared.replaceQuickviewTarget)(hash);
     (0, shared.route)();
     (0, shared.restoreQuickviewReturn)();
+    // Search took the drawer's own step, so Back returns to where the drawer was opened.
+    if (openSearch) history.replaceState({ ...history.state, quickSearch: shared.navCur }, "");
     if (openSearch) requestAnimationFrame(() => {
       const panel = (0, shared.$)("#super-search");
       if (panel && !panel.open) (0, shared.$)("#super-search-btn")?.click();

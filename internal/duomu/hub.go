@@ -69,7 +69,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		case r.URL.Path == "/api/file" && r.Header.Get("Sec-Fetch-Dest") == "document" && isHTMLFileRequest(r.URL.Query()):
 			h(w, r)
 			return
-		case r.URL.Path == fileDirectoryPath, r.URL.Path == fileDiffPath, r.URL.Path == "/api/dirs", r.URL.Path == fsCompletePath, r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/transcript/search", r.URL.Path == "/api/models", r.URL.Path == "/api/commands", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/sysmon", r.URL.Path == tokenBucketsPath, r.URL.Path == "/api/sub-usage", r.URL.Path == "/api/sub-usage/inventory", r.URL.Path == "/api/sub-usage/probe":
+		case r.URL.Path == fileDirectoryPath, r.URL.Path == fileDiffPath, r.URL.Path == "/api/dirs", r.URL.Path == fsCompletePath, r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", strings.HasPrefix(r.URL.Path, uploadXferPath), r.URL.Path == "/api/transcript", r.URL.Path == "/api/transcript/search", r.URL.Path == "/api/models", r.URL.Path == "/api/commands", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/sysmon", r.URL.Path == tokenBucketsPath, r.URL.Path == "/api/sub-usage", r.URL.Path == "/api/sub-usage/inventory", r.URL.Path == "/api/sub-usage/probe":
 			machine = r.URL.Query().Get("machine")
 			if r.URL.Path == "/api/update" {
 				// The hub already knows the latest release; a node that reaches
@@ -148,22 +148,37 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			reader = s.readerCacheWrite(r, machine, q.Get("path"), mode)
 		}
 	}
+	nodeUpgrade := path == "/api/update" && r.Method == http.MethodPost
 	client, err := s.herdr.Client(machine)
 	if err != nil {
 		if s.serveCachedReaderFile(w, reader.key) {
 			return
 		}
+		if nodeUpgrade && !isNodeConnRestarting(s, machine, s.restartNow()) && !s.isMachineUpgradeRestarting(machine) {
+			s.failMachineUpgrade(machine, upgradeErrOffline, "电脑当前离线")
+		}
 		writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
 		return
 	}
 	started := time.Now()
-	nodeUpgrade := path == "/api/update" && r.Method == http.MethodPost && s.sup != nil
+	supNodeUpgrade := nodeUpgrade && s.sup != nil
 	nodeUpgradeFinished := false
+	nodeUpgradeSettled := false
 	if nodeUpgrade {
-		s.sup.beginNodeUpgradeRequest(machine)
+		s.beginMachineUpgrade(machine, r.URL.Query().Get("tag"))
+		if supNodeUpgrade {
+			s.sup.beginNodeUpgradeRequest(machine)
+		}
 		defer func() {
-			if !nodeUpgradeFinished {
+			if supNodeUpgrade && !nodeUpgradeFinished {
 				s.sup.finishNodeUpgradeRequest(machine, false, s.sup.now())
+			}
+			if !nodeUpgradeSettled {
+				if isNodeConnRestarting(s, machine, s.restartNow()) {
+					s.markMachineUpgradeRestarting(machine, r.URL.Query().Get("tag"))
+				} else {
+					s.failMachineUpgrade(machine, "", "更新请求中断")
+				}
 			}
 		}()
 	}
@@ -178,6 +193,12 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			pr.Out.URL.RawQuery = q.Encode()
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			delDualHeader(pr.Out.Header, xferOwnerHeader)
+			if strings.HasPrefix(path, uploadXferPath) {
+				if owner := s.xferPrincipal(pr.In); owner != "" {
+					pr.Out.Header.Set(xferOwnerHeader, owner)
+				}
+			}
 			if reader.key.device != "" {
 				// Let the transport decode the node response. The cache
 				// holds preview bytes and the hub negotiates its own gzip.
@@ -249,12 +270,20 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 				return nil
 			}
 			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+				if nodeUpgrade && resp.StatusCode >= 400 {
+					nodeUpgradeSettled = true
+					s.failMachineUpgrade(machine, "", resp.Status)
+				}
 				return nil
 			}
-			b, err := io.ReadAll(resp.Body)
+			const proxyJSONLimit = 128 << 20
+			b, err := io.ReadAll(io.LimitReader(resp.Body, proxyJSONLimit+1))
 			resp.Body.Close()
 			if err != nil {
 				return err
+			}
+			if int64(len(b)) > proxyJSONLimit {
+				return fmt.Errorf("node JSON response exceeds %d bytes", proxyJSONLimit)
 			}
 			// Confirm the node restart grace only once the node returns 200 OK
 			// with a real upgrade (about to exec in 800ms): slow downloads do
@@ -262,14 +291,31 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			// concurrent 409s cannot clear another request's grace, and a
 			// tunnel close racing microseconds ahead of 200 is folded into
 			// the upgrade grace via finishNodeUpgradeRequest.
-			if nodeUpgrade && resp.StatusCode == http.StatusOK {
-				var up struct {
-					OK     bool `json:"ok"`
-					Latest bool `json:"latest"`
-				}
-				if json.Unmarshal(b, &up) == nil && up.OK && !up.Latest {
-					nodeUpgradeFinished = true
-					s.sup.finishNodeUpgradeRequest(machine, true, s.sup.now())
+			if nodeUpgrade {
+				switch {
+				case resp.StatusCode == http.StatusOK:
+					var up struct {
+						OK      bool   `json:"ok"`
+						Latest  bool   `json:"latest"`
+						Version string `json:"version"`
+					}
+					if json.Unmarshal(b, &up) == nil && up.OK {
+						nodeUpgradeSettled = true
+						if !up.Latest {
+							s.markMachineUpgradeRestarting(machine, cmp.Or(strings.TrimSpace(up.Version), r.URL.Query().Get("tag")))
+							if supNodeUpgrade {
+								nodeUpgradeFinished = true
+								s.sup.finishNodeUpgradeRequest(machine, true, s.sup.now())
+							}
+						} else {
+							s.markMachineUpgradeAlreadyLatest(machine, up.Version)
+						}
+					}
+				case resp.StatusCode == http.StatusConflict:
+					nodeUpgradeSettled = true
+				case resp.StatusCode >= 400:
+					nodeUpgradeSettled = true
+					s.failMachineUpgrade(machine, "", extractJSONError(b, resp.Status))
 				}
 			}
 			pane := r.PathValue("id")
@@ -357,6 +403,14 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 			}
 			if r.Context().Err() == nil && s.serveCachedReaderFile(w, reader.key) {
 				return
+			}
+			if nodeUpgrade && !nodeUpgradeSettled {
+				nodeUpgradeSettled = true
+				if isNodeConnRestarting(s, machine, s.restartNow()) {
+					s.markMachineUpgradeRestarting(machine, r.URL.Query().Get("tag"))
+				} else {
+					s.failMachineUpgrade(machine, "", "连接中断："+err.Error())
+				}
 			}
 			writeJSON(w, 502, map[string]any{"error": "转发到 " + machine + " 失败：" + err.Error()})
 		},

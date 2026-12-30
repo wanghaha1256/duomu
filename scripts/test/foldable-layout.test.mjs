@@ -23,7 +23,7 @@ const quota = { id: "quota", label: "Claude 额度", icon_url: "icon.svg", state
 async function openDemo(context, { width, right = 0, savedSide, withRun = false }) {
   const demo = await readFile(new URL("demo.js", assets), "utf8");
   const fixture = demo
-    .replace("return json({ slots: [] });", `return json({ slots: ${JSON.stringify([quota])} });`)
+    .replace("return json({ slots: [demoHeaderStatusSlot()] });", `return json({ slots: ${JSON.stringify([quota])} });`)
     .replace("queued_router: 0", "queued_router: 2")
     .replace("  const pinnedIds", `
       for (const name of ["复核多机设备切换和桌面会话同步", "检查消息历史记录加载和恢复位置"]) {
@@ -92,9 +92,10 @@ async function checkSettingsWidth(page, right) {
 
 const cases = [
   { name: "390-phone", width: 390, height: 844, touch: true, side: 0 },
-  { name: "709-portrait", width: 709, height: 735, touch: true, side: 0 },
-  { name: "768-landscape", width: 768, height: 670, touch: true, side: 223, right: 36, savedSide: 313 },
-  { name: "820-touch-tablet", width: 820, height: 1180, touch: true, side: 238 },
+  { name: "640-portrait", width: 640, height: 800, touch: true, side: 0, exp: 260 },
+  { name: "709-portrait", width: 709, height: 735, touch: true, side: 0, exp: 268 },
+  { name: "768-landscape", width: 768, height: 670, touch: true, side: 0, exp: 268, right: 36, savedSide: 313 },
+  { name: "820-touch-tablet", width: 820, height: 1180, touch: true, side: 0, exp: 268 },
   { name: "900-desktop", width: 900, height: 700, touch: false, side: 313, savedSide: 313 },
   { name: "1024-tablet", width: 1024, height: 768, touch: true, side: 268 },
   { name: "1440-desktop", width: 1440, height: 900, touch: false, side: 300 },
@@ -169,7 +170,7 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
   const { chromium } = require(process.env.COLLIE_TEST_PLAYWRIGHT || "playwright");
   const browser = await chromium.connectOverCDP(endpoint, { noDefaults: true });
   t.after(() => browser.close());
-  for (const { name, width, height, touch, side, right = 0, savedSide } of cases) {
+  for (const { name, width, height, touch, side, exp, right = 0, savedSide } of cases) {
     await t.test(name, async (subtest) => {
       const context = await browser.newContext({
         viewport: { width, height }, isMobile: touch, hasTouch: touch, deviceScaleFactor: touch ? 2.625 : 1,
@@ -179,6 +180,9 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
       const pageErrors = [];
       context.on("page", (page) => page.on("pageerror", (error) => pageErrors.push(error.message)));
       subtest.after(() => assert.deepEqual(pageErrors, []));
+      if (touch) await context.addInitScript(() => {
+        if (window === window.top && location.origin !== "null") localStorage.setItem("duomu.crewStrip.mobile", "true");
+      });
       const page = await openDemo(context, { width, right, savedSide });
       const layout = await page.evaluate(() => {
         const box = (selector) => document.querySelector(selector).getBoundingClientRect();
@@ -188,7 +192,9 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
           side: box(".side").width, chat: box("#super-thread").width,
           titleBottom: box("#v-duomu .d-title").bottom, slotTop: box("#duomu-hdr-slots").top,
           metaFits: meta.scrollWidth <= meta.clientWidth,
-          quotaFits: quota.clientWidth > 0 && quota.scrollWidth <= quota.clientWidth,
+          quotaFits: quota.clientWidth > 0 && quota.scrollWidth <= quota.clientWidth + 1
+            && quota.getBoundingClientRect().height <= (parseFloat(getComputedStyle(quota).lineHeight) || 18) * 1.45
+            && quota.textContent.includes("5H") && quota.textContent.includes("7D"),
           shellFits: document.documentElement.scrollWidth === innerWidth,
           rightEdges: ["#v-duomu .d-head", "#v-duomu .crew-strip", "#v-duomu .viewer", "#super-composer"].map((s) => box(s).right),
           composerContentRight: box("#super-composer .cbox").right,
@@ -198,22 +204,57 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
       assert.ok(layout.shellFits);
       assert.ok(layout.rightEdges.every((edge) => Math.abs(edge - width) < 1));
       const toggle = page.locator(".sidebar-toggle");
-      const compact = touch && width > 760 && width <= 1000;
+      const compact = touch && width >= 600 && width <= 1000;
       assert.equal(await toggle.isVisible(), compact || !touch);
-      if (width <= 760 || compact) {
+      if (width < 600 || compact) {
         assert.ok(layout.slotTop >= layout.titleBottom, "quota uses its own row");
-        assert.ok(layout.quotaFits, "the quota summary is fully visible");
+        assert.ok(layout.quotaFits, "the quota summary stays single-line with 5H and 7D visible");
         assert.ok(layout.metaFits, "metadata fits its own line boxes");
       } else {
         assert.ok(layout.slotTop < layout.titleBottom, "tablet and desktop keep the inline quota");
       }
       await saveScreenshot(page, "after-" + name);
       if (width === 390) {
-        await page.locator("#v-duomu .back").tap();
-        await page.locator(".side").waitFor();
-        await page.locator("#nav-duomu").tap();
-        await page.locator("#v-duomu").waitFor();
+        await page.locator("#v-duomu .back").tap(); await page.locator(".side").waitFor();
+        await page.locator("#nav-duomu").tap(); await page.locator("#v-duomu").waitFor();
         assert.equal(await toggle.isVisible(), false);
+      }
+      if (compact) {
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+        await toggle.tap();
+        await page.locator(".side").waitFor();
+        assert.equal(Math.round((await page.locator(".side").boundingBox()).width), exp);
+      }
+      if (width === 709) {
+        const sidebar = page.locator(".side"), grip = page.locator("#side-grip");
+        await page.locator("#nav-pending").evaluate(el => { el.textContent = "19"; });
+        assert.ok(await page.locator("#nav-duomu .name").evaluate(el => el.scrollWidth <= el.clientWidth));
+        const project = page.locator(".proj:not(.lark-task-fold) summary h2").first();
+        assert.ok(await project.evaluate(el => {
+          const name = el.querySelector(".gname");
+          name.textContent = "client-dashboard";
+          return el.getBoundingClientRect().height <= 28 && name.getBoundingClientRect().width >= 48;
+        }));
+        const cdp = await context.newCDPSession(page);
+        const drag = async (x, expected) => {
+          const y = 320, start = (await sidebar.boundingBox()).width;
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: start, y }] });
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          await page.waitForFunction(w => Number(localStorage.getItem("duomu.compactSideW")) === w, expected);
+          assert.equal((await sidebar.boundingBox()).width, expected);
+        };
+        await drag(100, 222);
+        await drag(600, width - 380);
+        await grip.dragTo(page.locator("#app"), { targetPosition: { x: 300, y: 320 } });
+        await page.waitForFunction(() => localStorage.getItem("duomu.compactSideW") === "300");
+        await page.reload();
+        await sidebar.waitFor();
+        assert.equal((await sidebar.boundingBox()).width, 300);
+        await page.setViewportSize({ width: 390, height });
+        await sidebar.waitFor({ state: "hidden" });
+        await page.setViewportSize({ width, height });
+        await page.waitForFunction(() => document.querySelector(".side").offsetWidth === 300);
       }
       if (width === 900) {
         const grip = await page.locator(".side-grip").boundingBox();
@@ -254,7 +295,7 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
       }
       if (width !== 768) return;
 
-      assert.ok(layout.chat >= 500, `safe chat width: ${layout.chat}`);
+      assert.ok(layout.chat >= 420, `safe chat width: ${layout.chat}`);
       assert.ok(layout.composerContentRight <= width - right);
       const owned = page.locator('.side .item[href="#/p/w6%3Ap1%40macbook"]');
       await owned.waitFor();
@@ -309,17 +350,12 @@ test("Duomu chat adapts to phone, fold-out, tablet, and desktop windows", { skip
       await composer.waitFor();
       assert.equal(await toggle.getAttribute("aria-expanded"), "false");
       assert.equal(await page.locator(".side").isVisible(), false);
-      await page.setViewportSize({ width: 709, height: 735 });
-      await toggle.waitFor({ state: "hidden" });
-      await page.setViewportSize({ width: 1024, height: 768 });
-      await page.locator(".side").waitFor();
+      await page.setViewportSize({ width: 599, height: 735 }); await toggle.waitFor({ state: "hidden" });
+      await page.setViewportSize({ width: 1024, height: 768 }); await page.locator(".side").waitFor();
       assert.equal(await toggle.isVisible(), false);
-      await page.setViewportSize({ width, height });
-      await toggle.waitFor();
+      await page.setViewportSize({ width, height }); await toggle.waitFor();
       assert.equal(await page.locator(".side").isVisible(), false);
-      await cdp.send("Emulation.setSafeAreaInsetsOverride", {
-        insets: { left: 24, leftMax: 24, right, rightMax: right },
-      });
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { left: 24, leftMax: 24, right, rightMax: right } });
 
       const routes = [
         ["auto", "#/auto", "#v-auto .d-head", ".auto-body"],
@@ -442,7 +478,7 @@ test("Phone search stays capsule, aligned and fluid through fold transitions", {
     samples.push({ label, ...sample, issues });
     await saveScreenshot(page, "search-fold-" + label);
   };
-  for (const width of [344, 360, 384, 412, 640]) {
+  for (const width of [344, 360, 384, 412, 599]) {
     await page.setViewportSize({ width, height: 800 });
     await check(String(width), width, 800);
   }

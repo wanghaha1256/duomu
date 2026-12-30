@@ -88,6 +88,7 @@ duomuApp.register(function* (shared) {
     pinned = preferredPinned && open && (available >= MIN_WIDTH || blocked);
     obscured = pinned && blocked;
     const docked = pinned && !obscured;
+    shared.syncTaskPopover?.();
     if (!pinned) collapsed = false;
     if (!docked && drag && handle.hasPointerCapture(drag.id)) handle.releasePointerCapture(drag.id);
     width = Math.min(preferredWidth, Math.max(MIN_WIDTH, available));
@@ -217,9 +218,20 @@ duomuApp.register(function* (shared) {
   let observedUpdateBar = null;
   function syncLayoutMetrics() {
     const rootStyle = globalThis.document?.documentElement?.style;
+    const ub = globalThis.document?.getElementById?.("update-bar") || null;
+    if (ub !== observedUpdateBar) {
+      if (observedUpdateBar) observer.unobserve?.(observedUpdateBar);
+      observedUpdateBar = ub;
+      if (observedUpdateBar) observer.observe?.(observedUpdateBar);
+    }
+    const dec = decided || globalThis.document?.getElementById?.("decided") || null;
+    // Measure everything before writing: one write in between costs a second layout.
     const headRect = head?.getBoundingClientRect?.();
-    if (headRect && headRect.height > 0) {
-      rootStyle?.setProperty?.("--duomu-head-h", Math.ceil(headRect.height) + "px");
+    const headHeight = headRect && headRect.height > 0 ? Math.ceil(headRect.height) : 0;
+    const ubHeight = ub && !ub.hidden ? Math.ceil(ub.getBoundingClientRect?.().height || 0) : 0;
+    const decHeight = dec && !dec.hidden ? Math.ceil(dec.getBoundingClientRect?.().height || 0) : 0;
+    let overlayMax = null, lift = 0;
+    if (headHeight) {
       const chatTop = chat?.getBoundingClientRect?.().top || 0;
       const topLimit = Math.max(headRect.bottom || 0, chatTop);
       const ptxBar = $("#ptx-bar"), pendingWrap = $("#pending-wrap");
@@ -229,26 +241,26 @@ duomuApp.register(function* (shared) {
       const ptxVisible = !!(ptxRect && ptxRect.height > 0);
       const pendingVisible = !!(pendingRect && pendingRect.height > 0);
       const anchorTop = ptxVisible ? ptxRect.top : pendingVisible ? pendingRect.top : (composer?.getBoundingClientRect?.().top || 0);
-      if (anchorTop > 0) {
-        const avail = Math.max(0, Math.floor((anchorTop - 6) - (topLimit + 6)));
-        view.style.setProperty("--composer-overlay-max", avail + "px");
-      }
-      const lift = ptxVisible && pendingVisible ? Math.max(0, Math.ceil(pendingRect.top - ptxRect.top)) : 0;
-      view.style.setProperty("--pending-list-lift", lift + "px");
+      if (anchorTop > 0) overlayMax = Math.max(0, Math.floor((anchorTop - 6) - (topLimit + 6)));
+      if (ptxVisible && pendingVisible) lift = Math.max(0, Math.ceil(pendingRect.top - ptxRect.top));
     }
-    const ub = globalThis.document?.getElementById?.("update-bar") || null;
-    if (ub !== observedUpdateBar) {
-      if (observedUpdateBar) observer.unobserve?.(observedUpdateBar);
-      observedUpdateBar = ub;
-      if (observedUpdateBar) observer.observe?.(observedUpdateBar);
+    if (headHeight) {
+      rootStyle?.setProperty?.("--duomu-head-h", headHeight + "px");
+      // On the form that reads them: on the view, every message would inherit
+      // them and be restyled whenever the input grows.
+      if (overlayMax !== null) composer.style.setProperty("--composer-overlay-max", overlayMax + "px");
+      composer.style.setProperty("--pending-list-lift", lift + "px");
     }
-    const ubHeight = ub && !ub.hidden ? Math.ceil(ub.getBoundingClientRect?.().height || 0) : 0;
     if (ubHeight > 0) rootStyle?.setProperty?.("--update-bar-h", ubHeight + "px");
     else rootStyle?.removeProperty?.("--update-bar-h");
-    const dec = decided || globalThis.document?.getElementById?.("decided") || null;
-    const decHeight = dec && !dec.hidden ? Math.ceil(dec.getBoundingClientRect?.().height || 0) : 0;
     if (decHeight > 0) rootStyle?.setProperty?.("--decided-h", decHeight + "px");
     else rootStyle?.removeProperty?.("--decided-h");
+    globalThis.document?.body?.classList?.toggle?.("has-decided", decHeight > 0);
+  }
+
+  // Menus and dialogs are appended to <body> too; only the update bar matters here.
+  function onBodyChildren() {
+    if ((globalThis.document.getElementById?.("update-bar") || null) !== observedUpdateBar) syncLayoutMetrics();
   }
 
   function syncSize() {
@@ -258,7 +270,7 @@ duomuApp.register(function* (shared) {
   }
 
   const observer = new ResizeObserver(syncSize);
-  for (const el of [view, head, $(".crew-strip", view), $("#resource-alert-bar"), $("#super-search"), composer, decided]) if (el) observer.observe(el);
+  for (const el of [view, head, $(".crew-strip", view), $("#ha-router-alert"), $("#resource-alert-bar"), $("#super-search"), composer, decided]) if (el) observer.observe(el);
   if (typeof MutationObserver === "function") {
     let paneOpen = rightPaneOpen();
     const panes = new MutationObserver(() => {
@@ -269,9 +281,11 @@ duomuApp.register(function* (shared) {
     });
     const classes = { attributes: true, attributeFilter: ["class"] };
     panes.observe(app, classes);
-    if (globalThis.document?.body) panes.observe(globalThis.document.body, classes);
-    if (globalThis.document?.body) new MutationObserver(syncLayoutMetrics).observe(globalThis.document.body, { childList: true });
-    if (decided) new MutationObserver(syncLayoutMetrics).observe(decided, { attributes: true, attributeFilter: ["hidden"] });
+    if (globalThis.document?.body) {
+      panes.observe(globalThis.document.body, classes);
+      new MutationObserver(onBodyChildren).observe(globalThis.document.body, { childList: true });
+    }
+    if (decided) new MutationObserver(() => { syncLayoutMetrics(); shared.mainChatScroll?.reconcileNow(); }).observe(decided, { attributes: true, attributeFilter: ["hidden"] });
   }
   syncLayoutMetrics();
   narrowMQ.addEventListener("change", syncSize);

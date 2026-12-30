@@ -200,6 +200,8 @@ duomuApp.register(function* (shared) {
       if (restore) (0, shared.restoreSimpleScroll)(body, restore);
       (0, shared.revealMem)();
     } else if (have || tab === "hooks") drawAuto(have, restore);
+    // An open conversation, the GitHub channel and the workbench are laid out differently.
+    else if (tab === "inbox" && !embedded && !shared.inboxCur && shared.inboxChannel !== "github") body.innerHTML = duomuExt.inboxSkeletonHTML(shared.inboxChannel);
     else body.innerHTML = `<div class="card" aria-busy="true"><div class="skel-status" role="status"><span class="spinner small" aria-hidden="true"></span><span>${globalThis.DuomuI18n?.t("auto.loading") ?? "正在读取…"}</span></div></div>`;
     const loaded = loadAuto(have ? null : restore);
     if (all && tab !== "inbox") {
@@ -295,7 +297,7 @@ duomuApp.register(function* (shared) {
         }
         body._sig = body._dsig = body._whSig = body._memSig = "";
         window.duomuInboxDocs?.release(body.querySelector(".doc-card"));
-        body.innerHTML = `<div class="card"><div class="skel-err"><p class="ext-warn bad">${(0, shared.esc)(err.message)}</p><button type="button" class="btn small" data-auto-retry="${(0, shared.esc)(sources[0])}">${globalThis.DuomuI18n?.t("auto.retry") ?? "重试"}</button></div></div>`;
+        body.innerHTML = `<div class="card load-err"><div class="skel-err"><p class="ext-warn bad">${(0, shared.esc)(err.message)}</p><button type="button" class="btn small" data-auto-retry="${(0, shared.esc)(sources[0])}">${globalThis.DuomuI18n?.t("auto.retry") ?? "重试"}</button></div></div>`;
       }
     }
   }
